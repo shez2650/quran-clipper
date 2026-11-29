@@ -1,50 +1,44 @@
-# Windows YouTube import verification — 22 November 2026
+# Windows YouTube import verification
 
-Branch: `codex/windows-youtube-bundle`. No release published; main was not changed.
+## Current results — 29 November 2026
 
-## Passed locally on Windows
+[Actions run 46058788059](https://github.com/shez2650/quran-clipper/actions/runs/46058788059)
+passed Flutter analysis, the full test suite, Windows downloader/import tests,
+Windows FFmpeg integration tests, the Windows release build, dependency packaging,
+and extracted-ZIP checks with PATH reduced to Windows System32. The packaged
+application stayed running during the startup check. macOS and Android were skipped.
 
-- `tool/bundle_windows_downloader.ps1 -Destination .verification/app`:
-  official yt-dlp 2026.10.26 and Deno 2.9.8 downloads passed pinned SHA256
-  verification; executables started and upstream license files were packaged.
-- PowerShell parser validation of the packaging script; `git diff --check`.
-- With PATH reduced to Windows System32, the bundled yt-dlp and explicit bundled
-  Deno path fetched metadata for the existing live-test video `dzLTlrwvuKs`
-  (199 seconds), audio (3,222,777 bytes), and 360p video (7,041,227 bytes).
-  Download progress reached 100% for both. No system Python, yt-dlp, Deno or
-  FFmpeg was used by those commands.
-- The old upstream test video `BaW_jenozKc` returned “This video is unavailable”;
-  the smoke harness therefore uses the repository's existing live-test video.
-  Its ID can be overridden with `LIVE_YOUTUBE_ID`.
+The hosted runner's live YouTube request was refused with “Sign in to confirm
+you're not a bot”. That live request did not pass.
 
-These were direct packaged-tool checks, **not** a compiled Flutter-app test.
-yt-dlp warned that the M4A was DASH media without standalone FFmpeg; playback
-and export through the application's existing media_kit/FFmpegKit remain to be
-verified in the full application.
+The exact resulting artifact (SHA256
+`aa545f2f0a26e88ff156dd6805b353219086bc3e0c6c9d2de90c88c5b22d9512`)
+was downloaded and verified locally. On 29 November, with PATH reduced to Windows
+System32, its bundled yt-dlp and explicit bundled Deno path downloaded audio
+(3,222,777 bytes) and 360p video (7,041,227 bytes) for the existing repository
+live-test video `dzLTlrwvuKs`. Both downloads completed with exit code zero.
 
-## Blocked, not passed
+The local downloader emitted YouTube JavaScript signature/n-challenge warnings:
+some formats may be missing, although the selected audio/video formats downloaded
+successfully. This is an upstream compatibility limitation to monitor when updating
+the pinned downloader. Unavailable, private, restricted and bot-blocked videos
+are not guaranteed to download.
 
-[Actions run 45038065706](https://github.com/shez2650/quran-clipper/actions/runs/45038065706)
-and its retry failed before any steps started. The follow-up
-[run 45038641284](https://github.com/shez2650/quran-clipper/actions/runs/45038641284)
-was also blocked. GitHub's annotation:
+The successful Actions build used commit
+`e648a27d9f94f84c00aaedd0568aa4fb85ca427f`. The subsequent PR cleanup restores the
+existing application version and removes Windows-release publication preparation;
+it does not change downloader code. No release or tag was published.
 
-> The job was not started because recent account payments have failed or your
-> spending limit needs to be increased. Please check the 'Billing & plans'
-> section in your settings.
+## Earlier checks
 
-Consequently, **Flutter analysis, all Dart/widget/integration tests, the Windows
-release build, extracted-ZIP smoke harness, and packaged-app startup have not
-run**. No local Flutter installation was available. The new tests are committed,
-not claimed to be passing.
+On 22 November the dependency packaging script, pinned hashes, executable startup,
+PowerShell syntax and direct clean-PATH audio/video downloads passed locally.
+Actions was initially blocked by account billing; the later successful run above
+supersedes that blocker.
 
-After the repository owner resolves billing, rerun the latest branch workflow.
-It runs analysis and tests, then Windows integration tests, builds and packages
-the release, checks the extracted ZIP from a different working directory with
-system downloader paths removed, and uploads both the ZIP and a live-download
-JSON report. A live YouTube rejection is recorded separately and must not be
-mistaken for a passed live download.
+## Scope
 
-Before publishing, also verify playback/marking, saved-project reopening,
-stitched/reverb exports, optional initial footage, later footage fetch during
-export, cancellation, and restricted-video errors in the packaged app.
+Project handoff, saved-project reopening, download failures and cancellation are
+covered by automated tests. Reverb/export behavior is covered by existing native
+FFmpeg integration tests. The live local check exercised the exact ZIP's tools;
+it was not a manual end-to-end playback/marking session in the GUI.
