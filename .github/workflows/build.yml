@@ -126,7 +126,7 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
       # Runs the export code through the FFmpeg bundled with the app.
-      - run: flutter test test/downloader_test.dart test/import_test.dart
+      - run: flutter test test/downloader_test.dart test/import_test.dart test/choose_test.dart
       - run: flutter test integration_test -d windows
       - run: flutter build windows --release --build-number ${{ github.run_number }}
       - name: Bundle pinned YouTube dependencies
