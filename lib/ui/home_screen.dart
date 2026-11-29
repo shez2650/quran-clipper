@@ -116,7 +116,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   title: Text(p.title, maxLines: 2, overflow: TextOverflow.ellipsis),
                   subtitle: Text(
-                    p.reverbOnly
+                    p.keepOriginal
+                        ? 'Original recording · ${formatLength(p.duration)} · ${_ago(p.updated)}'
+                        : p.reverbOnly
                         ? 'Masjid reverb · ${formatLength(p.duration)} · ${_ago(p.updated)}'
                         : '${p.segments.length} part${p.segments.length == 1 ? '' : 's'}'
                             ' · ${formatLength(p.stitchedLength)} of ${formatLength(p.duration)}'

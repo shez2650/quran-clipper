@@ -44,7 +44,8 @@ class _ExportScreenState extends State<ExportScreen> {
   bool get _canUseFootage => project.videoPath != null || project.sourceUrl != null;
 
   /// The whole file going straight through the reverb, with no cutting.
-  bool get _reverbOnly => project.reverbOnly;
+  bool get _keepOriginal => project.keepOriginal;
+  bool get _reverbOnly => !_keepOriginal && project.reverbOnly;
 
   @override
   void initState() {
@@ -143,6 +144,7 @@ class _ExportScreenState extends State<ExportScreen> {
   String _description() {
     final b = StringBuffer();
     if (project.sourceUrl != null) b.writeln('Source: ${project.sourceUrl}\n');
+    if (_keepOriginal) return b.toString();
     if (_reverbOnly) {
       b.writeln('Masjid reverb added with Quran Clipper.');
       return b.toString();
@@ -166,12 +168,12 @@ class _ExportScreenState extends State<ExportScreen> {
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
-    final total = stitchedDuration(project.segments, s);
+    final total = _keepOriginal ? project.duration : stitchedDuration(project.segments, s);
     return Scaffold(
       appBar: AppBar(
-        title: Text(_reverbOnly ? 'Masjid reverb' : 'Export'),
+        title: Text(_keepOriginal ? 'Keep recording as is' : _reverbOnly ? 'Masjid reverb' : 'Export'),
         actions: [
-          if (_reverbOnly)
+          if (_reverbOnly || _keepOriginal)
             TextButton.icon(
               onPressed: _running ? null : _clipInstead,
               icon: const Icon(Icons.content_cut),
@@ -199,7 +201,7 @@ class _ExportScreenState extends State<ExportScreen> {
                           children: [
                             Text(project.title, style: t.textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
                             Text(
-                                '${_reverbOnly ? 'Whole file' : '${project.segments.length} part${project.segments.length == 1 ? '' : 's'}'}'
+                                '${_reverbOnly || _keepOriginal ? 'Whole file' : '${project.segments.length} part${project.segments.length == 1 ? '' : 's'}'}'
                                 ' → ${formatTime(total, decimals: 0)} long',
                                 style: t.textTheme.bodyMedium),
                           ],
@@ -220,193 +222,203 @@ class _ExportScreenState extends State<ExportScreen> {
                 const SizedBox(height: 12),
                 ..._reverbControls(),
               ],
-              _section(t, 'Audio format'),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final f in AudioFormat.values)
-                    ChoiceChip(
-                      label: Text(f.label),
-                      selected: s.format == f,
-                      onSelected: _running ? null : (_) => setState(() => s.format = f),
-                    ),
-                ],
-              ),
-              if (s.format.lossy) ...[
-                const SizedBox(height: 12),
-                Row(
+              if (!_keepOriginal) ...[
+                _section(t, 'Audio format'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
                   children: [
-                    const Text('Quality'),
-                    const SizedBox(width: 16),
-                    DropdownButton<int>(
-                      value: s.bitrateKbps,
-                      onChanged: _running ? null : (v) => setState(() => s.bitrateKbps = v!),
-                      items: [
-                        for (final b in const [96, 128, 160, 192, 256, 320])
-                          DropdownMenuItem(value: b, child: Text('$b kbps${b == 192 ? ' (recommended)' : ''}')),
-                      ],
-                    ),
+                    for (final f in AudioFormat.values)
+                      ChoiceChip(
+                        label: Text(f.label),
+                        selected: s.format == f,
+                        onSelected: _running ? null : (_) => setState(() => s.format = f),
+                      ),
                   ],
                 ),
-              ],
-              if (!_reverbOnly) ...[
-                _section(t, 'Between parts'),
-                RadioGroup<JoinMode>(
-                  groupValue: s.join,
-                  onChanged: (v) => _running ? null : setState(() => s.join = v!),
-                  child: Column(
-                    children: [
-                      for (final j in JoinMode.values)
-                        RadioListTile<JoinMode>(
-                          value: j,
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(j.label),
-                          subtitle: Text(j.description),
-                        ),
-                    ],
-                  ),
-                ),
-                if (s.join != JoinMode.hardCut)
+                if (s.format.lossy) ...[
+                  const SizedBox(height: 12),
                   Row(
                     children: [
-                      SizedBox(width: 110, child: Text('${s.join == JoinMode.gap ? 'Gap' : 'Fade'}: ${s.joinSeconds.toStringAsFixed(1)}s')),
-                      Expanded(
-                        child: Slider(
-                          min: 0.1,
-                          max: s.join == JoinMode.gap ? 5 : 3,
-                          divisions: s.join == JoinMode.gap ? 49 : 29,
-                          value: s.joinSeconds.clamp(0.1, s.join == JoinMode.gap ? 5 : 3).toDouble(),
-                          onChanged: _running ? null : (v) => setState(() => s.joinSeconds = v),
-                        ),
+                      const Text('Quality'),
+                      const SizedBox(width: 16),
+                      DropdownButton<int>(
+                        value: s.bitrateKbps,
+                        onChanged: _running ? null : (v) => setState(() => s.bitrateKbps = v!),
+                        items: [
+                          for (final b in const [96, 128, 160, 192, 256, 320])
+                            DropdownMenuItem(value: b, child: Text('$b kbps${b == 192 ? ' (recommended)' : ''}')),
+                        ],
                       ),
                     ],
                   ),
-              ],
-              _section(t, 'Extras'),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Even out the volume'),
-                subtitle: const Text('Loudness normalisation, useful when parts were recorded at different levels'),
-                value: s.normalize,
-                onChanged: _running ? null : (v) => setState(() => s.normalize = v),
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Fade in at the start and out at the end'),
-                value: s.fadeEdges,
-                onChanged: _running ? null : (v) => setState(() => s.fadeEdges = v),
-              ),
-              if (!_reverbOnly) ...[
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Masjid reverb'),
-                  subtitle: Text(
-                    'A long, dark, wide echo with a light clean-up of the voice. '
-                    'Adds ${reverbTailSeconds.toStringAsFixed(0)} seconds at the end for it to ring out.',
-                  ),
-                  value: s.masjidReverb,
-                  onChanged: _running ? null : (v) => setState(() => s.masjidReverb = v),
-                ),
-                if (s.masjidReverb) ...[const SizedBox(height: 4), ..._reverbControls()],
-              ],
-              _section(t, 'Video'),
-              RadioGroup<VideoMode>(
-                groupValue: s.video,
-                onChanged: (v) => _running ? null : setState(() => s.video = v!),
-                child: Column(
-                  children: [
-                    for (final v in VideoMode.values)
-                      RadioListTile<VideoMode>(
-                        value: v,
-                        enabled: v != VideoMode.original || _canUseFootage,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(v.label),
-                        subtitle: Text(v == VideoMode.original && !_canUseFootage
-                            ? 'This source has no picture'
-                            : v == VideoMode.original && project.videoPath == null
-                                ? '${_videoDescription(v)} (video will be downloaded)'
-                                : _videoDescription(v)),
-                      ),
-                  ],
-                ),
-              ),
-              if (s.video == VideoMode.stillImage)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Row(
-                    children: [
-                      if (s.imagePath != null)
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(8),
-                          child: Image.file(File(s.imagePath!), width: 96, height: 54, fit: BoxFit.cover),
-                        )
-                      else
-                        Container(
-                          width: 96,
-                          height: 54,
-                          decoration: BoxDecoration(color: const Color(0xFF123C33), borderRadius: BorderRadius.circular(8)),
-                          alignment: Alignment.center,
-                          child: const Text('Title card', style: TextStyle(color: Color(0xFFC9A75A), fontSize: 11)),
-                        ),
-                      const SizedBox(width: 12),
-                      OutlinedButton(onPressed: _running ? null : _pickImage, child: const Text('Choose picture')),
-                      if (s.imagePath != null)
-                        TextButton(
-                          onPressed: _running ? null : () => setState(() => s.imagePath = null),
-                          child: const Text('Use title card'),
-                        ),
-                    ],
-                  ),
-                ),
-              if (s.video != VideoMode.none)
-                Row(
-                  children: [
-                    const Text('Resolution'),
-                    const SizedBox(width: 16),
-                    DropdownButton<int>(
-                      value: s.videoHeight,
-                      onChanged: _running ? null : (v) => setState(() => s.videoHeight = v!),
-                      items: const [
-                        DropdownMenuItem(value: 480, child: Text('480p')),
-                        DropdownMenuItem(value: 720, child: Text('720p')),
-                        DropdownMenuItem(value: 1080, child: Text('1080p')),
+                ],
+                if (!_reverbOnly) ...[
+                  _section(t, 'Between parts'),
+                  RadioGroup<JoinMode>(
+                    groupValue: s.join,
+                    onChanged: (v) => _running ? null : setState(() => s.join = v!),
+                    child: Column(
+                      children: [
+                        for (final j in JoinMode.values)
+                          RadioListTile<JoinMode>(
+                            value: j,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(j.label),
+                            subtitle: Text(j.description),
+                          ),
                       ],
                     ),
-                  ],
+                  ),
+                  if (s.join != JoinMode.hardCut)
+                    Row(
+                      children: [
+                        SizedBox(width: 110, child: Text('${s.join == JoinMode.gap ? 'Gap' : 'Fade'}: ${s.joinSeconds.toStringAsFixed(1)}s')),
+                        Expanded(
+                          child: Slider(
+                            min: 0.1,
+                            max: s.join == JoinMode.gap ? 5 : 3,
+                            divisions: s.join == JoinMode.gap ? 49 : 29,
+                            value: s.joinSeconds.clamp(0.1, s.join == JoinMode.gap ? 5 : 3).toDouble(),
+                            onChanged: _running ? null : (v) => setState(() => s.joinSeconds = v),
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
+                _section(t, 'Extras'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Even out the volume'),
+                  subtitle: const Text('Loudness normalisation, useful when parts were recorded at different levels'),
+                  value: s.normalize,
+                  onChanged: _running ? null : (v) => setState(() => s.normalize = v),
                 ),
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: _running ? null : _saveDefaults,
-                  icon: const Icon(Icons.bookmark_add_outlined),
-                  label: const Text('Make these my defaults'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Fade in at the start and out at the end'),
+                  value: s.fadeEdges,
+                  onChanged: _running ? null : (v) => setState(() => s.fadeEdges = v),
                 ),
-              ),
+                if (!_reverbOnly) ...[
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Masjid reverb'),
+                    subtitle: Text(
+                      'A long, dark, wide echo with a light clean-up of the voice. '
+                      'Adds ${reverbTailSeconds.toStringAsFixed(0)} seconds at the end for it to ring out.',
+                    ),
+                    value: s.masjidReverb,
+                    onChanged: _running ? null : (v) => setState(() => s.masjidReverb = v),
+                  ),
+                  if (s.masjidReverb) ...[const SizedBox(height: 4), ..._reverbControls()],
+                ],
+                _section(t, 'Video'),
+                RadioGroup<VideoMode>(
+                  groupValue: s.video,
+                  onChanged: (v) => _running ? null : setState(() => s.video = v!),
+                  child: Column(
+                    children: [
+                      for (final v in VideoMode.values)
+                        RadioListTile<VideoMode>(
+                          value: v,
+                          enabled: v != VideoMode.original || _canUseFootage,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(v.label),
+                          subtitle: Text(v == VideoMode.original && !_canUseFootage
+                              ? 'This source has no picture'
+                              : v == VideoMode.original && project.videoPath == null
+                                  ? '${_videoDescription(v)} (video will be downloaded)'
+                                  : _videoDescription(v)),
+                        ),
+                    ],
+                  ),
+                ),
+                if (s.video == VideoMode.stillImage)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Row(
+                      children: [
+                        if (s.imagePath != null)
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: Image.file(File(s.imagePath!), width: 96, height: 54, fit: BoxFit.cover),
+                          )
+                        else
+                          Container(
+                            width: 96,
+                            height: 54,
+                            decoration: BoxDecoration(color: const Color(0xFF123C33), borderRadius: BorderRadius.circular(8)),
+                            alignment: Alignment.center,
+                            child: const Text('Title card', style: TextStyle(color: Color(0xFFC9A75A), fontSize: 11)),
+                          ),
+                        const SizedBox(width: 12),
+                        OutlinedButton(onPressed: _running ? null : _pickImage, child: const Text('Choose picture')),
+                        if (s.imagePath != null)
+                          TextButton(
+                            onPressed: _running ? null : () => setState(() => s.imagePath = null),
+                            child: const Text('Use title card'),
+                          ),
+                      ],
+                    ),
+                  ),
+                if (s.video != VideoMode.none)
+                  Row(
+                    children: [
+                      const Text('Resolution'),
+                      const SizedBox(width: 16),
+                      DropdownButton<int>(
+                        value: s.videoHeight,
+                        onChanged: _running ? null : (v) => setState(() => s.videoHeight = v!),
+                        items: const [
+                          DropdownMenuItem(value: 480, child: Text('480p')),
+                          DropdownMenuItem(value: 720, child: Text('720p')),
+                          DropdownMenuItem(value: 1080, child: Text('1080p')),
+                        ],
+                      ),
+                    ],
+                  ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: _running ? null : _saveDefaults,
+                    icon: const Icon(Icons.bookmark_add_outlined),
+                    label: const Text('Make these my defaults'),
+                  ),
+                ),
+              ],
+              if (_keepOriginal) ...[
+                const SizedBox(height: 16),
+                const Text('Save an exact copy of the original recording. No trimming, reverb, volume changes, fades or format conversion.'),
+                if (project.videoPath != null && project.videoPath != project.audioPath)
+                  const Text('The downloaded audio and video are kept as separate, unchanged files.'),
+              ],
               const SizedBox(height: 16),
               FilledButton.icon(
                 onPressed: _running ? null : () => _run(),
                 icon: const Icon(Icons.save_alt),
-                label: Text(s.video == VideoMode.none ? 'Export ${s.format.label}' : 'Export ${s.format.label} + video'),
+                label: Text(_keepOriginal ? 'Save unchanged copy' : s.video == VideoMode.none ? 'Export ${s.format.label}' : 'Export ${s.format.label} + video'),
                 style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(54)),
               ),
-              const SizedBox(height: 10),
-              OutlinedButton.icon(
-                onPressed: _running ? null : () => _run(thenUpload: true),
-                icon: const Icon(Icons.smart_display_outlined),
-                label: const Text('Export and upload to YouTube'),
-                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(50)),
-              ),
-              if (s.video == VideoMode.none)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(
-                    'YouTube needs a video, so a still-image video is made automatically for the upload.',
-                    style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
-                    textAlign: TextAlign.center,
-                  ),
+              if (!_keepOriginal) ...[
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: _running ? null : () => _run(thenUpload: true),
+                  icon: const Icon(Icons.smart_display_outlined),
+                  label: const Text('Export and upload to YouTube'),
+                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(50)),
                 ),
+                if (s.video == VideoMode.none)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      'YouTube needs a video, so a still-image video is made automatically for the upload.',
+                      style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+              ],
             ],
           ),
         ),
@@ -505,9 +517,10 @@ class _ExportScreenState extends State<ExportScreen> {
             const SizedBox(height: 8),
             _FileRow(path: r.audioPath),
             if (r.videoPath != null) ...[
-              _FileRow(path: r.videoPath!),
+              if (r.videoPath != r.audioPath) _FileRow(path: r.videoPath!),
               const SizedBox(height: 8),
-              FilledButton.icon(
+              if (!_keepOriginal || project.videoPath == project.audioPath)
+                FilledButton.icon(
                 onPressed: () => _upload(r.videoPath!),
                 icon: const Icon(Icons.smart_display_outlined),
                 label: const Text('Upload video to YouTube'),

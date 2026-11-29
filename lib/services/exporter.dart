@@ -54,12 +54,62 @@ class Exporter {
 
   Future<ExportResult> run(Project project, ExportSettings s) async {
     try {
+      if (project.keepOriginal) return await _copyOriginal(project);
       return await _run(project, s);
     } catch (_) {
       final partial = _writing;
       if (partial != null) {
         try {
           await File(partial).delete();
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  /// Copy bytes instead of rendering: even the normal hard-cut export applies
+  /// de-click fades and encoding, which would change an untouched recording.
+  Future<ExportResult> _copyOriginal(Project project) async {
+    if (cancel.cancelled) throw CancelledException();
+    final clock = Stopwatch()..start();
+    final sources = [project.audioPath,
+      if (project.videoPath != null && project.videoPath != project.audioPath) project.videoPath!];
+    final sizes = await Future.wait(sources.map((source) => File(source).length()));
+    final total = sizes.fold<int>(0, (sum, size) => sum + size);
+    final outDir = await _outputDir(project);
+    final copies = <String>[];
+    var copied = 0;
+    try {
+      for (var i = 0; i < sources.length; i++) {
+        if (cancel.cancelled) throw CancelledException();
+        final extension = p.extension(sources[i]);
+        final base = '${safeFileName(project.title)} (original${i == 0 ? '' : ' video'})';
+        final output = _freeName(outDir, base, extension.isEmpty ? 'media' : extension.substring(1));
+        copies.add(output);
+        onStatus('Saving unchanged recording…');
+        final sink = File(output).openWrite();
+        try {
+          await for (final bytes in File(sources[i]).openRead()) {
+            if (cancel.cancelled) throw CancelledException();
+            sink.add(bytes);
+            await sink.flush();
+            copied += bytes.length;
+            if (total > 0) onProgress(copied / total);
+          }
+        } finally {
+          await sink.close();
+        }
+      }
+      if (cancel.cancelled) throw CancelledException();
+      onStatus('Done');
+      onProgress(1);
+      return ExportResult(audioPath: copies.first,
+          videoPath: project.videoPath == null ? null : copies.last,
+          duration: project.duration, took: clock.elapsed);
+    } catch (_) {
+      for (final output in copies) {
+        try {
+          await File(output).delete();
         } catch (_) {}
       }
       rethrow;
