@@ -18,7 +18,7 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
 
 ## Using it
 
-1. **Start a project.** Paste a YouTube link, or open a video or audio file (voice recordings work too). On Android you can also **Share → Quran Clipper** from the YouTube app or a file manager. Then choose **Mark and clip**, or [**Just add reverb**](#just-add-reverb) to skip the next two steps.
+1. **Start a project.** Paste a YouTube link, or open a video or audio file (voice recordings work too). On Android you can also **Share → Quran Clipper** from the YouTube app or a file manager. Then choose **Mark and clip**, [**Just add reverb**](#just-add-reverb), or **Keep recording as is**. The third option saves an exact copy in the original format without changing its sound or length, regardless of your export defaults.
    - **On Windows:** copy the video URL from your browser, click **Paste a YouTube link**, check the prefilled URL and click **Import**. No separate yt-dlp installation, PATH setup or browser extension is needed. **Also download the video** enables footage while marking; otherwise you can fetch it later by choosing **Original footage** on export.
    - YouTube can refuse private, unavailable, restricted or bot-blocked videos. The app shows the reason; try later or open a local file. Android uses the Dart downloader, which YouTube may block; macOS can fall back to a separately installed [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 2. **Mark the recitations.** Play until a recitation begins, press **Mark start**, then press **Mark end** when it stops. Repeat for each recitation.

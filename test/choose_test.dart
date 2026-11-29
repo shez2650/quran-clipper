@@ -9,6 +9,7 @@ import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:quran_clipper/core/models.dart';
 import 'package:quran_clipper/platform/ffmpeg_runner.dart';
 import 'package:quran_clipper/services/storage.dart';
+import 'package:quran_clipper/services/exporter.dart';
 import 'package:quran_clipper/ui/choose_screen.dart';
 import 'package:quran_clipper/ui/export_screen.dart';
 import 'package:quran_clipper/ui/mark_screen.dart';
@@ -118,6 +119,101 @@ void main() {
     });
   });
 
+  group('keep recording as is', () {
+    test('mode survives saving, reopens directly, and resets for editing', () {
+      final project = sample(duration: 0)..useOriginal();
+      final restored = Project.fromJson(jsonDecode(jsonEncode(project.toJson())) as Map<String, dynamic>);
+      expect(restored.keepOriginal, isTrue);
+      expect(restored.reverbOnly, isFalse);
+      expect(restored.segments, isEmpty);
+      expect(screenFor(restored), isA<ExportScreen>());
+      final old = project.toJson()..remove('keepOriginal');
+      expect(Project.fromJson(old).keepOriginal, isFalse);
+      restored.useWholeFile();
+      expect(restored.keepOriginal, isFalse);
+      expect(restored.reverbOnly, isTrue);
+      restored.useOriginal();
+      restored.useForClipping();
+      expect(restored.keepOriginal, isFalse);
+      expect(restored.reverbOnly, isFalse);
+    });
+
+    testWidgets('third choice saves mode and hides all sound/format settings', (t) async {
+      SettingsStore.instance.exportDefaults = ExportSettings(
+          masjidReverb: true, normalize: true, fadeEdges: true, join: JoinMode.crossfade);
+      final project = sample(duration: 0);
+      await show(t, ChooseScreen(project: project));
+      await t.runAsync(() async {
+        await t.tap(find.text('Keep recording as is'));
+        await t.pump();
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      });
+      await t.pumpAndSettle();
+      expect(find.byType(ExportScreen), findsOneWidget);
+      expect(project.keepOriginal, isTrue);
+      expect(find.text('Save unchanged copy'), findsOneWidget);
+      expect(find.text('Audio format'), findsNothing);
+      expect(find.text('Even out the volume'), findsNothing);
+      expect(find.text('Masjid reverb'), findsNothing);
+      expect(find.text('Between parts'), findsNothing);
+      expect(find.text('Export and upload to YouTube'), findsNothing);
+      expect(SettingsStore.instance.exportDefaults.masjidReverb, isTrue);
+      final saved = await t.runAsync(() => File('${dir.path}/Quran Clipper/projects/p/project.json').readAsString());
+      expect((jsonDecode(saved!) as Map)['keepOriginal'], isTrue);
+    });
+
+    test('copies exact bytes and ignores editing defaults without calling FFmpeg', () async {
+      final source = File('${dir.path}/untouched.wav');
+      final bytes = List<int>.generate(180000, (i) => i % 256);
+      await source.writeAsBytes(bytes);
+      final project = Project(id: 'original', title: 'Unchanged', audioPath: source.path, duration: 13.75)
+        ..useOriginal();
+      final prior = FfmpegRunner.instance;
+      final held = _HeldRunner();
+      FfmpegRunner.instance = held;
+      addTearDown(() => FfmpegRunner.instance = prior);
+      final settings = ExportSettings(masjidReverb: true, normalize: true,
+          fadeEdges: true, join: JoinMode.crossfade, video: VideoMode.stillImage);
+      Future<ExportResult> copy() => Exporter(onStatus: (_) {}, onProgress: (_) {}).run(project, settings);
+      final first = await copy();
+      final second = await copy();
+      expect(first.audioPath, endsWith('.wav'));
+      expect(first.audioPath, isNot(source.path));
+      expect(second.audioPath, isNot(first.audioPath));
+      expect(await File(first.audioPath).readAsBytes(), bytes);
+      expect(await File(second.audioPath).readAsBytes(), bytes);
+      expect(await source.readAsBytes(), bytes);
+      expect(first.duration, 13.75);
+      expect(first.videoPath, isNull);
+      expect(held.progress, isNull);
+    });
+
+    test('a local video is copied once with picture and sound intact', () async {
+      final source = File('${dir.path}/untouched.mp4');
+      await source.writeAsBytes([1, 2, 3, 4]);
+      final project = Project(id: 'original-video', title: 'Original video',
+          audioPath: source.path, videoPath: source.path)..useOriginal();
+      final result = await Exporter(onStatus: (_) {}, onProgress: (_) {}).run(project, ExportSettings());
+      expect(result.videoPath, result.audioPath);
+      expect(result.videoPath, endsWith('.mp4'));
+      expect(await File(result.videoPath!).readAsBytes(), [1, 2, 3, 4]);
+    });
+
+    test('cancel removes partial copies and leaves source and previous exports intact', () async {
+      final source = File('${dir.path}/cancel-original.wav');
+      final bytes = List<int>.filled(250000, 7);
+      await source.writeAsBytes(bytes);
+      final project = Project(id: 'cancel-original', title: 'Cancel original', audioPath: source.path)..useOriginal();
+      final outputDir = await desktopExportDir();
+      final before = outputDir.listSync().map((e) => e.path).toSet();
+      final cancel = CancelHandle();
+      await expectLater(Exporter(onStatus: (_) {}, onProgress: (_) => cancel.cancel(), cancel: cancel)
+          .run(project, ExportSettings()), throwsA(isA<CancelledException>()));
+      expect(await source.readAsBytes(), bytes);
+      expect(outputDir.listSync().map((e) => e.path).toSet(), before);
+    });
+  });
+
   group('settings', () {
     test('a whole file forces the reverb on and needs no join', () {
       final s = ExportSettings(join: JoinMode.crossfade, reverbAmount: ReverbAmount.strong).forWholeFile();
@@ -143,10 +239,11 @@ void main() {
   });
 
   group('choice screen', () {
-    testWidgets('offers both and shows the length', (t) async {
+    testWidgets('offers all three choices and shows the length', (t) async {
       await show(t, ChooseScreen(project: sample()));
       expect(find.text('Mark and clip'), findsOneWidget);
       expect(find.text('Just add reverb'), findsOneWidget);
+      expect(find.text('Keep recording as is'), findsOneWidget);
       expect(find.text('10m 0s'), findsOneWidget);
     });
 

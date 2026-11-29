@@ -32,6 +32,7 @@ class Project {
     this.sourceUrl,
     this.duration = 0,
     this.reverbOnly = false,
+    this.keepOriginal = false,
     List<Segment>? segments,
     DateTime? created,
     DateTime? updated,
@@ -57,6 +58,9 @@ class Project {
   /// Put straight through the reverb with no cutting: one part covering the
   /// whole source. See [useWholeFile].
   bool reverbOnly;
+
+  /// Copy the source bytes without rendering, effects or trimming.
+  bool keepOriginal;
   List<Segment> segments;
   final DateTime created;
   DateTime updated;
@@ -68,12 +72,21 @@ class Project {
 
   /// Skips marking: the whole source becomes one part.
   void useWholeFile() {
+    keepOriginal = false;
     reverbOnly = true;
     segments = [Segment(id: newId(), start: 0, end: duration)];
   }
 
+  /// Keep the source untouched, including when its duration is unknown.
+  void useOriginal() {
+    keepOriginal = true;
+    reverbOnly = false;
+    segments = [];
+  }
+
   /// Back to marking parts by hand, starting from none.
   void useForClipping() {
+    keepOriginal = false;
     reverbOnly = false;
     segments = [];
   }
@@ -86,6 +99,7 @@ class Project {
         'sourceUrl': sourceUrl,
         'duration': duration,
         'reverbOnly': reverbOnly,
+        'keepOriginal': keepOriginal,
         'segments': segments.map((s) => s.toJson()).toList(),
         'created': created.toIso8601String(),
         'updated': updated.toIso8601String(),
@@ -99,6 +113,7 @@ class Project {
         sourceUrl: j['sourceUrl'] as String?,
         duration: (j['duration'] as num?)?.toDouble() ?? 0,
         reverbOnly: j['reverbOnly'] as bool? ?? false,
+        keepOriginal: j['keepOriginal'] as bool? ?? false,
         segments: ((j['segments'] as List?) ?? [])
             .map((e) => Segment.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(),
