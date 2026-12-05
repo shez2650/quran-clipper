@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:quran_clipper/core/cancellation.dart';
 import 'package:quran_clipper/services/downloader.dart';
+import 'package:quran_clipper/services/android_youtube.dart';
 import 'package:quran_clipper/services/yt_dlp.dart';
 
 class FakeProcess extends Fake implements Process {
@@ -35,6 +37,7 @@ class FakeProcess extends Fake implements Process {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late Directory dir;
   setUp(() async => dir = await Directory.systemTemp.createTemp('qc downloader spaces '));
   tearDown(() async => dir.delete(recursive: true));
@@ -59,6 +62,45 @@ void main() {
     expect(await find(), system.path);
     await system.delete();
     expect(await find(), isNull);
+  });
+
+  test('macOS app bundle takes priority over PATH', () async {
+    final app = p.join(dir.path, 'Quran Clipper.app', 'Contents', 'MacOS', 'Quran Clipper');
+    final bundled = File(bundledMacYtDlpPath(app));
+    await bundled.parent.create(recursive: true);
+    await bundled.writeAsString('');
+    final system = File(p.join(dir.path, 'system', 'yt-dlp'));
+    await system.parent.create();
+    await system.writeAsString('');
+    final env = {'PATH': system.parent.path};
+    expect(await findYtDlp(executable: app, windows: false, macos: true, environment: env), bundled.path);
+    await bundled.delete();
+    expect(await findYtDlp(executable: app, windows: false, macos: true, environment: env), system.path);
+  });
+
+  test('Android native channel hands metadata and media to the existing importer', () async {
+    const channel = MethodChannel('quran_clipper/youtube-test');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final args = call.arguments as Map;
+      expect(args['videoId'], 'BaW_jenozKc');
+      if (call.method == 'metadata') {
+        return '{"title":"Recitation","uploader":"Reader","duration":8}';
+      }
+      final path = p.join(args['directory'] as String, 'audio.m4a');
+      await File(path).writeAsString('media');
+      return path;
+    });
+    try {
+      final dl = YouTubeDownloader(windows: false, macos: false, android: true,
+          androidDownloader: AndroidYouTube(channel: channel));
+      expect((await dl.fetchMeta('BaW_jenozKc')).title, 'Recitation');
+      final path = await dl.downloadAudio('BaW_jenozKc', dir);
+      expect(await File(path).readAsString(), 'media');
+      expect((await dir.list().where((e) => e is Directory).toList()), isEmpty);
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+    }
   });
 
   test('accepts video URLs and shared text, rejects foreign hosts and playlists', () {
@@ -135,7 +177,7 @@ void main() {
       throw ProcessException(exe, args, 'Not found');
     });
     await expectLater(dl.download('BaW_jenozKc', dir, video: false),
-        throwsA(isA<DownloadException>().having((e) => e.message, 'message', contains('Extract'))));
+        throwsA(isA<DownloadException>().having((e) => e.message, 'message', contains('Reinstall'))));
     expect(await dir.list().toList(), isEmpty);
   });
 
