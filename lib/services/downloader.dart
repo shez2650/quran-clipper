@@ -145,8 +145,10 @@ class YouTubeDownloader {
   /// Saves the best audio-only stream into [dir] and returns the path.
   Future<String> downloadAudio(String id, Directory dir,
       {void Function(double fraction)? onProgress, CancelHandle? cancel}) async {
-    if (android) return (androidDownloader ?? AndroidYouTube()).download(id, dir,
-        video: false, onProgress: onProgress, cancel: cancel);
+    if (android) {
+      return (androidDownloader ?? AndroidYouTube()).download(id, dir,
+          video: false, onProgress: onProgress, cancel: cancel);
+    }
     if (windows || macos) {
       return (await _windowsDownloader()).download(id, dir,
           video: false, onProgress: onProgress, cancel: cancel);
@@ -165,8 +167,10 @@ class YouTubeDownloader {
   /// Saves a video-only stream (no sound) up to [maxHeight] into [dir].
   Future<String> downloadVideo(String id, Directory dir,
       {int maxHeight = 1080, void Function(double fraction)? onProgress, CancelHandle? cancel}) async {
-    if (android) return (androidDownloader ?? AndroidYouTube()).download(id, dir,
-        video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
+    if (android) {
+      return (androidDownloader ?? AndroidYouTube()).download(id, dir,
+          video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
+    }
     if (windows || macos) {
       return (await _windowsDownloader()).download(id, dir,
           video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
