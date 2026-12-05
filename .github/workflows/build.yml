@@ -7,7 +7,7 @@ name: Build
 # because macOS minutes are expensive on private repos.
 on:
   push:
-    branches: [main, 'codex/windows-youtube-bundle', 'codex/macos-android-youtube-bundle']
+    branches: [main, 'codex/windows-youtube-bundle', 'codex/macos-android-youtube-bundle', 'codex/android-youtube-ejs-fix']
     tags: ['v*']
   workflow_dispatch:
 
@@ -33,7 +33,7 @@ jobs:
       - run: flutter test
 
   android:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/macos-android-youtube-bundle' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/macos-android-youtube-bundle' || github.ref == 'refs/heads/codex/android-youtube-ejs-fix' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: test
     permissions:
       contents: write
@@ -48,6 +48,16 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+      - name: Verify pinned Android yt-dlp and EJS
+        run: |
+          python - <<'PY'
+          import hashlib, zipfile
+          path = 'android/app/src/main/res/raw/yt_dlp_pinned'
+          assert hashlib.sha256(open(path, 'rb').read()).hexdigest() == 'e51e69e89489f199530f13d32a4342da3ddb2cf34842f364603a066db05afbf3'
+          with zipfile.ZipFile(path) as archive:
+              assert "__version__ = '2026.10.26'" in archive.read('yt_dlp/version.py').decode()
+              assert archive.getinfo('yt_dlp_ejs/yt/solver/core.min.js').file_size > 0
+          PY
       - name: Release keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -79,6 +89,32 @@ jobs:
         with:
           files: QuranClipper-android.apk
           overwrite_files: true
+
+  android-runtime:
+    if: github.ref == 'refs/heads/codex/android-youtube-ejs-fix'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          arch: x86_64
+          script: flutter test integration_test/android_youtube_runtime_test.dart -d emulator-5554
 
   macos:
     needs: test

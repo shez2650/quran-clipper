@@ -8,6 +8,10 @@ import 'package:path/path.dart' as p;
 import '../core/cancellation.dart';
 import 'yt_dlp.dart';
 
+class AndroidRuntimeException extends DownloadException {
+  AndroidRuntimeException(super.message);
+}
+
 /// Android's packaged Python/QuickJS yt-dlp runtime runs through a native channel.
 class AndroidYouTube {
   AndroidYouTube({MethodChannel? channel}) : channel = channel ?? const MethodChannel('quran_clipper/youtube');
@@ -39,8 +43,21 @@ class AndroidYouTube {
       return result;
     } on PlatformException catch (e) {
       if (cancel?.cancelled ?? false) throw CancelledException();
+      if (e.code == 'youtube_runtime') {
+        throw AndroidRuntimeException('The packaged Android downloader could not start: ${e.message ?? e.code}');
+      }
+      final detail = e.message ?? e.code;
+      if (RegExp(r'confirm you.re not a bot|sign in|login required|authentication', caseSensitive: false)
+          .hasMatch(detail)) {
+        throw DownloadException('YouTube requires sign-in or bot verification for this video or connection. '
+            'Quran Clipper cannot authenticate this request. Try a public video later or open a local file.');
+      }
+      if (RegExp(r'http error 429|rate.limit|too many requests', caseSensitive: false)
+          .hasMatch(detail)) {
+        throw DownloadException('YouTube is limiting this connection. Wait and try again later.');
+      }
       throw DownloadException('YouTube could not download this video. It may be unavailable, private, '
-          'restricted, or blocked by YouTube. ${e.message ?? e.code}');
+          'restricted, or blocked by YouTube. $detail');
     } finally {
       timer.cancel();
       channel.setMethodCallHandler(null);

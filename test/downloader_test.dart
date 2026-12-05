@@ -103,6 +103,28 @@ void main() {
     }
   });
 
+  test('Android bot verification is reported without a second downloader attempt', () async {
+    const channel = MethodChannel('quran_clipper/youtube-bot-test');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var calls = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls++;
+      throw PlatformException(code: 'youtube_failed',
+          message: "Sign in to confirm you're not a bot");
+    });
+    try {
+      final dl = YouTubeDownloader(windows: false, macos: false, android: true,
+          androidDownloader: AndroidYouTube(channel: channel));
+      await expectLater(dl.downloadAudio('BaW_jenozKc', dir),
+          throwsA(isA<DownloadException>().having((e) => e.message, 'message',
+              contains('bot verification'))));
+      expect(calls, 1);
+      expect(await dir.list().toList(), isEmpty);
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+    }
+  });
+
   test('accepts video URLs and shared text, rejects foreign hosts and playlists', () {
     for (final url in [
       'https://www.youtube.com/watch?v=BaW_jenozKc&list=abc',

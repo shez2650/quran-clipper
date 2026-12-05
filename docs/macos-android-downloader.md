@@ -22,6 +22,17 @@ https://github.com/yausername/youtubedl-android/tree/0.18.1 . The app does not
 self-update the runtime. New Android builds must review the library's bundled
 yt-dlp version, native architecture support, licensing and YouTube compatibility.
 
+The library's default zipimport yt-dlp is 2025.11.12 with EJS 0.3.1. Quran
+Clipper packages the official `yt-dlp` zipimport asset from release 2026.10.26
+(`sha256:e51e69e89489f199530f13d32a4342da3ddb2cf34842f364603a066db05afbf3`)
+as `res/raw/yt_dlp_pinned`. It includes EJS 0.8.0 and replaces the library's
+older copy in app-private storage on first use after an upgrade. The integrity
+hash is checked both in CI and before installation. The native library continues
+to supply its Python 3.11 and QuickJS executables. The APK includes the official
+yt-dlp license and third-party notices as Android resources. To update, change
+the pinned asset, hash, expected version in the Android runtime test, and
+notices together; verify Python and EJS compatibility on an Android emulator.
+
 The official yt-dlp macOS executable is a GPL-3.0-or-later combined work with
 third-party licenses. The app bundle includes the official `LICENSE` and
 `THIRD_PARTY_LICENSES.txt`. Deno is MIT licensed; its license is also included.
