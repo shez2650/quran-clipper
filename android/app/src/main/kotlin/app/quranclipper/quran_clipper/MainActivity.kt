@@ -70,7 +70,7 @@ class MainActivity : FlutterActivity() {
                                     request.addOption("-o", File(folder, if (video) "video.%(ext)s" else "audio.%(ext)s").path)
                                     request.addOption("--print", "after_move:filepath")
                                     request.addOption("--newline")
-                                    val response = YoutubeDL.execute(request, requestId) { progress, _, _ ->
+                                    val response = YoutubeDL.execute(request, requestId, false) { progress, _, _ ->
                                         main.post { channel.invokeMethod("progress", mapOf("requestId" to requestId,
                                             "fraction" to (progress / 100.0).coerceIn(0.0, 1.0))) }
                                     }
