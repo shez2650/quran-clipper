@@ -61,6 +61,20 @@ void main() {
     expect(await find(), isNull);
   });
 
+  test('macOS app bundle takes priority over PATH', () async {
+    final app = p.join(dir.path, 'Quran Clipper.app', 'Contents', 'MacOS', 'Quran Clipper');
+    final bundled = File(bundledMacYtDlpPath(app));
+    await bundled.parent.create(recursive: true);
+    await bundled.writeAsString('');
+    final system = File(p.join(dir.path, 'system', 'yt-dlp'));
+    await system.parent.create();
+    await system.writeAsString('');
+    final env = {'PATH': system.parent.path};
+    expect(await findYtDlp(executable: app, windows: false, macos: true, environment: env), bundled.path);
+    await bundled.delete();
+    expect(await findYtDlp(executable: app, windows: false, macos: true, environment: env), system.path);
+  });
+
   test('accepts video URLs and shared text, rejects foreign hosts and playlists', () {
     for (final url in [
       'https://www.youtube.com/watch?v=BaW_jenozKc&list=abc',
@@ -135,7 +149,7 @@ void main() {
       throw ProcessException(exe, args, 'Not found');
     });
     await expectLater(dl.download('BaW_jenozKc', dir, video: false),
-        throwsA(isA<DownloadException>().having((e) => e.message, 'message', contains('Extract'))));
+        throwsA(isA<DownloadException>().having((e) => e.message, 'message', contains('Reinstall'))));
     expect(await dir.list().toList(), isEmpty);
   });
 

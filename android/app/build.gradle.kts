@@ -64,6 +64,10 @@ android {
     }
 }
 
+dependencies {
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
