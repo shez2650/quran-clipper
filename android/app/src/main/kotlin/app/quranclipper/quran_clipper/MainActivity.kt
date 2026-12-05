@@ -70,14 +70,21 @@ class MainActivity : FlutterActivity() {
                                     request.addOption("-o", File(folder, if (video) "video.%(ext)s" else "audio.%(ext)s").path)
                                     request.addOption("--print", "after_move:filepath")
                                     request.addOption("--newline")
+                                    var lastProgressAt = 0L
                                     val response = YoutubeDL.execute(request, requestId, false) { progress, _, _ ->
-                                        main.post { channel.invokeMethod("progress", mapOf("requestId" to requestId,
-                                            "fraction" to (progress / 100.0).coerceIn(0.0, 1.0))) }
+                                        val now = android.os.SystemClock.elapsedRealtime()
+                                        if (now - lastProgressAt >= 250 || progress >= 100f) {
+                                            lastProgressAt = now
+                                            main.post { channel.invokeMethod("progress", mapOf("requestId" to requestId,
+                                                "fraction" to (progress / 100.0).coerceIn(0.0, 1.0))) }
+                                        }
                                     }
                                     main.post { result.success(response.out.trim().lineSequence().lastOrNull()) }
                                 }
                             } catch (e: Exception) {
                                 main.post { result.error("youtube_failed", e.message ?: e.toString(), null) }
+                            } catch (e: LinkageError) {
+                                main.post { result.error("youtube_runtime", e.message ?: e.toString(), null) }
                             }
                         }.start()
                     }

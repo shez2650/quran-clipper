@@ -146,8 +146,14 @@ class YouTubeDownloader {
   Future<String> downloadAudio(String id, Directory dir,
       {void Function(double fraction)? onProgress, CancelHandle? cancel}) async {
     if (android) {
-      return (androidDownloader ?? AndroidYouTube()).download(id, dir,
-          video: false, onProgress: onProgress, cancel: cancel);
+      try {
+        return await (androidDownloader ?? AndroidYouTube()).download(id, dir,
+            video: false, onProgress: onProgress, cancel: cancel);
+      } on CancelledException {
+        rethrow;
+      } on DownloadException {
+        return _explode(id, dir, video: false, onProgress: onProgress, cancel: cancel);
+      }
     }
     if (windows || macos) {
       return (await _windowsDownloader()).download(id, dir,
@@ -168,8 +174,15 @@ class YouTubeDownloader {
   Future<String> downloadVideo(String id, Directory dir,
       {int maxHeight = 1080, void Function(double fraction)? onProgress, CancelHandle? cancel}) async {
     if (android) {
-      return (androidDownloader ?? AndroidYouTube()).download(id, dir,
-          video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
+      try {
+        return await (androidDownloader ?? AndroidYouTube()).download(id, dir,
+            video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
+      } on CancelledException {
+        rethrow;
+      } on DownloadException {
+        return _explode(id, dir, video: true, maxHeight: maxHeight,
+            onProgress: onProgress, cancel: cancel);
+      }
     }
     if (windows || macos) {
       return (await _windowsDownloader()).download(id, dir,
