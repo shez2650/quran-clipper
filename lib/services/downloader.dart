@@ -5,6 +5,7 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import '../platform/ffmpeg_runner.dart' show CancelHandle, CancelledException;
 import 'stream_fetch.dart';
+import 'android_youtube.dart';
 import 'yt_dlp.dart';
 export 'yt_dlp.dart' show DownloadException;
 
@@ -31,11 +32,16 @@ const unplayableMessage = "This video can't be downloaded. It may be private, ag
     'members-only or not available in your country.';
 
 /// Downloads YouTube audio/video with youtube_explode (pure Dart, all
-/// platforms). Windows uses bundled yt-dlp first; other desktops fall back to it.
+/// platforms). Windows and macOS use bundled yt-dlp first.
 class YouTubeDownloader {
-  YouTubeDownloader({this.ytDlp, bool? windows}) : windows = windows ?? Platform.isWindows;
+  YouTubeDownloader({this.ytDlp, this.androidDownloader, bool? windows, bool? macos, bool? android})
+      : windows = windows ?? Platform.isWindows, macos = macos ?? Platform.isMacOS,
+        android = android ?? Platform.isAndroid;
   final YtDlp? ytDlp;
+  final AndroidYouTube? androidDownloader;
   final bool windows;
+  final bool macos;
+  final bool android;
 
   Future<YtDlp?> _desktopDownloader() async {
     if (ytDlp != null) return ytDlp;
@@ -44,7 +50,7 @@ class YouTubeDownloader {
   }
 
   Future<YtDlp> _windowsDownloader() async => await _desktopDownloader() ??
-      (throw DownloadException('The bundled YouTube downloader is missing. Extract the complete Windows release ZIP and try again.'));
+      (throw DownloadException('The bundled YouTube downloader is missing. Reinstall the complete app package and try again.'));
 
   static String? parseId(String text) {
     final raw = text.trim();
@@ -91,7 +97,20 @@ class YouTubeDownloader {
 
   Future<VideoMeta> fetchMeta(String id, {CancelHandle? cancel}) async {
     if (cancel?.cancelled ?? false) throw CancelledException();
-    if (windows) return _desktopMeta(await _windowsDownloader(), id, cancel);
+    if (android) {
+      try {
+        final meta = await (androidDownloader ?? AndroidYouTube()).metadata(id, cancel: cancel);
+        return VideoMeta(id: id, title: meta['title'] as String? ?? 'YouTube $id',
+            author: meta['uploader'] as String? ?? '',
+            duration: meta['duration'] is num
+                ? Duration(milliseconds: ((meta['duration'] as num) * 1000).round()) : null);
+      } on CancelledException {
+        rethrow;
+      } catch (_) {
+        return VideoMeta(id: id, title: 'YouTube $id', author: '');
+      }
+    }
+    if (windows || macos) return _desktopMeta(await _windowsDownloader(), id, cancel);
     final yt = YoutubeExplode();
     try {
       final v = await yt.videos.get(id).timeout(const Duration(seconds: 30));
@@ -126,7 +145,9 @@ class YouTubeDownloader {
   /// Saves the best audio-only stream into [dir] and returns the path.
   Future<String> downloadAudio(String id, Directory dir,
       {void Function(double fraction)? onProgress, CancelHandle? cancel}) async {
-    if (windows) {
+    if (android) return (androidDownloader ?? AndroidYouTube()).download(id, dir,
+        video: false, onProgress: onProgress, cancel: cancel);
+    if (windows || macos) {
       return (await _windowsDownloader()).download(id, dir,
           video: false, onProgress: onProgress, cancel: cancel);
     }
@@ -144,7 +165,9 @@ class YouTubeDownloader {
   /// Saves a video-only stream (no sound) up to [maxHeight] into [dir].
   Future<String> downloadVideo(String id, Directory dir,
       {int maxHeight = 1080, void Function(double fraction)? onProgress, CancelHandle? cancel}) async {
-    if (windows) {
+    if (android) return (androidDownloader ?? AndroidYouTube()).download(id, dir,
+        video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
+    if (windows || macos) {
       return (await _windowsDownloader()).download(id, dir,
           video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
     }

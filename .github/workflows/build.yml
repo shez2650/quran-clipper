@@ -7,7 +7,7 @@ name: Build
 # because macOS minutes are expensive on private repos.
 on:
   push:
-    branches: [main, 'codex/windows-youtube-bundle']
+    branches: [main, 'codex/windows-youtube-bundle', 'codex/macos-android-youtube-bundle']
     tags: ['v*']
   workflow_dispatch:
 
@@ -33,7 +33,7 @@ jobs:
       - run: flutter test
 
   android:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/macos-android-youtube-bundle' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: test
     permissions:
       contents: write
@@ -84,7 +84,7 @@ jobs:
     needs: test
     permissions:
       contents: write
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/macos-android-youtube-bundle'
     # Intel runners: Apple Silicon ones are often too busy to pick the job up.
     # The app is built universal (arm64 + x86_64) either way.
     runs-on: macos-15-intel
@@ -97,6 +97,8 @@ jobs:
       # Runs the export code through the FFmpeg bundled with the app.
       - run: flutter test integration_test -d macos
       - run: flutter build macos --release --build-number ${{ github.run_number }}
+      - name: Bundle pinned YouTube dependencies
+        run: bash tool/bundle_macos_downloader.sh 'build/macos/Build/Products/Release/Quran Clipper.app'
       - name: Zip app
         run: |
           APP="build/macos/Build/Products/Release/Quran Clipper.app"
@@ -117,7 +119,7 @@ jobs:
     needs: test
     permissions:
       contents: write
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/windows-youtube-bundle'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/windows-youtube-bundle' || github.ref == 'refs/heads/codex/macos-android-youtube-bundle'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7

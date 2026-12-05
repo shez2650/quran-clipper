@@ -10,13 +10,19 @@ import '../core/cancellation.dart' show CancelHandle, CancelledException;
 String bundledYtDlpPath(String executable) =>
     p.join(p.dirname(executable), 'tools', 'yt-dlp.exe');
 
-Future<String?> findYtDlp({String? executable, bool? windows,
+String bundledMacYtDlpPath(String executable) => p.normalize(p.join(
+    p.dirname(executable), '..', 'Resources', 'tools', 'yt-dlp_macos'));
+
+Future<String?> findYtDlp({String? executable, bool? windows, bool? macos,
     Map<String, String>? environment}) async {
   final win = windows ?? Platform.isWindows;
-  if (!win && !(Platform.isMacOS || Platform.isLinux)) return null;
+  final mac = macos ?? Platform.isMacOS;
+  if (!win && !mac && !Platform.isLinux) return null;
   final env = environment ?? Platform.environment;
   final candidates = <String>[
     if (win) bundledYtDlpPath(executable ?? Platform.resolvedExecutable),
+    if (mac)
+      bundledMacYtDlpPath(executable ?? Platform.resolvedExecutable),
     if (win && env['LOCALAPPDATA'] != null)
       p.join(env['LOCALAPPDATA']!, 'Microsoft', 'WinGet', 'Links', 'yt-dlp.exe'),
     if (!win) ...['/opt/homebrew/bin/yt-dlp', '/usr/local/bin/yt-dlp'],
@@ -51,12 +57,12 @@ class YtDlp {
   final StartDownloader _start;
 
   List<String> get _common {
-    final deno = p.join(p.dirname(executable), 'deno.exe');
+    final deno = p.join(p.dirname(executable), Platform.isWindows ? 'deno.exe' : 'deno');
     return [
       '--ignore-config', '--no-playlist', '--no-plugin-dirs',
       '--no-remote-components', '--no-cache-dir', '--encoding', 'utf-8',
       '--socket-timeout', '20', '--retries', '2', '--fragment-retries', '2',
-      if (Platform.isWindows && File(deno).existsSync())
+      if (File(deno).existsSync())
         ...['--no-js-runtimes', '--js-runtimes', 'deno:$deno'],
     ];
   }
@@ -124,7 +130,7 @@ class YtDlp {
     try {
       process = await _start(executable, arguments);
     } on ProcessException catch (e) {
-      throw YtDlpException('Could not start the YouTube downloader. Extract the complete Windows ZIP again. ${e.message}');
+      throw YtDlpException('Could not start the YouTube downloader. Reinstall the complete app package. ${e.message}');
     }
     var stopping = false;
     var timedOut = false;

@@ -20,7 +20,7 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
 
 1. **Start a project.** Paste a YouTube link, or open a video or audio file (voice recordings work too). On Android you can also **Share → Quran Clipper** from the YouTube app or a file manager. Then choose **Mark and clip**, [**Just add reverb**](#just-add-reverb), or **Keep recording as is**. The third option saves an exact copy in the original format without changing its sound or length, regardless of your export defaults.
    - **On Windows:** copy the video URL from your browser, click **Paste a YouTube link**, check the prefilled URL and click **Import**. No separate yt-dlp installation, PATH setup or browser extension is needed. **Also download the video** enables footage while marking; otherwise you can fetch it later by choosing **Original footage** on export.
-   - YouTube can refuse private, unavailable, restricted or bot-blocked videos. The app shows the reason; try later or open a local file. Android uses the Dart downloader, which YouTube may block; macOS can fall back to a separately installed [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+   - YouTube can refuse private, unavailable, restricted or bot-blocked videos. The app shows the reason; try later or open a local file. The macOS app and Android APK include their YouTube download runtimes; no separate yt-dlp installation is needed. See [platform dependencies](docs/macos-android-downloader.md).
 2. **Mark the recitations.** Play until a recitation begins, press **Mark start**, then press **Mark end** when it stops. Repeat for each recitation.
    - Drag a part's edges on the waveform, nudge them with **− / +** (hold for 1 second steps), or tap a time to type it.
    - Reorder parts by dragging the handle. Rename them from the ⋮ menu.
@@ -94,7 +94,7 @@ Keep a backup of the key. Without it, future APKs can't install over an existing
 |---|---|
 | Cutting, joining, encoding | `ffmpeg_kit_flutter_new` (FFmpeg 8, same build on all platforms). One `-filter_complex` graph per export, built in [lib/core/render.dart](lib/core/render.dart) |
 | Playback | `media_kit` (mpv) |
-| YouTube download | Bundled yt-dlp + Deno on Windows; `youtube_explode_dart` on Android/macOS with a system yt-dlp fallback on desktop |
+| YouTube download | Bundled yt-dlp + Deno on Windows/macOS; packaged yt-dlp/Python/QuickJS on Android |
 | Google sign-in | Loopback OAuth (`googleapis_auth`), the same flow on every device |
 | Upload | YouTube Data API v3 (`googleapis`), resumable upload |
 
