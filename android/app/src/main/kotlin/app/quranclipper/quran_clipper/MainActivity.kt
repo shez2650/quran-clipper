@@ -9,10 +9,36 @@ import android.os.Handler
 import android.os.Looper
 import java.io.File
 import java.util.UUID
+import java.security.MessageDigest
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 
 class MainActivity : FlutterActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val downloaderChannel = "quran_clipper/youtube"
+
+    private fun installPinnedDownloader() = synchronized(this) {
+        val folder = File(noBackupFilesDir, "youtubedl-android/yt-dlp")
+        val target = File(folder, "yt-dlp")
+        val marker = File(folder, "quran-clipper-version")
+        if (target.isFile && marker.exists() && marker.readText() == "2026.10.26") return@synchronized
+        val bytes = resources.openRawResource(R.raw.yt_dlp_pinned).use { it.readBytes() }
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+        if (digest != "e51e69e89489f199530f13d32a4342da3ddb2cf34842f364603a066db05afbf3") {
+            throw IOException("Bundled YouTube downloader failed its integrity check")
+        }
+        folder.mkdirs()
+        val replacement = File.createTempFile("yt-dlp-", ".tmp", folder)
+        try {
+            replacement.writeBytes(bytes)
+            if (!replacement.renameTo(target)) throw IOException("Could not install the bundled YouTube downloader")
+            marker.writeText("2026.10.26")
+        } finally {
+            replacement.delete()
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -33,6 +59,32 @@ class MainActivity : FlutterActivity() {
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, downloaderChannel)
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "runtimeCheck" -> Thread {
+                    try {
+                        YoutubeDL.init(applicationContext)
+                        installPinnedDownloader()
+                        val qjs = File(applicationInfo.nativeLibraryDir, "libqjs.so")
+                        val process = ProcessBuilder(qjs.path, "-e", "print('QURAN_CLIPPER_JS_OK')")
+                            .redirectErrorStream(true).start()
+                        if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                            process.destroyForcibly()
+                            throw IOException("QuickJS did not respond")
+                        }
+                        val jsOutput = process.inputStream.bufferedReader().readText().trim()
+                        val version = YoutubeDL.execute(YoutubeDLRequest("--version")).out.trim()
+                        val archive = File(noBackupFilesDir, "youtubedl-android/yt-dlp/yt-dlp")
+                        val ejs = ZipFile(archive).use {
+                            it.getEntry("yt_dlp_ejs/yt/solver/core.min.js") != null
+                        }
+                        main.post { result.success(mapOf("version" to version,
+                            "quickjs" to (process.exitValue() == 0 && jsOutput == "QURAN_CLIPPER_JS_OK"),
+                            "ejs" to ejs)) }
+                    } catch (e: Exception) {
+                        main.post { result.error("youtube_runtime", e.message ?: e.toString(), null) }
+                    } catch (e: LinkageError) {
+                        main.post { result.error("youtube_runtime", e.message ?: e.toString(), null) }
+                    }
+                }.start()
                 "cancel" -> {
                     val id = call.argument<String>("requestId") ?: ""
                     result.success(YoutubeDL.destroyProcessById(id))
@@ -44,7 +96,13 @@ class MainActivity : FlutterActivity() {
                     } else {
                         Thread {
                             try {
-                                YoutubeDL.init(applicationContext)
+                                try {
+                                    YoutubeDL.init(applicationContext)
+                                    installPinnedDownloader()
+                                } catch (e: Exception) {
+                                    main.post { result.error("youtube_runtime", e.message ?: e.toString(), null) }
+                                    return@Thread
+                                }
                                 val request = YoutubeDLRequest("https://www.youtube.com/watch?v=$videoId")
                                 request.addOption("--ignore-config")
                                 request.addOption("--no-playlist")

@@ -151,7 +151,7 @@ class YouTubeDownloader {
             video: false, onProgress: onProgress, cancel: cancel);
       } on CancelledException {
         rethrow;
-      } on DownloadException {
+      } on AndroidRuntimeException {
         return _explode(id, dir, video: false, onProgress: onProgress, cancel: cancel);
       }
     }
@@ -179,7 +179,7 @@ class YouTubeDownloader {
             video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
       } on CancelledException {
         rethrow;
-      } on DownloadException {
+      } on AndroidRuntimeException {
         return _explode(id, dir, video: true, maxHeight: maxHeight,
             onProgress: onProgress, cancel: cancel);
       }
