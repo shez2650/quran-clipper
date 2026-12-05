@@ -37,6 +37,7 @@ class FakeProcess extends Fake implements Process {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late Directory dir;
   setUp(() async => dir = await Directory.systemTemp.createTemp('qc downloader spaces '));
   tearDown(() async => dir.delete(recursive: true));
