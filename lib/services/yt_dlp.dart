@@ -26,7 +26,7 @@ Future<String?> findYtDlp({String? executable, bool? windows, bool? macos,
     if (win && env['LOCALAPPDATA'] != null)
       p.join(env['LOCALAPPDATA']!, 'Microsoft', 'WinGet', 'Links', 'yt-dlp.exe'),
     if (!win) ...['/opt/homebrew/bin/yt-dlp', '/usr/local/bin/yt-dlp'],
-    for (final folder in (env['PATH'] ?? env['Path'] ?? '').split(win ? ';' : ':'))
+    for (final folder in (env['PATH'] ?? env['Path'] ?? '').split(Platform.isWindows ? ';' : ':'))
       if (folder.trim().isNotEmpty)
         p.join(folder.replaceAll('"', ''), win ? 'yt-dlp.exe' : 'yt-dlp'),
   ];
