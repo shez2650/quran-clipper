@@ -25,11 +25,11 @@ class AndroidYouTube {
         }
       }
     });
-    var sentCancel = false;
     final timer = Timer.periodic(const Duration(milliseconds: 100), (_) {
-      if ((cancel?.cancelled ?? false) && !sentCancel) {
-        sentCancel = true;
-        unawaited(channel.invokeMethod('cancel', {'requestId': requestId}));
+      // Initialization may still be unpacking Python when cancellation arrives.
+      if (cancel?.cancelled ?? false) {
+        unawaited(channel.invokeMethod<bool>('cancel', {'requestId': requestId})
+            .catchError((_) => false));
       }
     });
     try {

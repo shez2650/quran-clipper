@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:quran_clipper/core/cancellation.dart';
 import 'package:quran_clipper/services/downloader.dart';
+import 'package:quran_clipper/services/android_youtube.dart';
 import 'package:quran_clipper/services/yt_dlp.dart';
 
 class FakeProcess extends Fake implements Process {
@@ -73,6 +75,31 @@ void main() {
     expect(await findYtDlp(executable: app, windows: false, macos: true, environment: env), bundled.path);
     await bundled.delete();
     expect(await findYtDlp(executable: app, windows: false, macos: true, environment: env), system.path);
+  });
+
+  test('Android native channel hands metadata and media to the existing importer', () async {
+    const channel = MethodChannel('quran_clipper/youtube-test');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final args = call.arguments as Map;
+      expect(args['videoId'], 'BaW_jenozKc');
+      if (call.method == 'metadata') {
+        return '{"title":"Recitation","uploader":"Reader","duration":8}';
+      }
+      final path = p.join(args['directory'] as String, 'audio.m4a');
+      await File(path).writeAsString('media');
+      return path;
+    });
+    try {
+      final dl = YouTubeDownloader(windows: false, macos: false, android: true,
+          androidDownloader: AndroidYouTube(channel: channel));
+      expect((await dl.fetchMeta('BaW_jenozKc')).title, 'Recitation');
+      final path = await dl.downloadAudio('BaW_jenozKc', dir);
+      expect(await File(path).readAsString(), 'media');
+      expect((await dir.list().where((e) => e is Directory).toList()), isEmpty);
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+    }
   });
 
   test('accepts video URLs and shared text, rejects foreign hosts and playlists', () {
