@@ -20,10 +20,13 @@ class _FakeYouTube extends YouTubeService {
   int uploads = 0, signIns = 0, playlistAdds = 0;
   String? sentPrivacy;
   bool? sentMadeForKids;
-  final uploadDone = Completer<UploadResult>();
+  String? sentPlaylistId;
+  Completer<UploadResult> uploadDone = Completer<UploadResult>();
   final addedVideos = <String>[];
   String channel = 'My channel';
   Object? channelError;
+  Object? playlistsError;
+  Completer<List<PlaylistRef>>? playlistsGate;
   Completer<void>? playlistStep;
   Object? playlistError;
 
@@ -40,7 +43,11 @@ class _FakeYouTube extends YouTubeService {
   }
 
   @override
-  Future<List<PlaylistRef>> playlists() async => const [PlaylistRef('PL1', 'Recitations', 'private')];
+  Future<List<PlaylistRef>> playlists() async {
+    if (playlistsGate case final gate?) return gate.future;
+    if (playlistsError case final e?) throw e;
+    return const [PlaylistRef('PL1', 'Recitations', 'private')];
+  }
 
   @override
   Future<UploadResult> upload({
@@ -56,6 +63,7 @@ class _FakeYouTube extends YouTubeService {
     uploads++;
     sentPrivacy = privacy;
     sentMadeForKids = madeForKids;
+    sentPlaylistId = playlistId;
     onProgress?.call(0.4);
     return uploadDone.future;
   }
@@ -90,9 +98,11 @@ void main() {
     await SettingsStore.init(secrets: PrefsSecretStore(await SharedPreferences.getInstance()));
   });
 
-  Future<void> open(WidgetTester t, {Object? channelError}) async {
+  Future<void> open(WidgetTester t, {Object? channelError, Object? playlistsError}) async {
     // Made inside the test, so its futures complete in the test's own time.
-    yt = _FakeYouTube()..channelError = channelError;
+    yt = _FakeYouTube()
+      ..channelError = channelError
+      ..playlistsError = playlistsError;
     t.view.physicalSize = const Size(900, 1800);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
@@ -307,6 +317,61 @@ void main() {
       await t.pump();
       expect(yt.uploads, 1);
       expect(yt.sentMadeForKids, isFalse);
+    });
+
+    testWidgets('nothing is added to a hidden playlist when playlists fail or after signing out', (t) async {
+      await open(t, playlistsError: Exception('playlists down'));
+      expect(find.text('Your playlists could not be loaded'), findsOneWidget);
+      await answerAndUpload(t);
+      await t.pump();
+      expect(yt.uploads, 1);
+      expect(yt.sentPlaylistId, isNull);
+      expect(SettingsStore.instance.lastPlaylistId, 'PL1', reason: 'saved choice is kept until playlists load');
+      yt.uploadDone.complete(const UploadResult(videoId: 'vid123'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Close'));
+      await t.pumpAndSettle();
+
+      await open(t);
+      await t.tap(find.text('Sign out'));
+      await t.pumpAndSettle();
+      yt.channel = 'Another channel';
+      yt.playlistsError = Exception('playlists down');
+      await t.tap(find.text('Sign in with Google'));
+      await t.pumpAndSettle();
+      expect(find.text('Another channel'), findsOneWidget);
+      expect(find.text('Your playlists could not be loaded'), findsOneWidget);
+      await answerAndUpload(t);
+      await t.pump();
+      expect(yt.uploads, 1);
+      expect(yt.sentPlaylistId, isNull);
+    });
+
+    testWidgets('failed upload resets progress so later actions stay unlocked', (t) async {
+      await open(t, playlistsError: Exception('down'));
+      await answerAndUpload(t);
+      await t.pump();
+      expect(find.text('Uploading… 40%'), findsOneWidget);
+      yt.uploadDone.completeError(Exception('network'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('Uploading…'), findsNothing);
+
+      yt.playlistsGate = Completer<List<PlaylistRef>>();
+      await t.tap(find.text('Retry'));
+      await t.pump();
+      expect(find.textContaining('Uploading…'), findsNothing);
+      expect(t.widget<TextField>(find.widgetWithText(TextField, 'Title')).enabled, isTrue);
+      yt.playlistsGate!.complete(const [PlaylistRef('PL1', 'Recitations', 'private')]);
+      await t.pumpAndSettle();
+    });
+
+    testWidgets('new playlist dialog closes cleanly', (t) async {
+      await open(t);
+      await t.tap(find.byTooltip('New playlist'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Cancel'));
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
     });
 
     for (final madeForKids in [true, false]) {

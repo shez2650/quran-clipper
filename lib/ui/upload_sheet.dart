@@ -109,36 +109,24 @@ class _UploadSheetState extends State<UploadSheet> {
     if (yt.isSignedIn) {
       await _loadAccount();
     } else {
-      setState(() => _playlists = null);
+      setState(() {
+        _playlists = null;
+        _playlistId = null;
+      });
     }
   }
 
   Future<void> _newPlaylist() async {
-    final ctrl = TextEditingController(text: 'Quran recitations');
-    try {
-      final name = await showDialog<String>(
-        context: context,
-        builder: (c) => AlertDialog(
-          title: const Text('New private playlist'),
-          content: TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-            FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Create')),
-          ],
-        ),
-      );
-      if (name == null || name.trim().isEmpty || !mounted) return;
-      await _guard(() async {
-        final p = await yt.createPlaylist(name.trim());
-        if (!mounted) return;
-        setState(() {
-          _playlists = [...?_playlists, p];
-          _playlistId = p.id;
-        });
+    final name = await showDialog<String>(context: context, builder: (_) => const _NewPlaylistDialog());
+    if (name == null || name.trim().isEmpty || !mounted) return;
+    await _guard(() async {
+      final p = await yt.createPlaylist(name.trim());
+      if (!mounted) return;
+      setState(() {
+        _playlists = [...?_playlists, p];
+        _playlistId = p.id;
       });
-    } finally {
-      ctrl.dispose();
-    }
+    });
   }
 
   Future<void> _upload() async {
@@ -148,21 +136,26 @@ class _UploadSheetState extends State<UploadSheet> {
       return;
     }
     await _guard(() async {
+      final playlistId = _playlists == null ? null : _playlistId;
       SettingsStore.instance.youtubePrivacy = _privacy;
-      SettingsStore.instance.lastPlaylistId = _playlistId;
+      if (_playlists != null) SettingsStore.instance.lastPlaylistId = playlistId;
       SettingsStore.instance.youtubeCategory = _category;
       setState(() => _progress = 0);
-      final result = await yt.upload(
-        file: File(widget.videoPath),
-        title: youtubeTitle(_title.text, fallback: youtubeTitle(widget.title)),
-        description: _desc.text,
-        madeForKids: madeForKids,
-        privacy: _privacy,
-        categoryId: _category,
-        playlistId: _playlistId,
-        onProgress: (f) => mounted ? setState(() => _progress = f) : null,
-      );
-      if (mounted) setState(() => _uploaded = result);
+      try {
+        final result = await yt.upload(
+          file: File(widget.videoPath),
+          title: youtubeTitle(_title.text, fallback: youtubeTitle(widget.title)),
+          description: _desc.text,
+          madeForKids: madeForKids,
+          privacy: _privacy,
+          categoryId: _category,
+          playlistId: playlistId,
+          onProgress: (f) => mounted ? setState(() => _progress = f) : null,
+        );
+        if (mounted) setState(() => _uploaded = result);
+      } finally {
+        if (mounted) setState(() => _progress = null);
+      }
     });
   }
 
@@ -187,7 +180,12 @@ class _UploadSheetState extends State<UploadSheet> {
     } catch (e) {
       if (mounted) setState(() => _error = 'Signed out, but the saved sign-in could not be removed from this device: $e');
     }
-    if (mounted) setState(() => _playlists = null);
+    if (mounted) {
+      setState(() {
+        _playlists = null;
+        _playlistId = null;
+      });
+    }
   }
 
   @override
@@ -438,4 +436,33 @@ class _UploadSheetState extends State<UploadSheet> {
           ),
         ),
       ];
+}
+
+/// Dialog that owns its [TextEditingController] so it stays alive while the
+/// closing animation finishes.
+class _NewPlaylistDialog extends StatefulWidget {
+  const _NewPlaylistDialog();
+
+  @override
+  State<_NewPlaylistDialog> createState() => _NewPlaylistDialogState();
+}
+
+class _NewPlaylistDialogState extends State<_NewPlaylistDialog> {
+  final _ctrl = TextEditingController(text: 'Quran recitations');
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('New private playlist'),
+        content: TextField(controller: _ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(context, v)),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, _ctrl.text), child: const Text('Create')),
+        ],
+      );
 }
