@@ -80,14 +80,16 @@ h1{font-weight:600}p{color:#bfd3cc}
 /// Google sign-in (loopback OAuth, same flow on every platform) and YouTube
 /// Data API calls.
 class YouTubeService {
-  YouTubeService._();
+  YouTubeService._() : _testClient = null;
 
-  /// For tests: a stand-in for the real service.
+  /// For tests: a stand-in for the real service, or the real one sending its
+  /// requests to [client].
   @visibleForTesting
-  YouTubeService.forTesting();
+  YouTubeService.forTesting({http.Client? client}) : _testClient = client;
 
   static final instance = YouTubeService._();
 
+  final http.Client? _testClient;
   AutoRefreshingAuthClient? _client;
   StreamSubscription<AccessCredentials>? _updates;
   String? channelTitle;
@@ -170,6 +172,7 @@ class YouTubeService {
   }
 
   Future<yt.YouTubeApi> _api() async {
+    if (_testClient != null) return yt.YouTubeApi(_testClient);
     if (_client == null) {
       final saved = _settings.googleCredentials;
       if (saved == null) throw YouTubeAuthException('Sign in to YouTube first.');
@@ -231,10 +234,12 @@ class YouTubeService {
 
   /// Uploads [file]. Once YouTube has the video, a failure to add it to
   /// [playlistId] is reported in the result instead of thrown, so the video
-  /// isn't uploaded twice.
+  /// isn't uploaded twice. [madeForKids] is the uploader's own answer to
+  /// YouTube's audience question, so it has no default.
   Future<UploadResult> upload({
     required File file,
     required String title,
+    required bool madeForKids,
     String description = '',
     String privacy = 'private',
     String categoryId = '27',
@@ -242,7 +247,7 @@ class YouTubeService {
     void Function(double fraction)? onProgress,
   }) =>
       StayAwake.during('Uploading to YouTube…', () async {
-        final videoId = await _upload(file, title, description, privacy, categoryId, onProgress);
+        final videoId = await _upload(file, title, description, privacy, categoryId, madeForKids, onProgress);
         if (playlistId == null) return UploadResult(videoId: videoId);
         try {
           await addToPlaylist(videoId, playlistId);
@@ -265,7 +270,7 @@ class YouTubeService {
       });
 
   Future<String> _upload(File file, String title, String description, String privacy, String categoryId,
-          void Function(double fraction)? onProgress) =>
+          bool madeForKids, void Function(double fraction)? onProgress) =>
       _guard((api) async {
         final length = await file.length();
         if (length <= 0) throw FileSystemException('The video file is empty.', file.path);
@@ -282,7 +287,7 @@ class YouTubeService {
               description: description,
               categoryId: youtubeCategories.containsKey(categoryId) ? categoryId : '27',
             ),
-            status: yt.VideoStatus(privacyStatus: privacy, selfDeclaredMadeForKids: false),
+            status: yt.VideoStatus(privacyStatus: privacy, selfDeclaredMadeForKids: madeForKids),
           ),
           ['snippet', 'status'],
           uploadMedia: yt.Media(stream, length, contentType: mimeTypeFor(file.path)),

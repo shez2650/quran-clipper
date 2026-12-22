@@ -43,6 +43,11 @@ class _UploadSheetState extends State<UploadSheet> {
   late final _desc = TextEditingController(text: widget.description);
   String _privacy = SettingsStore.instance.youtubePrivacy;
   String _category = SettingsStore.instance.youtubeCategory;
+
+  /// Made for kids or not, as YouTube requires the uploader to say. Never
+  /// guessed or remembered from another video: null until answered.
+  bool? _madeForKids;
+  bool _askAudience = false;
   List<PlaylistRef>? _playlists;
   String? _playlistId = SettingsStore.instance.lastPlaylistId;
   bool _busy = false;
@@ -136,22 +141,30 @@ class _UploadSheetState extends State<UploadSheet> {
     }
   }
 
-  Future<void> _upload() => _guard(() async {
-        SettingsStore.instance.youtubePrivacy = _privacy;
-        SettingsStore.instance.lastPlaylistId = _playlistId;
-        SettingsStore.instance.youtubeCategory = _category;
-        setState(() => _progress = 0);
-        final result = await yt.upload(
-          file: File(widget.videoPath),
-          title: youtubeTitle(_title.text, fallback: youtubeTitle(widget.title)),
-          description: _desc.text,
-          privacy: _privacy,
-          categoryId: _category,
-          playlistId: _playlistId,
-          onProgress: (f) => mounted ? setState(() => _progress = f) : null,
-        );
-        if (mounted) setState(() => _uploaded = result);
-      });
+  Future<void> _upload() async {
+    final madeForKids = _madeForKids;
+    if (madeForKids == null) {
+      setState(() => _askAudience = true);
+      return;
+    }
+    await _guard(() async {
+      SettingsStore.instance.youtubePrivacy = _privacy;
+      SettingsStore.instance.lastPlaylistId = _playlistId;
+      SettingsStore.instance.youtubeCategory = _category;
+      setState(() => _progress = 0);
+      final result = await yt.upload(
+        file: File(widget.videoPath),
+        title: youtubeTitle(_title.text, fallback: youtubeTitle(widget.title)),
+        description: _desc.text,
+        madeForKids: madeForKids,
+        privacy: _privacy,
+        categoryId: _category,
+        playlistId: _playlistId,
+        onProgress: (f) => mounted ? setState(() => _progress = f) : null,
+      );
+      if (mounted) setState(() => _uploaded = result);
+    });
+  }
 
   /// Adds the video that's already on YouTube to the playlist, without
   /// uploading it again. With [signInFirst] (the sign-in expired meanwhile)
@@ -283,17 +296,6 @@ class _UploadSheetState extends State<UploadSheet> {
     }
     final uploading = _busy && _progress != null;
     return [
-      if (yt.channelTitle != null)
-        Row(children: [
-          const Icon(Icons.account_circle_outlined, size: 20),
-          const SizedBox(width: 6),
-          Expanded(child: Text(yt.channelTitle!, style: t.textTheme.bodyMedium)),
-          TextButton(
-            onPressed: _busy ? null : _signOut,
-            child: const Text('Sign out'),
-          ),
-        ]),
-      const SizedBox(height: 8),
       TextField(controller: _title, enabled: !uploading, decoration: const InputDecoration(labelText: 'Title'), maxLength: 100),
       const SizedBox(height: 4),
       TextField(
@@ -303,25 +305,6 @@ class _UploadSheetState extends State<UploadSheet> {
         minLines: 2,
         maxLines: 5,
       ),
-      const SizedBox(height: 12),
-      DropdownButtonFormField<String>(
-        initialValue: _privacy,
-        decoration: const InputDecoration(labelText: 'Visibility'),
-        items: const [
-          DropdownMenuItem(value: 'private', child: Text('Private')),
-          DropdownMenuItem(value: 'unlisted', child: Text('Unlisted')),
-          DropdownMenuItem(value: 'public', child: Text('Public')),
-        ],
-        onChanged: uploading ? null : (v) => setState(() => _privacy = v!),
-      ),
-      if (_privacy != 'private')
-        Padding(
-          padding: const EdgeInsets.only(top: 4),
-          child: Text(
-            'Uploads from personal API projects that Google has not reviewed are locked to Private by YouTube.',
-            style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
-          ),
-        ),
       const SizedBox(height: 12),
       DropdownButtonFormField<String>(
         initialValue: _category,
@@ -353,6 +336,40 @@ class _UploadSheetState extends State<UploadSheet> {
         ],
       ),
       const SizedBox(height: 20),
+      Text('Check before uploading', style: t.textTheme.titleMedium),
+      const SizedBox(height: 4),
+      if (yt.channelTitle != null)
+        Row(children: [
+          const Icon(Icons.account_circle_outlined, size: 20),
+          const SizedBox(width: 6),
+          Expanded(child: Text(yt.channelTitle!, style: t.textTheme.bodyMedium)),
+          TextButton(
+            onPressed: _busy ? null : _signOut,
+            child: const Text('Sign out'),
+          ),
+        ]),
+      const SizedBox(height: 12),
+      DropdownButtonFormField<String>(
+        initialValue: _privacy,
+        decoration: const InputDecoration(labelText: 'Visibility'),
+        items: const [
+          DropdownMenuItem(value: 'private', child: Text('Private')),
+          DropdownMenuItem(value: 'unlisted', child: Text('Unlisted')),
+          DropdownMenuItem(value: 'public', child: Text('Public')),
+        ],
+        onChanged: uploading ? null : (v) => setState(() => _privacy = v!),
+      ),
+      if (_privacy != 'private')
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Text(
+            'Uploads from personal API projects that Google has not reviewed are locked to Private by YouTube.',
+            style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+          ),
+        ),
+      const SizedBox(height: 16),
+      ..._audience(t, enabled: !uploading),
+      const SizedBox(height: 20),
       if (uploading) ...[
         Text('Uploading… ${((_progress ?? 0) * 100).toStringAsFixed(0)}%'),
         const SizedBox(height: 8),
@@ -366,4 +383,53 @@ class _UploadSheetState extends State<UploadSheet> {
         ),
     ];
   }
+
+  /// YouTube's audience question. Nothing is chosen until the uploader does.
+  List<Widget> _audience(ThemeData t, {required bool enabled}) => [
+        Text('Is this video made for kids?', style: t.textTheme.titleSmall),
+        const SizedBox(height: 4),
+        Text(
+          'YouTube needs your answer for every video, wherever you live. Comments, personalised ads and some '
+          'other features are turned off on videos made for kids.',
+          style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+        ),
+        RadioGroup<bool>(
+          groupValue: _madeForKids,
+          onChanged: (v) => setState(() {
+            _madeForKids = v;
+            _askAudience = false;
+          }),
+          child: Column(children: [
+            RadioListTile(
+              value: true,
+              enabled: enabled,
+              contentPadding: EdgeInsets.zero,
+              title: const Text("Yes, it's made for kids"),
+            ),
+            RadioListTile(
+              value: false,
+              enabled: enabled,
+              contentPadding: EdgeInsets.zero,
+              title: const Text("No, it's not made for kids"),
+            ),
+          ]),
+        ),
+        if (_askAudience)
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              'Choose whether this video is made for kids before uploading.',
+              style: TextStyle(color: t.colorScheme.error),
+            ),
+          ),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: TextButton.icon(
+            onPressed: () => launchUrl(Uri.parse('https://support.google.com/youtube/answer/9527654?hl=en'),
+                mode: LaunchMode.externalApplication),
+            icon: const Icon(Icons.open_in_new, size: 16),
+            label: const Text('How to decide'),
+          ),
+        ),
+      ];
 }

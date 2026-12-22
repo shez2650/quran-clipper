@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:quran_clipper/services/storage.dart';
 import 'package:quran_clipper/services/youtube_service.dart';
 import 'package:quran_clipper/ui/upload_sheet.dart';
@@ -15,6 +18,8 @@ class _FakeYouTube extends YouTubeService {
 
   bool signedIn = true;
   int uploads = 0, signIns = 0, playlistAdds = 0;
+  String? sentPrivacy;
+  bool? sentMadeForKids;
   final uploadDone = Completer<UploadResult>();
   Completer<void>? playlistStep;
   Object? playlistError;
@@ -35,6 +40,7 @@ class _FakeYouTube extends YouTubeService {
   Future<UploadResult> upload({
     required File file,
     required String title,
+    required bool madeForKids,
     String description = '',
     String privacy = 'private',
     String categoryId = '27',
@@ -42,6 +48,8 @@ class _FakeYouTube extends YouTubeService {
     void Function(double fraction)? onProgress,
   }) {
     uploads++;
+    sentPrivacy = privacy;
+    sentMadeForKids = madeForKids;
     onProgress?.call(0.4);
     return uploadDone.future;
   }
@@ -95,6 +103,12 @@ void main() {
     expect(find.text('Upload to YouTube'), findsOneWidget);
   }
 
+  Future<void> answerAndUpload(WidgetTester t, {String answer = "No, it's not made for kids"}) async {
+    await t.tap(find.text(answer));
+    await t.pump();
+    await t.tap(find.text('Upload'));
+  }
+
   /// Tries every way of closing the sheet without its own buttons.
   Future<void> tryToDismiss(WidgetTester t) async {
     // Dragging it down, from the very top where a drag handle would be...
@@ -124,7 +138,7 @@ void main() {
 
   testWidgets('stays open however it is pushed while the video is uploading', (t) async {
     await open(t);
-    await t.tap(find.text('Upload'));
+    await answerAndUpload(t);
     await t.pump();
     expect(find.text('Uploading… 40%'), findsOneWidget);
     expect(find.byTooltip('Close'), findsNothing);
@@ -138,7 +152,7 @@ void main() {
 
   testWidgets('stays open while the playlist step is retried', (t) async {
     await open(t);
-    await t.tap(find.text('Upload'));
+    await answerAndUpload(t);
     await t.pump();
     yt.uploadDone.complete(UploadResult(videoId: 'vid123', playlistId: 'PL1', playlistError: Exception('backend busy')));
     await t.pumpAndSettle();
@@ -157,7 +171,7 @@ void main() {
 
   testWidgets('when the sign-in expired at the playlist step, signs in again and adds the same video', (t) async {
     await open(t);
-    await t.tap(find.text('Upload'));
+    await answerAndUpload(t);
     await t.pump();
     // The upload worked; adding it to the playlist found the sign-in expired
     // (and was signed out by that).
@@ -180,7 +194,7 @@ void main() {
 
   testWidgets('a retry that fails again keeps the video and says why', (t) async {
     await open(t);
-    await t.tap(find.text('Upload'));
+    await answerAndUpload(t);
     await t.pump();
     yt.uploadDone.complete(UploadResult(videoId: 'vid123', playlistId: 'PL1', playlistError: Exception('first')));
     await t.pumpAndSettle();
@@ -195,5 +209,83 @@ void main() {
     await t.pumpAndSettle();
     expect(find.textContaining('could not be added to the playlist'), findsNothing);
     expect(yt.uploads, 1);
+  });
+
+  group('made for kids', () {
+    const prompt = 'Choose whether this video is made for kids before uploading.';
+
+    testWidgets('must be answered before anything is sent, and starts private', (t) async {
+      await open(t);
+      expect(t.widget<RadioGroup<bool>>(find.byType(RadioGroup<bool>)).groupValue, isNull);
+      expect(find.text(prompt), findsNothing);
+      expect(find.text('My channel'), findsOneWidget);
+      expect(find.text('Private'), findsOneWidget);
+      await t.tap(find.text('Upload'));
+      await t.pump();
+      expect(find.text(prompt), findsOneWidget);
+      expect(yt.uploads, 0);
+      expect(find.byTooltip('Close'), findsOneWidget, reason: 'nothing is running');
+
+      await t.tap(find.text("Yes, it's made for kids"));
+      await t.pump();
+      expect(find.text(prompt), findsNothing);
+      await t.tap(find.text('Upload'));
+      await t.pump();
+      expect(yt.uploads, 1);
+      expect(yt.sentMadeForKids, isTrue);
+      expect(yt.sentPrivacy, 'private');
+    });
+
+    testWidgets('"not made for kids" is passed on, and the answer is not remembered', (t) async {
+      await open(t);
+      await answerAndUpload(t);
+      await t.pump();
+      expect(yt.sentMadeForKids, isFalse);
+      yt.uploadDone.complete(const UploadResult(videoId: 'vid123'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Close'));
+      await t.pumpAndSettle();
+      await open(t);
+      expect(t.widget<RadioGroup<bool>>(find.byType(RadioGroup<bool>)).groupValue, isNull);
+    });
+
+    testWidgets('is not decided by the title, category or visibility', (t) async {
+      SettingsStore.instance.youtubePrivacy = 'unlisted';
+      await open(t);
+      expect(find.text('Unlisted'), findsOneWidget, reason: 'the remembered visibility is in view');
+      await t.enterText(find.widgetWithText(TextField, 'Title'), 'Quran for children');
+      for (final (from, to) in [('Education', 'Music'), ('Unlisted', 'Public')]) {
+        await t.tap(find.text(from));
+        await t.pumpAndSettle();
+        await t.tap(find.text(to).last);
+        await t.pumpAndSettle();
+      }
+      await t.tap(find.text('Upload'));
+      await t.pump();
+      expect(find.text(prompt), findsOneWidget);
+      expect(yt.uploads, 0);
+    });
+
+    for (final madeForKids in [true, false]) {
+      test('$madeForKids is what YouTube is sent', () async {
+        final dir = await Directory.systemTemp.createTemp('qc upload ');
+        addTearDown(() => dir.delete(recursive: true));
+        final video = File('${dir.path}/video.mp4')..writeAsStringSync('video');
+        final requests = <http.Request>[];
+        final service = YouTubeService.forTesting(client: MockClient((r) async {
+          requests.add(r);
+          return requests.length == 1
+              ? http.Response('', 200, headers: {'location': 'https://upload.test/session'})
+              : http.Response('{"id": "vid123"}', 200, headers: {'content-type': 'application/json'});
+        }));
+        final result = await service.upload(file: video, title: 'Al-Mulk', madeForKids: madeForKids);
+        expect(result.videoId, 'vid123');
+        expect(requests, hasLength(2));
+        expect(requests.first.url.queryParametersAll['part'], containsAll(['snippet', 'status']));
+        final status = (jsonDecode(requests.first.body) as Map)['status'] as Map;
+        expect(status, {'privacyStatus': 'private', 'selfDeclaredMadeForKids': madeForKids});
+        expect(requests.last.body, 'video');
+      });
+    }
   });
 }
