@@ -1,15 +1,23 @@
 name: Build
 
-# Every push: tests + Android build.
+# Pushes to main and pull requests: tests, an Android build check and the
+# packaged Android downloader on an emulator.
 # Tags like v1.2.0 (or a manual run): also macOS and Windows. On a tag each
 # platform attaches its own build to the GitHub Release as soon as it's done,
-# so one slow or stuck platform doesn't hold up the others. Desktop builds are skipped on plain pushes
-# because macOS minutes are expensive on private repos.
+# so one slow or stuck platform doesn't hold up the others. Desktop builds are
+# skipped otherwise because macOS minutes are expensive on private repos.
+#
+# Only the tag-release jobs can write to the repository or see the Android
+# signing key; every other job is read-only and builds debug-signed.
 on:
   push:
-    branches: [main, 'codex/windows-youtube-bundle', 'codex/macos-android-youtube-bundle', 'codex/android-youtube-ejs-fix']
+    branches: [main]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -32,8 +40,43 @@ jobs:
       - run: flutter analyze
       - run: flutter test
 
+  # A release build check without the signing key (debug-signed).
   android:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/macos-android-youtube-bundle' || github.ref == 'refs/heads/codex/android-youtube-ejs-fix' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Verify pinned Android yt-dlp and EJS
+        run: |
+          python - <<'PY'
+          import hashlib, zipfile
+          path = 'android/app/src/main/res/raw/yt_dlp_pinned'
+          assert hashlib.sha256(open(path, 'rb').read()).hexdigest() == 'e51e69e89489f199530f13d32a4342da3ddb2cf34842f364603a066db05afbf3'
+          with zipfile.ZipFile(path) as archive:
+              assert "__version__ = '2026.10.26'" in archive.read('yt_dlp/version.py').decode()
+              assert archive.getinfo('yt_dlp_ejs/yt/solver/core.min.js').file_size > 0
+          PY
+      - run: >-
+          flutter build apk --release --target-platform android-arm64
+          --android-project-arg=abiFilters=arm64-v8a --build-number ${{ github.run_number }}
+      - run: mv build/app/outputs/flutter-apk/app-release.apk ci-debug-signed-android.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: ci-debug-signed-android.apk
+
+  # Tags only: the signed APK that installs over earlier versions.
+  android-release:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: test
     permissions:
       contents: write
@@ -65,7 +108,9 @@ jobs:
         run: |
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-      - run: flutter build apk --release --target-platform android-arm64 --build-number ${{ github.run_number }}
+      - run: >-
+          flutter build apk --release --target-platform android-arm64
+          --android-project-arg=abiFilters=arm64-v8a --build-number ${{ github.run_number }}
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -79,22 +124,26 @@ jobs:
           else
             mv build/app/outputs/flutter-apk/app-release.apk ci-debug-signed-android.apk
           fi
+          rm -f "$RUNNER_TEMP/release.jks"
       - uses: actions/upload-artifact@v7
         with:
           name: android
           path: '*.apk'
       - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v') && hashFiles('QuranClipper-android.apk') != ''
+        if: hashFiles('QuranClipper-android.apk') != ''
         uses: softprops/action-gh-release@v3
         with:
           files: QuranClipper-android.apk
           overwrite_files: true
 
+  # On a real Android system: the packaged Python/QuickJS downloader starts,
+  # the app's own native code (Keystore secrets, keep-alive service) works, and
+  # exports run through the FFmpegKit build the app ships, whose option parser
+  # differs from desktop FFmpeg.
   android-runtime:
-    if: github.ref == 'refs/heads/codex/android-youtube-ejs-fix'
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -114,13 +163,16 @@ jobs:
         with:
           api-level: 33
           arch: x86_64
-          script: flutter test integration_test/android_youtube_runtime_test.dart -d emulator-5554
+          # One file at a time: each installs the same app, and running them
+          # together lets one install stop the other's test part-way.
+          script: |
+            flutter test integration_test/android_youtube_runtime_test.dart -d emulator-5554
+            flutter test integration_test/android_platform_test.dart -d emulator-5554
+            flutter test integration_test/reverb_test.dart -d emulator-5554
 
   macos:
     needs: test
-    permissions:
-      contents: write
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/macos-android-youtube-bundle'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     # Intel runners: Apple Silicon ones are often too busy to pick the job up.
     # The app is built universal (arm64 + x86_64) either way.
     runs-on: macos-15-intel
@@ -133,37 +185,50 @@ jobs:
       - run: flutter build macos --release --build-number ${{ github.run_number }}
       - name: Bundle pinned YouTube dependencies
         run: bash tool/bundle_macos_downloader.sh 'build/macos/Build/Products/Release/Quran Clipper.app'
-      - name: Verify bundled tools without system downloader
-        run: |
-          TOOLS='build/macos/Build/Products/Release/Quran Clipper.app/Contents/Resources/tools'
-          test "$(PATH=/usr/bin:/bin "$TOOLS/yt-dlp_macos" --ignore-config --version)" = '2026.10.26'
-          test "$(PATH=/usr/bin:/bin "$TOOLS/deno" --version | head -1)" = 'deno 2.9.8 (stable, release, x86_64-apple-darwin)'
-          lipo -archs "$TOOLS/deno" | grep -q x86_64
-          lipo -archs "$TOOLS/deno" | grep -q arm64
-      - name: Zip app
+      - name: Sign and zip app
         run: |
           APP="build/macos/Build/Products/Release/Quran Clipper.app"
           codesign --force --deep --sign - "$APP"
           ditto -c -k --keepParent "$APP" QuranClipper-macos.zip
+      # Checks what users get: the signed app, unpacked from the zip, with no
+      # system downloader on PATH.
+      - name: Verify bundled tools in the packaged app
+        run: |
+          rm -rf package-check
+          mkdir package-check
+          ditto -x -k QuranClipper-macos.zip package-check
+          TOOLS='package-check/Quran Clipper.app/Contents/Resources/tools'
+          test "$(PATH=/usr/bin:/bin "$TOOLS/yt-dlp_macos" --ignore-config --version)" = '2026.10.26'
+          PATH=/usr/bin:/bin "$TOOLS/deno" --version | head -1 | grep -q '^deno 2\.9\.8 '
+          lipo -archs "$TOOLS/deno" | grep -q x86_64
+          lipo -archs "$TOOLS/deno" | grep -q arm64
+      # Runs the export code through the FFmpeg bundled with the app, before
+      # anything is published.
+      - run: flutter test integration_test -d macos
+        timeout-minutes: 20
       - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: QuranClipper-macos.zip
-      # Runs the export code through the FFmpeg bundled with the app.
-      - run: flutter test integration_test -d macos
-        timeout-minutes: 20
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
+
+  macos-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: macos
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos
+      - uses: softprops/action-gh-release@v3
         with:
           files: QuranClipper-macos.zip
           overwrite_files: true
 
   windows:
     needs: test
-    permissions:
-      contents: write
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/codex/windows-youtube-bundle' || github.ref == 'refs/heads/codex/macos-android-youtube-bundle'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -171,8 +236,8 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
-      # Runs the export code through the FFmpeg bundled with the app.
       - run: flutter test test/downloader_test.dart test/import_test.dart test/choose_test.dart
+      # Runs the export code through the FFmpeg bundled with the app.
       - run: flutter test integration_test -d windows
       - run: flutter build windows --release --build-number ${{ github.run_number }}
       - name: Bundle pinned YouTube dependencies
@@ -221,9 +286,18 @@ jobs:
         with:
           name: windows
           path: QuranClipper-windows.zip
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
+
+  windows-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows
+      - uses: softprops/action-gh-release@v3
         with:
           files: QuranClipper-windows.zip
           overwrite_files: true

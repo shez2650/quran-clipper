@@ -77,14 +77,14 @@ Requires Flutter 3.47+.
 flutter pub get
 flutter test          # includes real ffmpeg renders if ffmpeg is installed
 flutter run           # macOS / Windows / connected Android phone
-flutter build apk --release --target-platform android-arm64
+flutter build apk --release --target-platform android-arm64 --android-project-arg=abiFilters=arm64-v8a
 ```
 
-Every push to `main` runs the tests and builds Android in GitHub Actions. Pushing a tag such as `v1.0.5` also builds macOS and Windows and attaches all three to a GitHub release.
+Every push to `main` and every pull request runs the tests, a debug-signed Android build and the packaged Android downloader on an emulator in GitHub Actions. Pushing a tag such as `v1.0.5` also builds macOS and Windows and attaches all three to a GitHub release.
 
 The Android release signing key is *not* in the repo:
 - Locally, `android/key.properties` points to it.
-- In CI it comes from the `ANDROID_KEYSTORE_*` secrets.
+- In CI it comes from the `ANDROID_KEYSTORE_*` secrets, which only the tag-release job can read.
 
 Keep a backup of the key. Without it, future APKs can't install over an existing one.
 
@@ -92,10 +92,12 @@ Keep a backup of the key. Without it, future APKs can't install over an existing
 
 | Piece | Package |
 |---|---|
-| Cutting, joining, encoding | `ffmpeg_kit_flutter_new` (FFmpeg 8, same build on all platforms). One `-filter_complex` graph per export, built in [lib/core/render.dart](lib/core/render.dart) |
+| Cutting, joining, encoding | `ffmpeg_kit_flutter_new` (FFmpeg 8, same build on all platforms). Graphs are built in [lib/core/render.dart](lib/core/render.dart): the sound is rendered once, and footage is cut per part from its own seek point on a 30 fps frame grid so picture and sound stay in sync |
 | Playback | `media_kit` (mpv) |
 | YouTube download | Bundled yt-dlp + Deno on Windows/macOS; packaged yt-dlp/Python/QuickJS on Android |
 | Google sign-in | Loopback OAuth (`googleapis_auth`), the same flow on every device |
 | Upload | YouTube Data API v3 (`googleapis`), resumable upload |
 
 Windows downloader versions, source, licenses, update steps and clean-runner verification are documented in [Windows downloader packaging](docs/windows-downloader.md). Browser URL drag-and-drop is not supported; use the clipboard-prefilled link form.
+
+Quran Clipper is free software under the GNU General Public License, version 3 or later (see [LICENSE](LICENSE)), matching the GPL builds of FFmpeg and youtubedl-android it ships with. Settings → Open source licenses lists every bundled component.

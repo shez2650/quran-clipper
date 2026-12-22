@@ -16,7 +16,7 @@ for arch in aarch64 x86_64; do
   esac
   get_verified "https://github.com/denoland/deno/releases/download/v2.9.8/deno-$arch-apple-darwin.zip" \
     "$tools/deno-$arch.zip" "$hash"
-  mkdir "$tools/$arch"
+  mkdir -p "$tools/$arch"
   ditto -x -k "$tools/deno-$arch.zip" "$tools/$arch"
   rm "$tools/deno-$arch.zip"
 done
