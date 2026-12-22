@@ -120,13 +120,14 @@ class _ImportScreenState extends State<ImportScreen> {
     }
     widget.working?.value = false;
     if (!mounted) return;
+    final cancelled = e is CancelledException || (_cancel?.cancelled ?? false);
     setState(() {
       _busy = false;
       _cancel = null;
-      _error = e is CancelledException ? null : e.toString();
-      _problem = e is CancelledException ? null : e;
+      _error = cancelled ? null : e.toString();
+      _problem = cancelled ? null : e;
     });
-    if (e is CancelledException && _showing) Navigator.pop(context);
+    if (cancelled && _showing) Navigator.pop(context);
   }
 
   Future<void> _done(Project project, {String? notice}) async {

@@ -328,6 +328,29 @@ void main() {
       expect(folders(), isEmpty);
     });
 
+    testWidgets('cancelling while probing cleans up even if the probe fails', (t) async {
+      await start(t);
+      for (final fail in [true, false]) {
+        probe
+          ..fail = fail
+          ..gate = Completer<void>();
+        await share(t, uri: 'content://media/1');
+        android.finish(name: 'probed.avi');
+        for (var i = 0; i < 200 && find.text('Reading file…').evaluate().isEmpty; i++) {
+          await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await t.pump(const Duration(milliseconds: 20));
+        }
+        expect(find.text('Reading file…'), findsOneWidget);
+        await t.tap(find.text('Cancel'));
+        await t.pump();
+        probe.gate!.complete();
+        await settle(t, () => find.byType(ImportScreen).evaluate().isEmpty);
+        expect(find.byType(HomeScreen), findsOneWidget);
+        expect(android.staging.listSync(), isEmpty, reason: 'fail=$fail');
+        expect(folders(), isEmpty, reason: 'fail=$fail');
+      }
+    });
+
     testWidgets('a YouTube link is imported; other text is turned away', (t) async {
       await start(t);
       await share(t, text: 'just some words');
@@ -384,9 +407,11 @@ class ShareSide {
 class CountingProbe extends Probe {
   int count = 0;
   bool fail = false;
+  Completer<void>? gate;
   @override
-  Future<MediaInfo> probe(String path) {
+  Future<MediaInfo> probe(String path) async {
     count++;
+    await gate?.future;
     if (fail) throw FfmpegException('Could not read this file.');
     return super.probe(path);
   }
