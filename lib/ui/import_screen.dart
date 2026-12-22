@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -268,14 +269,30 @@ class _ImportScreenState extends State<ImportScreen> {
 
   Future<void> _downloadLink(String id, CancelHandle cancel) async {
     final dl = widget.downloader ?? YouTubeDownloader();
-    _set(status: 'Looking up video…', clearProgress: true);
-    final meta = await dl.fetchMeta(id, cancel: cancel);
-    if (cancel.cancelled) throw CancelledException();
+    final formats = _withVideo ? VideoFormats() : null;
+    _set(status: 'Finding audio…', clearProgress: true);
+    var meta = VideoMeta(id: id, title: 'YouTube $id', author: '');
+    var finding = true;
+    // Start extraction immediately. A late preview must never overwrite
+    // yt-dlp's metadata, a retry, or the status of the next step.
+    unawaited(dl.previewTitle(id).then((title) {
+      if (!finding || cancel.cancelled || _cancel != cancel || title == null || title.isEmpty) return;
+      meta = VideoMeta(id: id, title: title, author: '');
+      _set(status: 'Finding audio…\n$title');
+    }));
     final projectId = newId();
     _workDir = await ProjectStore.instance.createDir(projectId);
-
-    _set(status: 'Downloading audio…\n${meta.title}', progress: 0);
-    final audio = await dl.downloadAudio(id, _workDir!, onProgress: (f) => _set(progress: f), cancel: cancel);
+    final audio = await dl.downloadAudio(id, _workDir!, formats: formats, cancel: cancel, onMetadata: (details) {
+      finding = false;
+      meta = details;
+      _set(status: 'Downloading audio…\n${meta.title}', progress: 0);
+    }, onProgress: (fraction) {
+      if (finding) _set(status: 'Downloading audio…\n${meta.title}');
+      finding = false;
+      _set(progress: fraction);
+    });
+    finding = false;
+    cancel.throwIfCancelled();
 
     // Check the audio before spending time on the optional video.
     _set(status: 'Reading audio…', clearProgress: true);
@@ -290,7 +307,7 @@ class _ImportScreenState extends State<ImportScreen> {
       _set(status: 'Downloading video…\n${meta.title}', progress: 0);
       try {
         video = await dl.downloadVideo(id, _workDir!,
-            maxHeight: videoHeight, onProgress: (f) => _set(progress: f), cancel: cancel);
+            maxHeight: videoHeight, onProgress: (f) => _set(progress: f), cancel: cancel, formats: formats);
       } on CancelledException {
         rethrow;
       } catch (e) {

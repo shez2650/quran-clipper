@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -29,9 +30,12 @@ class Probe extends Fake implements FfmpegRunner {
 class Downloads extends YouTubeDownloader {
   bool fail = false;
   bool videoFails = false;
+  Completer<String?>? preview;
+  Completer<void>? transfer;
+  bool started = false;
   @override
   Future<String> downloadVideo(String id, Directory dir,
-      {int maxHeight = 1080, void Function(double)? onProgress, CancelHandle? cancel}) async {
+      {int maxHeight = 1080, void Function(double)? onProgress, CancelHandle? cancel, VideoFormats? formats}) async {
     if (videoFails) throw DownloadException('Requested format is not available');
     final file = File(p.join(dir.path, 'video.mp4'));
     await file.writeAsString('test video');
@@ -39,12 +43,18 @@ class Downloads extends YouTubeDownloader {
   }
 
   @override
-  Future<VideoMeta> fetchMeta(String id, {CancelHandle? cancel}) async =>
-      VideoMeta(id: id, title: 'Recitation', author: '');
+  Future<String?> previewTitle(String id) => preview?.future ?? Future.value('Preview');
+  @override
+  Future<VideoMeta> fetchMeta(String id, {CancelHandle? cancel}) =>
+      throw StateError('Import must not run a separate extraction');
   @override
   Future<String> downloadAudio(String id, Directory dir,
-      {void Function(double)? onProgress, CancelHandle? cancel}) async {
+      {void Function(double)? onProgress, CancelHandle? cancel,
+      void Function(VideoMeta)? onMetadata, VideoFormats? formats}) async {
     if (fail) throw DownloadException('Private video');
+    started = true;
+    onMetadata?.call(VideoMeta(id: id, title: 'Recitation', author: ''));
+    await transfer?.future;
     final file = File(p.join(dir.path, 'audio.m4a'));
     await file.writeAsString('test audio');
     onProgress?.call(1);
@@ -94,6 +104,30 @@ void main() {
     reopened.useWholeFile();
     expect(reopened.reverbOnly, isTrue);
     expect(reopened.stitchedLength, 120);
+  });
+
+  testWidgets('a late title preview neither blocks nor overwrites the real download', (t) async {
+    final dl = Downloads()
+      ..preview = Completer<String?>()
+      ..transfer = Completer<void>();
+    await t.pumpWidget(MaterialApp(home: ImportScreen(
+        link: 'https://youtu.be/FW8F6w8_Sj4?is=nwvx6TzSw-zhoK7y', downloader: dl)));
+    for (var i = 0; i < 30 && !dl.started; i++) {
+      await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await t.pump();
+    }
+    expect(dl.started, isTrue);
+    dl.preview!.complete('Stale title');
+    await t.pump();
+    expect(find.textContaining('Recitation'), findsOneWidget);
+    expect(find.textContaining('Stale title'), findsNothing);
+    dl.transfer!.complete();
+    for (var i = 0; i < 30 && ProjectStore.instance.projects.isEmpty; i++) {
+      await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await t.pump();
+    }
+    await t.pumpAndSettle();
+    expect(ProjectStore.instance.projects.single.title, 'Recitation');
   });
 
   testWidgets('failed import leaves no saved project or partial folder', (t) async {

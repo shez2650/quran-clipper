@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
@@ -174,6 +175,44 @@ bool isYouTubeRefusal(Object e) {
 /// yt-dlp's format choice for audio, with any single file as a last resort.
 const audioFormatSelector = 'ba[ext=m4a]/ba/b';
 
+// A JSON object on one line, even with newlines or quotes in the title.
+const metadataPrefix = 'qc-meta:';
+const metadataTemplate = 'before_dl:$metadataPrefix%(.{title,uploader,duration})j';
+
+/// A one-use handoff from the audio extraction to the optional video.
+/// The info contains expiring URLs. Only use the file from this download's
+/// fresh scratch folder, never a project file or a path from the user.
+class VideoFormats {
+  String? _id;
+  Uint8List? _data;
+
+  Future<void> capture(String id, Directory temp) async {
+    _data = null;
+    final file = File(p.join(temp.path, 'audio.info.json'));
+    try {
+      if (await FileSystemEntity.type(file.path, followLinks: false) != FileSystemEntityType.file ||
+          await file.length() > 8 * 1024 * 1024) {
+        return;
+      }
+      _data = await file.readAsBytes();
+      _id = id;
+    } on FileSystemException {
+      // The video can always be extracted normally.
+    }
+  }
+
+  Future<File?> take(String id, Directory temp) async {
+    final bytes = _data;
+    _data = null;
+    if (id != _id || bytes == null || bytes.isEmpty) return null;
+    try {
+      return await File(p.join(temp.path, 'audio.info.json')).writeAsBytes(bytes);
+    } on FileSystemException {
+      return null;
+    }
+  }
+}
+
 /// yt-dlp's format choice for video up to [maxHeight]: H.264 MP4 first, then
 /// any MP4, then any video, then any single file.
 String videoFormatSelector(int maxHeight) =>
@@ -227,22 +266,31 @@ class YtDlp {
   }
 
   Future<String> download(String id, Directory directory, {required bool video,
-      int maxHeight = 1080, CancelHandle? cancel, void Function(double)? onProgress}) async {
+      int maxHeight = 1080, CancelHandle? cancel, void Function(double)? onProgress,
+      void Function(String)? onMetadata, VideoFormats? formats}) async {
     if (cancel?.cancelled ?? false) throw CancelledException();
     await directory.create(recursive: true);
     // A failed/cancelled late footage download must never delete saved audio.
     final temp = await directory.createTemp('.youtube-');
     try {
       final base = video ? 'video' : 'audio';
+      final info = video ? await formats?.take(id, temp) : null;
       String? downloaded;
       await _run([
         ..._common, '--newline', '--progress', '--no-simulate',
         '-f', video ? videoFormatSelector(maxHeight) : audioFormatSelector,
         '-o', p.join(temp.path, '$base.%(ext)s'),
         '--progress-template', 'download:progress:%(progress._percent_str)s',
+        if (onMetadata != null) ...['--print', metadataTemplate],
+        if (!video && formats != null) '--write-info-json',
         '--print', 'after_move:filepath',
-        '--', 'https://www.youtube.com/watch?v=$id',
+        if (info != null) ...['--load-info-json', info.path]
+        else ...['--', 'https://www.youtube.com/watch?v=$id'],
       ], cancel: cancel, idleTimeout: idleTimeout, onLine: (line) {
+        if (line.startsWith(metadataPrefix)) {
+          onMetadata?.call(line.substring(metadataPrefix.length));
+          return;
+        }
         final match = RegExp(r'^progress:\s*([\d.]+)%').firstMatch(line);
         if (match != null) {
           final v = double.tryParse(match.group(1)!);
@@ -254,7 +302,8 @@ class YtDlp {
           }
         }
       });
-      if (cancel?.cancelled ?? false) throw CancelledException();
+      if (!video) await formats?.capture(id, temp);
+      cancel?.throwIfCancelled();
       if (downloaded == null || await File(downloaded!).length() == 0) {
         throw YtDlpException('YouTube returned no usable media. Try another video or open a local file.');
       }

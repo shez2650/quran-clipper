@@ -270,6 +270,70 @@ void main() {
     }
   });
 
+  test('preview only requests a canonical YouTube URL and tolerates an unavailable title', () async {
+    final dl = YouTubeDownloader();
+    var calls = 0;
+    await http.runWithClient(() async {
+      expect(await dl.previewTitle('not a link!'), isNull);
+      expect(await dl.previewTitle('FW8F6w8_Sj4'), 'تلاوة');
+      expect(await dl.previewTitle('FW8F6w8_Sj4'), isNull);
+      expect(calls, 2);
+    }, () => MockClient((request) async {
+      calls++;
+      expect(request.url.host, 'www.youtube.com');
+      expect(request.url.path, '/oembed');
+      expect(request.url.queryParameters, {'url': 'https://www.youtube.com/watch?v=FW8F6w8_Sj4', 'format': 'json'});
+      return calls == 1 ? http.Response.bytes(utf8.encode('{"title":"تلاوة"}'), 200) : http.Response('refused', 403);
+    }));
+  });
+
+  test('desktop imports metadata in one pass, reuses video formats once and leaves no info file', () async {
+    const id = 'FW8F6w8_Sj4';
+    final calls = <List<String>>[];
+    final native = YtDlp('fake', start: (_, args) async {
+      calls.add(args);
+      expect(args, isNot(contains('--dump-single-json')));
+      final audio = args.contains(audioFormatSelector);
+      final output = args[args.indexOf('-o') + 1].replaceAll('%(ext)s', audio ? 'm4a' : 'mp4');
+      if (audio) {
+        expect(args, containsAll(['--write-info-json', metadataTemplate, '--progress', '--no-simulate']));
+        await File(p.join(p.dirname(output), 'audio.info.json')).writeAsString('{"id":"$id"}');
+      } else if (calls.length == 2) {
+        expect(args, containsAll(['--load-info-json', videoFormatSelector(720)]));
+        expect(args, isNot(contains('https://www.youtube.com/watch?v=$id')));
+        expect(await File(args[args.indexOf('--load-info-json') + 1]).readAsString(), '{"id":"$id"}');
+      } else {
+        expect(args, isNot(contains('--load-info-json')));
+      }
+      await File(output).writeAsString('data');
+      const title = 'تلاوة\n"live"';
+      final meta = jsonEncode({'title': title, 'duration': 879.92, 'uploader': 'Reader'});
+      return FakeProcess('${metadataPrefix}bad json\n$metadataPrefix$meta\nprogress: 10.0%\n$output\n');
+    });
+    final dl = YouTubeDownloader(windows: true, ytDlp: native);
+    final formats = VideoFormats();
+    final details = <VideoMeta>[];
+    await dl.downloadAudio(id, dir, formats: formats, onMetadata: details.add);
+    expect(calls, hasLength(1));
+    expect(details.single.title, 'تلاوة\n"live"');
+    expect(details.single.duration, const Duration(milliseconds: 879920));
+    expect(details.single.author, 'Reader');
+    expect(dir.listSync().map((e) => p.basename(e.path)), ['audio.m4a']);
+    await dl.downloadVideo(id, dir, formats: formats, maxHeight: 720);
+    await dl.downloadVideo(id, dir, formats: formats);
+    expect(calls, hasLength(3));
+    expect(dir.listSync().map((e) => p.basename(e.path)), unorderedEquals(['audio.m4a', 'video.mp4']));
+  });
+
+  test('missing or unrelated format lists cannot be loaded for video', () async {
+    final formats = VideoFormats();
+    await formats.capture('FW8F6w8_Sj4', dir);
+    expect(await formats.take('FW8F6w8_Sj4', dir), isNull);
+    await File(p.join(dir.path, 'audio.info.json')).writeAsString('data');
+    await formats.capture('FW8F6w8_Sj4', dir);
+    expect(await formats.take('BaW_jenozKc', dir), isNull);
+  });
+
   test('Windows metadata failure does not block a viable audio/video download', () async {
     final calls = <List<String>>[];
     final progress = <double>[];
@@ -485,6 +549,95 @@ void main() {
     var seq = 0;
     setUp(() => channel = MethodChannel('quran_clipper/youtube-test-${seq++}'));
     tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    test('one direct audio request delivers only its own metadata, then real progress', () async {
+      final events = <String>[];
+      final requests = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        requests.add(call.method);
+        final args = call.arguments as Map;
+        expect(args['directAudio'], true);
+        expect(args['writeInfo'], false);
+        for (final request in ['unrelated', args['requestId']]) {
+          await fromPlatform(channel, 'metadata', {'requestId': request,
+            'json': '{"title":"Recitation","duration":879.92,"uploader":"Reader"}'});
+        }
+        await fromPlatform(channel, 'progress', {'requestId': args['requestId'], 'fraction': 0.3});
+        return (await File(p.join(args['directory'] as String, 'audio.m4a')).writeAsString('media')).path;
+      });
+      final dl = YouTubeDownloader(android: true, androidDownloader: AndroidYouTube(channel: channel));
+      await dl.downloadAudio('FW8F6w8_Sj4', dir, onMetadata: (meta) => events.add(meta.title),
+          onProgress: (progress) => events.add('$progress'));
+      expect(requests, ['download']);
+      expect(events, ['Recitation', '0.3', '1.0']);
+    });
+
+    for (final reason in ['Requested format is not available', 'HTTP Error 403: Forbidden']) {
+      test('direct audio retries $reason once in a fresh folder using full extraction', () async {
+        final attempts = <bool>[];
+        String? previousFolder;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          final args = call.arguments as Map;
+          attempts.add(args['directAudio'] as bool);
+          final folder = args['directory'] as String;
+          if (attempts.length == 1) {
+            previousFolder = folder;
+            await File(p.join(folder, 'audio.m4a.part')).writeAsString('partial');
+            throw PlatformException(code: 'youtube_failed', message: reason);
+          }
+          expect(folder, isNot(previousFolder));
+          expect(Directory(previousFolder!).existsSync(), false);
+          return (await File(p.join(folder, 'audio.mp4')).writeAsString('muxed')).path;
+        });
+        final path = await AndroidYouTube(channel: channel).download('FW8F6w8_Sj4', dir, video: false);
+        expect(attempts, [true, false]);
+        expect(await File(path).readAsString(), 'muxed');
+        expect(dir.listSync(), hasLength(1));
+      });
+    }
+
+    test('cancellation before a failed direct request returns blocks the retry and late metadata', () async {
+      final cancel = CancelHandle();
+      final calls = <String>[];
+      final titles = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        if (call.method == 'cancel') return true;
+        final args = call.arguments as Map;
+        await cancel.cancel();
+        await fromPlatform(channel, 'metadata', {'requestId': args['requestId'], 'json': '{"title":"Late"}'});
+        throw PlatformException(code: 'youtube_failed', message: 'Requested format is not available');
+      });
+      final dl = YouTubeDownloader(android: true, androidDownloader: AndroidYouTube(channel: channel));
+      await expectLater(dl.downloadAudio('FW8F6w8_Sj4', dir, cancel: cancel, onMetadata: (m) => titles.add(m.title)),
+          throwsA(isA<CancelledException>()));
+      expect(calls, ['download', 'cancel']);
+      expect(titles, isEmpty);
+      expect(dir.listSync(), isEmpty);
+    });
+
+    test('optional video uses full extraction and only temporary info files', () async {
+      final formats = VideoFormats();
+      final dl = YouTubeDownloader(android: true, androidDownloader: AndroidYouTube(channel: channel));
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final args = call.arguments as Map;
+        final video = args['video'] == true;
+        expect(args['directAudio'], false);
+        expect(args['writeInfo'], !video);
+        expect(args['loadInfo'], video);
+        final folder = args['directory'] as String;
+        final info = File(p.join(folder, 'audio.info.json'));
+        if (video) {
+          expect(await info.readAsString(), 'info');
+          throw PlatformException(code: 'youtube_failed', message: 'Requested format is not available');
+        }
+        await info.writeAsString('info');
+        return (await File(p.join(folder, 'audio.m4a')).writeAsString('audio')).path;
+      });
+      await dl.downloadAudio('FW8F6w8_Sj4', dir, formats: formats);
+      await expectLater(dl.downloadVideo('FW8F6w8_Sj4', dir, formats: formats), throwsA(isA<DownloadException>()));
+      expect(dir.listSync().map((e) => p.basename(e.path)), ['audio.m4a']);
+    });
 
     test('progress reaches only the request it belongs to, with downloads running together', () async {
       final ids = <String>[];

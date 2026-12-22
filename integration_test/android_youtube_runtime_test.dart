@@ -4,12 +4,27 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:quran_clipper/services/android_youtube.dart';
 import 'package:quran_clipper/services/storage.dart';
 
 /// Runs the packaged Android downloader on a real device or emulator.
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('launch prepares the pinned downloader before any YouTube request', (tester) async {
+    if (!Platform.isAndroid) return;
+    final app = (await getApplicationDocumentsDirectory()).parent;
+    final folder = p.join(app.path, 'no_backup', 'youtubedl-android', 'yt-dlp');
+    final marker = File(p.join(folder, 'quran-clipper-version'));
+    final deadline = Stopwatch()..start();
+    while (deadline.elapsed < const Duration(seconds: 30)) {
+      if (await marker.exists() && (await marker.readAsString()).startsWith('2026.10.26 ')) break;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    expect(await marker.readAsString(), startsWith('2026.10.26 '));
+    expect(await File(p.join(folder, 'yt-dlp')).length(), greaterThan(0));
+  });
 
   testWidgets('Android package starts Python and QuickJS with bundled EJS', (tester) async {
     if (!Platform.isAndroid) return;

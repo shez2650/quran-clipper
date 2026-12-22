@@ -18,13 +18,13 @@ void main() {
       final dir = Directory.systemTemp.createTempSync('qc_live');
       addTearDown(() => dir.delete(recursive: true));
       final dl = YouTubeDownloader();
-      final meta = await dl.fetchMeta(id);
+      VideoMeta? meta;
       final clock = Stopwatch()..start();
       var last = 0.0;
       try {
-        final path = await dl.downloadAudio(id, dir, onProgress: (f) => last = f);
+        final path = await dl.downloadAudio(id, dir, onProgress: (f) => last = f, onMetadata: (m) => meta = m);
         // ignore: avoid_print
-        print('LIVE $id "${meta.title}" ${File(path).lengthSync()} bytes in ${clock.elapsedMilliseconds}ms');
+        print('LIVE $id "${meta?.title}" ${File(path).lengthSync()} bytes in ${clock.elapsedMilliseconds}ms');
         expect(last, closeTo(1, 0.001));
       } on DownloadException catch (e) {
         // ignore: avoid_print

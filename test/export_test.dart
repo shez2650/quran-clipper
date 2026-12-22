@@ -80,7 +80,8 @@ class _Footage extends YouTubeDownloader {
   Object? failWith;
   @override
   Future<String> downloadVideo(String id, Directory dir,
-      {int maxHeight = 1080, void Function(double fraction)? onProgress, CancelHandle? cancel}) async {
+      {int maxHeight = 1080, void Function(double fraction)? onProgress, CancelHandle? cancel,
+      VideoFormats? formats}) async {
     calls++;
     heights.add(maxHeight);
     if (failWith != null) throw failWith!;

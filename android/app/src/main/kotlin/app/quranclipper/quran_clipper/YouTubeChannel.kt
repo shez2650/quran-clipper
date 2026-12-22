@@ -29,6 +29,7 @@ object YouTubeChannel {
     const val PINNED_VERSION = "2026.10.26"
     private const val PINNED_SHA256 = "e51e69e89489f199530f13d32a4342da3ddb2cf34842f364603a066db05afbf3"
     private const val TAG = "QuranClipper"
+    private const val META_PREFIX = "qc-meta:"
 
     private val requestIdPattern = Regex("^[A-Za-z0-9_-]{1,64}$")
     private val videoIdPattern = Regex("^[A-Za-z0-9_-]{11}$")
@@ -62,6 +63,16 @@ object YouTubeChannel {
     fun attach(context: Context, channel: MethodChannel) {
         val app = context.applicationContext
         channel.setMethodCallHandler { call, result -> handle(app, channel, call, Reply(result)) }
+        // Only unpack and verify local files. Both init and installation
+        // are synchronized, so a shared link can arrive during preparation.
+        workers.execute {
+            try {
+                prepare(app)
+            } catch (e: RuntimeFailure) {
+                // A real request retries and reports any failure as usual.
+                Log.w(TAG, "Could not prepare the YouTube runtime", e)
+            }
+        }
     }
 
     private fun handle(app: Context, channel: MethodChannel, call: MethodCall, reply: Reply) {
@@ -90,6 +101,9 @@ object YouTubeChannel {
                     return
                 }
                 val video = call.argument<Boolean>("video") ?: false
+                val directAudio = !video && call.argument<Boolean>("directAudio") == true
+                val writeInfo = !video && call.argument<Boolean>("writeInfo") == true
+                val loadInfo = video && call.argument<Boolean>("loadInfo") == true
                 val height = (call.argument<Number>("maxHeight")?.toInt() ?: 1080).coerceIn(144, 4320)
                 if (!running.add(requestId)) {
                     reply.error("invalid_request", "Request ID already in use")
@@ -97,7 +111,7 @@ object YouTubeChannel {
                 }
                 submit(reply, requestId) {
                     if (folder == null) metadata(app, requestId, videoId)
-                    else download(app, channel, requestId, videoId, folder, video, height)
+                    else download(app, channel, requestId, videoId, folder, video, height, directAudio, writeInfo, loadInfo)
                 }
             }
             else -> reply.notImplemented()
@@ -196,8 +210,9 @@ object YouTubeChannel {
         if (cancelled.contains(requestId)) throw Cancelled()
     }
 
-    private fun baseRequest(app: Context, videoId: String): YoutubeDLRequest {
-        val request = YoutubeDLRequest("https://www.youtube.com/watch?v=$videoId")
+    private fun baseRequest(app: Context, videoId: String, info: File? = null): YoutubeDLRequest {
+        val request = if (info == null) YoutubeDLRequest("https://www.youtube.com/watch?v=$videoId")
+            else YoutubeDLRequest(emptyList()).addOption("--load-info-json", info.path)
         request.addOption("--ignore-config")
         request.addOption("--no-playlist")
         request.addOption("--no-plugin-dirs")
@@ -231,15 +246,28 @@ object YouTubeChannel {
         folder: File,
         video: Boolean,
         height: Int,
+        directAudio: Boolean,
+        writeInfo: Boolean,
+        loadInfo: Boolean,
     ): String {
         prepare(app)
         throwIfCancelled(requestId)
         folder.mkdirs()
-        val request = baseRequest(app, videoId)
+        val info = if (loadInfo) File(folder, "audio.info.json").takeIf {
+            it.isFile && it.canonicalFile == it
+        } else null
+        val request = baseRequest(app, videoId, info)
+        if (writeInfo) request.addOption("--write-info-json")
+        if (!video) request.addOption("--print", "before_dl:${META_PREFIX}%(.{title,uploader,duration})j")
+        // Ask only for direct audio that doesn't need the player JS or
+        // manifests. Dart falls back to normal extraction if unavailable.
+        if (directAudio) request.addOption("--extractor-args", "youtube:player_skip=js;skip=hls,dash")
         request.addOption(
             "-f",
             if (video) {
                 "bv*[height<=$height][ext=mp4][vcodec^=avc1]/bv*[height<=$height][ext=mp4]/bv*[height<=$height]/b"
+            } else if (directAudio) {
+                "ba[protocol=https][ext=m4a]"
             } else {
                 "ba[ext=m4a]/ba/b"
             },
@@ -251,20 +279,15 @@ object YouTubeChannel {
         request.addOption("--progress")
         request.addOption("--newline")
         var lastProgressAt = 0L
-        val response = YoutubeDL.execute(request, requestId, false) { progress, _, _ ->
-            // Lines that aren't progress report -1: never let them reset it.
-            if (progress >= 0f) {
+        val response = YoutubeDL.execute(request, requestId, false) { progress, _, line ->
+            if (line.startsWith(META_PREFIX)) {
+                report(channel, "metadata", mapOf("requestId" to requestId, "json" to line.removePrefix(META_PREFIX)))
+            } else if (progress >= 0f && line.startsWith("[download]")) {
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastProgressAt >= 250 || progress >= 100f) {
+                if (now - lastProgressAt >= 100 || progress >= 100f) {
                     lastProgressAt = now
                     val fraction = (progress / 100.0).coerceIn(0.0, 1.0)
-                    Reply.mainHandler.post {
-                        try {
-                            channel.invokeMethod("progress", mapOf("requestId" to requestId, "fraction" to fraction))
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "Could not report progress", t)
-                        }
-                    }
+                    report(channel, "progress", mapOf("requestId" to requestId, "fraction" to fraction))
                 }
             }
         }
@@ -282,6 +305,16 @@ object YouTubeChannel {
             if (file.isFile && file.path.startsWith(inside) && file.length() > 0) return file.path
         }
         throw NoMedia()
+    }
+
+    private fun report(channel: MethodChannel, method: String, args: Map<String, Any>) {
+        Reply.mainHandler.post {
+            try {
+                channel.invokeMethod(method, args)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not report $method", t)
+            }
+        }
     }
 
     /**

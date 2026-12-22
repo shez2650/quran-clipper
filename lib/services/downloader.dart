@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
@@ -7,7 +9,7 @@ import '../platform/ffmpeg_runner.dart' show CancelHandle, CancelledException;
 import 'stream_fetch.dart';
 import 'android_youtube.dart';
 import 'yt_dlp.dart';
-export 'yt_dlp.dart' show DownloadException, DownloadProblem;
+export 'yt_dlp.dart' show DownloadException, DownloadProblem, VideoFormats;
 
 class VideoMeta {
   const VideoMeta({required this.id, required this.title, required this.author, this.duration, this.problem});
@@ -110,6 +112,26 @@ class YouTubeDownloader {
   /// "recitations" on the clipboard isn't taken for a video id.
   static String? parseUrlId(String text) => parseId(text, allowBareId: false);
 
+  /// Optional title preview. Never hold up extraction or retry a
+  /// failed request. Only the validated ID goes to YouTube, not shared text.
+  Future<String?> previewTitle(String id) async {
+    if (!_idPattern.hasMatch(id)) return null;
+    final client = http.Client();
+    try {
+      final url = Uri.https('www.youtube.com', '/oembed',
+          {'url': 'https://www.youtube.com/watch?v=$id', 'format': 'json'});
+      final response = await client.get(url).timeout(const Duration(seconds: 3));
+      if (response.statusCode != 200) return null;
+      final data = jsonDecode(utf8.decode(response.bodyBytes));
+      if (data is Map && data['title'] is String) return data['title'] as String;
+    } catch (_) {
+      // yt-dlp supplies the definitive title, duration and any errors.
+    } finally {
+      client.close();
+    }
+    return null;
+  }
+
   /// Ways of asking YouTube for the streams, tried in turn. In November 2026
   /// YouTube said "sign in to confirm you're not a bot" to the others, and
   /// sends only the first megabyte to this one: anything past that is a 403.
@@ -166,9 +188,9 @@ class YouTubeDownloader {
 
   static VideoMeta _metaFrom(String id, Map<String, dynamic> meta) => VideoMeta(
         id: id,
-        title: meta['title'] as String? ?? 'YouTube $id',
-        author: meta['uploader'] as String? ?? '',
-        duration: meta['duration'] is num
+        title: meta['title'] is String ? meta['title'] as String : 'YouTube $id',
+        author: meta['uploader'] is String ? meta['uploader'] as String : '',
+        duration: meta['duration'] is num && (meta['duration'] as num).isFinite
             ? Duration(milliseconds: ((meta['duration'] as num) * 1000).round())
             : null,
       );
@@ -207,11 +229,24 @@ class YouTubeDownloader {
 
   /// Saves the best audio-only stream into [dir] and returns the path.
   Future<String> downloadAudio(String id, Directory dir,
-      {void Function(double fraction)? onProgress, CancelHandle? cancel}) async {
+      {void Function(double fraction)? onProgress, CancelHandle? cancel,
+      void Function(VideoMeta)? onMetadata, VideoFormats? formats}) async {
+    void metadata(String line) {
+      if (onMetadata == null || (cancel?.cancelled ?? false)) return;
+      try {
+        final data = jsonDecode(line);
+        if (data is Map<String, dynamic> && data['title'] is String && (data['title'] as String).isNotEmpty) {
+          onMetadata(_metaFrom(id, data));
+        }
+      } on FormatException {
+        // Don't lose a playable download over bad metadata.
+      }
+    }
+
     if (android) {
       try {
         return await (androidDownloader ?? AndroidYouTube()).download(id, dir,
-            video: false, onProgress: onProgress, cancel: cancel);
+            video: false, onProgress: onProgress, cancel: cancel, onMetadata: metadata, formats: formats);
       } on CancelledException {
         rethrow;
       } on AndroidRuntimeException catch (e) {
@@ -220,8 +255,9 @@ class YouTubeDownloader {
     }
     if (windows || macos) {
       return (await _windowsDownloader()).download(id, dir,
-          video: false, onProgress: onProgress, cancel: cancel);
+          video: false, onProgress: onProgress, cancel: cancel, onMetadata: metadata, formats: formats);
     }
+    if (onMetadata != null) onMetadata(await fetchMeta(id, cancel: cancel));
     try {
       return await _explode(id, dir, video: false, onProgress: onProgress, cancel: cancel);
     } on CancelledException {
@@ -235,11 +271,12 @@ class YouTubeDownloader {
 
   /// Saves a video-only stream (no sound) up to [maxHeight] into [dir].
   Future<String> downloadVideo(String id, Directory dir,
-      {int maxHeight = 1080, void Function(double fraction)? onProgress, CancelHandle? cancel}) async {
+      {int maxHeight = 1080, void Function(double fraction)? onProgress, CancelHandle? cancel,
+      VideoFormats? formats}) async {
     if (android) {
       try {
         return await (androidDownloader ?? AndroidYouTube()).download(id, dir,
-            video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
+            video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel, formats: formats);
       } on CancelledException {
         rethrow;
       } on AndroidRuntimeException catch (e) {
@@ -249,7 +286,7 @@ class YouTubeDownloader {
     }
     if (windows || macos) {
       return (await _windowsDownloader()).download(id, dir,
-          video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
+          video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel, formats: formats);
     }
     try {
       return await _explode(id, dir, video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);

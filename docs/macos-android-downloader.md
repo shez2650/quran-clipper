@@ -23,7 +23,33 @@ The app does not self-update the runtime. New Android builds must review the
 library's bundled yt-dlp version, native architecture support, licensing and
 YouTube compatibility.
 
-How the Android channel behaves:
+### Importing a link
+
+On Android, macOS and Windows the importer starts the audio download without
+waiting for a separate metadata extraction. A best-effort YouTube oEmbed
+request uses the canonical video ID to preview the title while yt-dlp starts.
+The download prints just the title, uploader and duration as a single JSON
+line before transfer. That metadata takes precedence over the preview.
+FFmpeg still checks the downloaded file for audio and measures its duration.
+
+For audio plus video, the audio request asks for all normal formats and
+writes yt-dlp's info JSON into its temporary directory. The importer holds
+up to 8 MiB in memory for one video request for the same ID. After the audio
+passes validation, that request uses `--load-info-json` in its own temporary
+directory. The info file contains expiring URLs and is removed with the
+temporary files. If the handoff is unavailable, the normal URL is used.
+Exporting footage later always starts a fresh extraction.
+
+### Android channel
+
+- **Startup.** On engine attachment a worker unpacks and verifies the local
+  runtime without starting Python or making a network request. Every real
+  request still calls the synchronized setup routines and checks the pin.
+- **Audio only.** Try a direct HTTPS M4A without fetching JS-dependent or
+  manifest formats. Keep yt-dlp's default clients. If there is no matching
+  format or the stream returns HTTP 403, retry once in a new temporary
+  directory with full extraction, QuickJS and `ba[ext=m4a]/ba/b`. Cancellation,
+  rate limits and sign-in errors never trigger this retry.
 
 - **Storage.** Downloads are only written inside app-private storage: the
   canonical download folder must be strictly inside `filesDir`, the Flutter

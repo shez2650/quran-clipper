@@ -18,6 +18,8 @@ class AndroidRuntimeException extends DownloadException {
 /// How long a cancelled native download gets to stop before it's given up on.
 const androidCancelGiveUpAfter = Duration(seconds: 5);
 
+typedef _Listener = ({void Function(double)? progress, void Function(String)? metadata});
+
 /// Android's packaged Python/QuickJS yt-dlp runtime runs through a native channel.
 class AndroidYouTube {
   AndroidYouTube({MethodChannel? channel, this.cancelGiveUpAfter = androidCancelGiveUpAfter})
@@ -28,21 +30,26 @@ class AndroidYouTube {
   /// Progress listeners by channel, then by request. Each channel gets one
   /// handler for its whole life, so concurrent requests never replace each
   /// other's listener.
-  static final _listeners = <String, Map<String, void Function(double)>>{};
+  static final _listeners = <String, Map<String, _Listener>>{};
   static var _sequence = 0;
 
   /// Request ids are checked natively against `^[A-Za-z0-9_-]{1,64}$`.
   static String newRequestId() =>
       'r${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}_${(_sequence++).toRadixString(36)}';
 
-  Map<String, void Function(double)> _dispatcher() => _listeners.putIfAbsent(channel.name, () {
-        final listeners = <String, void Function(double)>{};
+  Map<String, _Listener> _dispatcher() => _listeners.putIfAbsent(channel.name, () {
+        final listeners = <String, _Listener>{};
         channel.setMethodCallHandler((call) async {
           final args = call.arguments;
-          if (call.method == 'progress' && args is Map) {
-            final id = args['requestId'];
+          if (args is Map) {
+            final listener = listeners[args['requestId']];
             final fraction = args['fraction'];
-            if (id is String && fraction is num) listeners[id]?.call(fraction.toDouble().clamp(0.0, 1.0));
+            final json = args['json'];
+            if (call.method == 'progress' && fraction is num) {
+              listener?.progress?.call(fraction.toDouble().clamp(0.0, 1.0));
+            } else if (call.method == 'metadata' && json is String) {
+              listener?.metadata?.call(json);
+            }
           }
           return null;
         });
@@ -50,11 +57,12 @@ class AndroidYouTube {
       });
 
   Future<T> _call<T>(String method, Map<String, Object?> args,
-      {CancelHandle? cancel, void Function(double)? onProgress, void Function()? onAbandoned}) async {
+      {CancelHandle? cancel, void Function(double)? onProgress, void Function(String)? onMetadata,
+      void Function()? onAbandoned}) async {
     cancel?.throwIfCancelled();
     final listeners = _dispatcher();
     final requestId = newRequestId();
-    if (onProgress != null) listeners[requestId] = onProgress;
+    listeners[requestId] = (progress: onProgress, metadata: onMetadata);
     final call = channel.invokeMethod<T>(method, {...args, 'requestId': requestId});
     final gaveUp = Completer<T?>();
     var abandoned = false;
@@ -124,7 +132,31 @@ class AndroidYouTube {
       await channel.invokeMethod<bool>('validateDownloadFolder', {'directory': directory}) ?? false;
 
   Future<String> download(String id, Directory directory, {required bool video,
-      int maxHeight = 1080, CancelHandle? cancel, void Function(double)? onProgress}) async {
+      int maxHeight = 1080, CancelHandle? cancel, void Function(double)? onProgress,
+      void Function(String)? onMetadata, VideoFormats? formats}) async {
+    // Try direct M4A first for audio-only imports. With video we need the
+    // complete format list. A retry must never resume a different stream's
+    // partial file, so each attempt has its own folder and request ID.
+    Future<String> attempt(bool direct) => _download(id, directory, video: video, direct: direct,
+        maxHeight: maxHeight, cancel: cancel, onProgress: onProgress, onMetadata: onMetadata, formats: formats);
+    if (!video && formats == null) {
+      try {
+        return await attempt(true);
+      } on DownloadException catch (e) {
+        cancel?.throwIfCancelled();
+        if (e.problem != DownloadProblem.other ||
+            !RegExp(r'requested format (?:is )?not available|no (?:video )?formats|HTTP Error 403',
+                caseSensitive: false).hasMatch(e.detail ?? e.message)) {
+          rethrow;
+        }
+      }
+    }
+    return attempt(false);
+  }
+
+  Future<String> _download(String id, Directory directory, {required bool video, required bool direct,
+      required int maxHeight, CancelHandle? cancel, void Function(double)? onProgress,
+      void Function(String)? onMetadata, VideoFormats? formats}) async {
     cancel?.throwIfCancelled();
     await directory.create(recursive: true);
     final temp = await directory.createTemp('.youtube-');
@@ -135,8 +167,11 @@ class AndroidYouTube {
     }
 
     try {
+      final info = video ? await formats?.take(id, temp) : null;
       final output = await _call<String>('download', {'videoId': id, 'directory': temp.path,
-        'video': video, 'maxHeight': maxHeight}, cancel: cancel, onProgress: onProgress,
+        'video': video, 'maxHeight': maxHeight, 'directAudio': direct,
+        'writeInfo': !video && formats != null, 'loadInfo': info != null},
+          cancel: cancel, onProgress: onProgress, onMetadata: onMetadata,
           // A download given up on may still write here when it finally stops.
           onAbandoned: () => unawaited(removeTemp()));
       final path = p.normalize(p.absolute(output));
@@ -149,6 +184,7 @@ class AndroidYouTube {
       if (!p.isWithin(await temp.resolveSymbolicLinks(), await file.resolveSymbolicLinks())) {
         throw DownloadException('YouTube returned no usable media.', detail: output);
       }
+      if (!video) await formats?.capture(id, temp);
       cancel?.throwIfCancelled();
       final target = p.join(directory.path, '${video ? 'video' : 'audio'}${p.extension(path)}');
       if (await File(target).exists()) await File(target).delete();
