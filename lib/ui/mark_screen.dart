@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../core/cancellation.dart';
 import '../core/models.dart';
 import '../core/time_format.dart';
 import '../services/storage.dart';
@@ -16,8 +17,16 @@ import 'export_screen.dart';
 import 'waveform_view.dart';
 
 class MarkScreen extends StatefulWidget {
-  const MarkScreen({super.key, required this.project});
+  const MarkScreen({super.key, required this.project, this.playback = true, this.waveform});
   final Project project;
+
+  /// Tests turn this off: playback needs the native media player.
+  @visibleForTesting
+  final bool playback;
+
+  /// Used instead of reading the waveform from the recording (for tests).
+  @visibleForTesting
+  final Waveform? waveform;
 
   @override
   State<MarkScreen> createState() => _MarkScreenState();
@@ -26,13 +35,26 @@ class MarkScreen extends StatefulWidget {
 class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateMixin {
   Project get project => widget.project;
 
-  late final Player _player = Player(configuration: const PlayerConfiguration(title: 'Quran Clipper'));
+  /// Created on first use, so a screen that never plays (no recording, or a
+  /// test) never starts the native player.
+  Player? _playerInstance;
+  Player get _player => _playerInstance ??= Player(configuration: const PlayerConfiguration(title: 'Quran Clipper'));
+
+  /// The player, when there's something it can play.
+  Player? get _activePlayer => widget.playback && _playerError == null ? _player : null;
   VideoController? _video;
   final _waveKey = GlobalKey<WaveformViewState>();
   final _focus = FocusNode();
 
   Waveform? _waveform;
   String? _waveError;
+  final _waveCancel = CancelHandle();
+
+  /// Why the recording can't be played, if it can't.
+  String? _playerError;
+
+  /// A problem the player reported while playing (it may carry on).
+  String? _playerNotice;
 
   final position = ValueNotifier<double>(0);
   double _reported = 0;
@@ -51,7 +73,14 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   int _queueIndex = 0;
   double? _stopAt;
 
+  /// Where the last seek went, until the player reports being there. Older
+  /// positions still arriving meanwhile are ignored, so the end of one part
+  /// isn't mistaken for the end of the next when parts are out of order.
+  double? _seekTarget;
+  DateTime _seekAt = DateTime.now();
+
   final _undo = <List<Segment>>[];
+  final _redo = <List<Segment>>[];
   Timer? _saveTimer;
   bool _dirty = false;
 
@@ -60,13 +89,25 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   @override
   void initState() {
     super.initState();
-    _ticker = createTicker(_onTick)..start();
+    // Only ticks while playing: nothing wakes up 60+ times a second when paused.
+    _ticker = createTicker(_onTick);
     HardwareKeyboard.instance.addHandler(_onKey);
-    _initPlayer();
-    _initWaveform();
+    if (widget.playback) _initPlayer();
+    final given = widget.waveform;
+    if (given != null) {
+      _waveform = given;
+    } else {
+      _initWaveform();
+    }
   }
 
   Future<void> _initPlayer() async {
+    if (!File(project.audioPath).existsSync()) {
+      // Still in initState, before the first build.
+      _playerError = 'The recording is no longer at ${project.audioPath}. '
+          'Open the file again to make a new project.';
+      return;
+    }
     final hasVideo = project.videoPath != null && File(project.videoPath!).existsSync();
     if (hasVideo) _video = VideoController(_player);
     try {
@@ -74,10 +115,18 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       await native.setProperty('hr-seek', 'yes');
       await native.setProperty('keep-open', 'yes');
     } catch (_) {}
+    if (!mounted) return;
 
     _subs.add(
       _player.stream.position.listen((d) {
-        _reported = d.inMicroseconds / 1e6;
+        final at = d.inMicroseconds / 1e6;
+        final target = _seekTarget;
+        if (target != null) {
+          final arrived = (at - target).abs() < 0.75;
+          if (!arrived && DateTime.now().difference(_seekAt) < const Duration(milliseconds: 1500)) return;
+          _seekTarget = null;
+        }
+        _reported = at;
         _reportedAt = DateTime.now();
         if (!_playing) position.value = _reported;
         _checkStop(_reported);
@@ -86,7 +135,14 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     _subs.add(
       _player.stream.playing.listen((p) {
         _reportedAt = DateTime.now();
-        setState(() => _playing = p);
+        if (p && !_ticker.isActive) _ticker.start();
+        if (!p && _ticker.isActive) _ticker.stop();
+        if (mounted) setState(() => _playing = p);
+      }),
+    );
+    _subs.add(
+      _player.stream.error.listen((e) {
+        if (mounted && e.trim().isNotEmpty) setState(() => _playerNotice = 'Playback problem: $e');
       }),
     );
     _subs.add(
@@ -104,11 +160,17 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       }),
     );
 
-    if (hasVideo && project.videoPath != project.audioPath) {
-      await _player.open(Media(project.videoPath!), play: false);
-      await _player.setAudioTrack(AudioTrack.uri(project.audioPath));
-    } else {
-      await _player.open(Media(hasVideo ? project.videoPath! : project.audioPath), play: false);
+    try {
+      if (hasVideo && project.videoPath != project.audioPath) {
+        await _player.open(Media(project.videoPath!), play: false);
+        if (!mounted) return;
+        await _player.setAudioTrack(AudioTrack.uri(project.audioPath));
+      } else {
+        await _player.open(Media(hasVideo ? project.videoPath! : project.audioPath), play: false);
+      }
+    } catch (e) {
+      if (mounted) setState(() => _playerError = 'Could not play this recording: $e');
+      return;
     }
     if (mounted) setState(() {});
   }
@@ -116,8 +178,11 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   Future<void> _initWaveform() async {
     try {
       final dir = await ProjectStore.instance.createDir(project.id);
-      final wf = await loadWaveform(project.audioPath, dir);
+      if (!mounted) return;
+      final wf = await loadWaveform(project.audioPath, dir, cancel: _waveCancel);
       if (mounted) setState(() => _waveform = wf);
+    } on CancelledException {
+      // Left the screen.
     } catch (e) {
       if (mounted) setState(() => _waveError = e.toString());
     }
@@ -140,26 +205,27 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       final next = q[_queueIndex];
       _stopAt = next.end;
       _seek(next.start);
-      setState(() => _selectedId = next.id);
+      if (mounted) setState(() => _selectedId = next.id);
     } else {
       _stopAt = null;
       _queue = null;
-      _player.pause();
+      _activePlayer?.pause();
       _seek(stop);
-      setState(() {});
+      if (mounted) setState(() {});
     }
   }
 
   @override
   void dispose() {
     _saveTimer?.cancel();
+    _waveCancel.cancel();
     HardwareKeyboard.instance.removeHandler(_onKey);
     if (_dirty) ProjectStore.instance.save(project);
     for (final s in _subs) {
       s.cancel();
     }
     _ticker.dispose();
-    _player.dispose();
+    _playerInstance?.dispose();
     _focus.dispose();
     position.dispose();
     super.dispose();
@@ -172,7 +238,9 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     position.value = t;
     _reported = t;
     _reportedAt = DateTime.now();
-    _player.seek(Duration(microseconds: (t * 1e6).round()));
+    _seekTarget = t;
+    _seekAt = _reportedAt;
+    _activePlayer?.seek(Duration(microseconds: (t * 1e6).round()));
   }
 
   void _userSeek(double t) {
@@ -184,11 +252,11 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   void _toggle() {
     if (_playing) {
-      _player.pause();
+      _activePlayer?.pause();
       _stopAt = null;
       _queue = null;
     } else {
-      _player.play();
+      _activePlayer?.play();
     }
   }
 
@@ -199,7 +267,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     _stopAt = end;
     _seek(start);
     _waveKey.currentState?.followPlayhead();
-    _player.play();
+    _activePlayer?.play();
   }
 
   void _playQueue(List<Segment> parts) {
@@ -210,23 +278,27 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     setState(() => _selectedId = parts.first.id);
     _seek(parts.first.start);
     _waveKey.currentState?.followPlayhead();
-    _player.play();
+    _activePlayer?.play();
   }
 
   Future<void> _setRate(double r) async {
-    await _player.setRate(r);
-    setState(() => _rate = r);
+    await _activePlayer?.setRate(r);
+    if (mounted) setState(() => _rate = r);
   }
 
   // ---- editing ----
 
+  List<Segment> _snapshot() => [for (final s in project.segments) s.copy()];
+
+  /// Keeps the parts as they are now, before a change, for undo.
   void _remember() {
-    _undo.add([for (final s in project.segments) s.copy()]);
+    _undo.add(_snapshot());
     if (_undo.length > 50) _undo.removeAt(0);
+    _redo.clear();
   }
 
   void _changed() {
-    setState(() {});
+    if (mounted) setState(() {});
     _dirty = true;
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 600), () {
@@ -237,7 +309,15 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   void _undoLast() {
     if (_undo.isEmpty) return;
+    _redo.add(_snapshot());
     project.segments = _undo.removeLast();
+    _changed();
+  }
+
+  void _redoLast() {
+    if (_redo.isEmpty) return;
+    _undo.add(_snapshot());
+    project.segments = _redo.removeLast();
     _changed();
   }
 
@@ -305,25 +385,30 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   Future<void> _editTime(Segment s, {required bool start}) async {
     final ctrl = TextEditingController(text: formatTime(start ? s.start : s.end, decimals: 2));
-    final result = await showDialog<double>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: Text(start ? 'Start time' : 'End time'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(helperText: 'e.g. 1:23.5 or 83.5'),
-          onSubmitted: (v) => Navigator.pop(c, parseTime(v)),
+    final double? result;
+    try {
+      result = await showDialog<double>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: Text(start ? 'Start time' : 'End time'),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(helperText: 'e.g. 1:23.5 or 83.5'),
+            onSubmitted: (v) => Navigator.pop(c, parseTime(v)),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, position.value), child: const Text('Use playhead')),
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(c, parseTime(ctrl.text)), child: const Text('Set')),
+          ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(c, position.value), child: const Text('Use playhead')),
-          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(c, parseTime(ctrl.text)), child: const Text('Set')),
-        ],
-      ),
-    );
-    if (result == null) return;
+      );
+    } finally {
+      ctrl.dispose();
+    }
+    if (result == null || !mounted || !project.segments.contains(s)) return;
     _remember();
     if (start) {
       s.start = result.clamp(0, s.end - 0.2).toDouble();
@@ -335,41 +420,55 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   Future<void> _rename(Segment s) async {
     final ctrl = TextEditingController(text: s.label);
-    final v = await showDialog<String>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('Name this part'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: 'e.g. Al-Mulk 1–10'),
-          onSubmitted: (v) => Navigator.pop(c, v),
+    final String? v;
+    try {
+      v = await showDialog<String>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('Name this part'),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(hintText: 'e.g. Al-Mulk 1–10'),
+            onSubmitted: (v) => Navigator.pop(c, v),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Save')),
+          ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Save')),
-        ],
-      ),
-    );
-    if (v == null) return;
-    s.label = v.trim();
+      );
+    } finally {
+      ctrl.dispose();
+    }
+    if (v == null || !mounted || v.trim() == s.label) return;
+    final i = project.segments.indexWhere((e) => e.id == s.id);
+    if (i < 0) return;
+    _remember();
+    // The snapshot holds copies, so renaming the live part is safe.
+    project.segments[i].label = v.trim();
     _changed();
   }
 
   Future<void> _renameProject() async {
     final ctrl = TextEditingController(text: project.title);
-    final v = await showDialog<String>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('Title'),
-        content: TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Save')),
-        ],
-      ),
-    );
-    if (v == null || v.trim().isEmpty) return;
+    final String? v;
+    try {
+      v = await showDialog<String>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('Title'),
+          content: TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Save')),
+          ],
+        ),
+      );
+    } finally {
+      ctrl.dispose();
+    }
+    if (v == null || v.trim().isEmpty || !mounted) return;
     project.title = v.trim();
     _changed();
   }
@@ -385,7 +484,12 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     ..showSnackBar(SnackBar(content: Text(msg)));
 
   Future<void> _export() async {
-    _player.pause();
+    // The keyboard shortcut works even when the Export button is disabled.
+    if (project.segments.isEmpty) {
+      _toast('Mark at least one part first.');
+      return;
+    }
+    _playerInstance?.pause();
     _saveTimer?.cancel();
     _dirty = false;
     await ProjectStore.instance.save(project);
@@ -441,10 +545,18 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     const SingleActivator(LogicalKeyboardKey.period): () => _skip(0.1),
     const SingleActivator(LogicalKeyboardKey.keyP): () => _playQueue(project.segments),
     const SingleActivator(LogicalKeyboardKey.equal): () => _waveKey.currentState?.zoom(0.7),
+    // "+" is Shift and = on most keyboards.
+    const SingleActivator(LogicalKeyboardKey.equal, shift: true): () => _waveKey.currentState?.zoom(0.7),
+    const SingleActivator(LogicalKeyboardKey.add): () => _waveKey.currentState?.zoom(0.7),
+    const SingleActivator(LogicalKeyboardKey.numpadAdd): () => _waveKey.currentState?.zoom(0.7),
+    const SingleActivator(LogicalKeyboardKey.numpadSubtract): () => _waveKey.currentState?.zoom(1.4),
     const SingleActivator(LogicalKeyboardKey.minus): () => _waveKey.currentState?.zoom(1.4),
     const SingleActivator(LogicalKeyboardKey.escape): () => setState(() => _pendingStart = null),
     const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): _undoLast,
     const SingleActivator(LogicalKeyboardKey.keyZ, control: true): _undoLast,
+    const SingleActivator(LogicalKeyboardKey.keyZ, meta: true, shift: true): _redoLast,
+    const SingleActivator(LogicalKeyboardKey.keyZ, control: true, shift: true): _redoLast,
+    const SingleActivator(LogicalKeyboardKey.keyY, control: true): _redoLast,
     const SingleActivator(LogicalKeyboardKey.keyE, meta: true): _export,
     const SingleActivator(LogicalKeyboardKey.keyE, control: true): _export,
   };
@@ -465,6 +577,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
           actions: [
             IconButton(tooltip: 'How to use', icon: const Icon(Icons.help_outline), onPressed: _help),
             IconButton(tooltip: 'Undo', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoLast),
+            IconButton(tooltip: 'Redo', icon: const Icon(Icons.redo), onPressed: _redo.isEmpty ? null : _redoLast),
             Padding(
               padding: const EdgeInsets.only(right: 8, left: 4),
               child: FilledButton.icon(
@@ -518,6 +631,16 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       mainAxisSize: wide ? MainAxisSize.max : MainAxisSize.min,
       children: [
         if (videoBox != null) ...[Center(child: videoBox), const SizedBox(height: 10)],
+        if ((_playerError ?? _playerNotice) != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(color: t.colorScheme.errorContainer, borderRadius: BorderRadius.circular(12)),
+              child: Text((_playerError ?? _playerNotice)!, style: TextStyle(color: t.colorScheme.onErrorContainer)),
+            ),
+          ),
         SizedBox(
           height: waveHeight + 28,
           child: _waveform == null && _waveError == null
@@ -534,10 +657,9 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                   selectedId: _selectedId,
                   onSeek: _userSeek,
                   onSegmentEdited: () => setState(() {}),
-                  onEditEnd: () {
-                    _remember();
-                    _changed();
-                  },
+                  // Keep the parts as they were before the drag, for undo.
+                  onEditStart: _remember,
+                  onEditEnd: _changed,
                   follow: _playing,
                 ),
         ),
@@ -551,29 +673,57 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     return Padding(padding: const EdgeInsets.fromLTRB(12, 8, 12, 12), child: column);
   }
 
-  Widget _transport(ThemeData t, bool hasVideo) => Row(
-    children: [
-      ValueListenableBuilder<double>(
-        valueListenable: position,
-        builder: (context, pos, _) => Text(
-          '${formatTime(pos)} / ${formatTime(_duration, decimals: 0)}',
-          style: t.textTheme.labelLarge?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
-        ),
-      ),
-      const Spacer(),
-      IconButton(tooltip: 'Back 5s', icon: const Icon(Icons.replay_5), onPressed: () => _skip(-5)),
-      IconButton(tooltip: 'Back 1s', icon: const Icon(Icons.keyboard_arrow_left), onPressed: () => _skip(-1)),
-      IconButton.filled(
-        iconSize: 30,
-        tooltip: _playing ? 'Pause (Space)' : 'Play (Space)',
-        icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
-        onPressed: _toggle,
-      ),
-      IconButton(tooltip: 'Forward 1s', icon: const Icon(Icons.keyboard_arrow_right), onPressed: () => _skip(1)),
-      IconButton(tooltip: 'Forward 5s', icon: const Icon(Icons.forward_5), onPressed: () => _skip(5)),
-      const Spacer(),
-      // Zoom items keep the menu open so you can press them repeatedly.
-      MenuAnchor(
+  Widget _transport(ThemeData t, bool hasVideo) => LayoutBuilder(builder: (context, c) {
+        // Narrow phones drop the 5-second buttons and put the time above.
+        final compact = c.maxWidth < 420;
+        final time = ValueListenableBuilder<double>(
+          valueListenable: position,
+          builder: (context, pos, _) => Text(
+            '${formatTime(pos)} / ${formatTime(_duration, decimals: 0)}',
+            maxLines: 1,
+            overflow: TextOverflow.fade,
+            softWrap: false,
+            style: t.textTheme.labelLarge?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
+          ),
+        );
+        final controls = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!compact) IconButton(tooltip: 'Back 5s', icon: const Icon(Icons.replay_5), onPressed: () => _skip(-5)),
+            IconButton(tooltip: 'Back 1s', icon: const Icon(Icons.keyboard_arrow_left), onPressed: () => _skip(-1)),
+            IconButton.filled(
+              iconSize: 30,
+              tooltip: _playing ? 'Pause (Space)' : 'Play (Space)',
+              icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
+              onPressed: _playerError == null ? _toggle : null,
+            ),
+            IconButton(tooltip: 'Forward 1s', icon: const Icon(Icons.keyboard_arrow_right), onPressed: () => _skip(1)),
+            if (!compact) IconButton(tooltip: 'Forward 5s', icon: const Icon(Icons.forward_5), onPressed: () => _skip(5)),
+          ],
+        );
+        final menu = _moreMenu(hasVideo);
+        if (compact) {
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Align(alignment: Alignment.centerLeft, child: time),
+              Row(children: [const Spacer(), controls, const Spacer(), menu]),
+            ],
+          );
+        }
+        return Row(
+          children: [
+            Flexible(child: time),
+            const Spacer(),
+            controls,
+            const Spacer(),
+            menu,
+          ],
+        );
+      });
+
+  // Zoom items keep the menu open so you can press them repeatedly.
+  Widget _moreMenu(bool hasVideo) => MenuAnchor(
         builder: (context, menu, _) => IconButton(
           tooltip: 'More',
           icon: const Icon(Icons.tune),
@@ -612,9 +762,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
             child: const Text('Close'),
           ),
         ],
-      ),
-    ],
-  );
+      );
 
   Widget _markButtons(ThemeData t) {
     final pending = _pendingStart;
@@ -675,25 +823,37 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
-          child: Row(
+          child: LayoutBuilder(builder: (context, c) => Row(
             children: [
               Text('Parts', style: t.textTheme.titleMedium),
               const SizedBox(width: 8),
-              if (parts.isNotEmpty)
-                Text(
-                  '${parts.length} · ${formatLength(project.stitchedLength)}',
-                  style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
-                ),
-              const Spacer(),
+              Expanded(
+                child: parts.isEmpty
+                    ? const SizedBox.shrink()
+                    : Text(
+                        '${parts.length} · ${formatLength(project.stitchedLength)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+                      ),
+              ),
               if (parts.length > 1 && !_isSorted())
                 IconButton(tooltip: 'Sort by time', icon: const Icon(Icons.sort), onPressed: _sortByTime),
-              TextButton.icon(
-                onPressed: parts.isEmpty ? null : () => _playQueue(parts),
-                icon: const Icon(Icons.playlist_play),
-                label: const Text('Preview all'),
-              ),
+              // Just the icon where there's no room for the words.
+              if (c.maxWidth < 340)
+                IconButton(
+                  tooltip: 'Preview all',
+                  onPressed: parts.isEmpty ? null : () => _playQueue(parts),
+                  icon: const Icon(Icons.playlist_play),
+                )
+              else
+                TextButton.icon(
+                  onPressed: parts.isEmpty ? null : () => _playQueue(parts),
+                  icon: const Icon(Icons.playlist_play),
+                  label: const Text('Preview all'),
+                ),
             ],
-          ),
+          )),
         ),
         Expanded(
           child: parts.isEmpty
@@ -737,9 +897,9 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                       _remember();
                       final s = parts[i];
                       if (start) {
-                        s.start = min(position.value, s.end - 0.2);
+                        s.start = min(position.value, s.end - 0.2).clamp(0.0, _duration).toDouble();
                       } else {
-                        s.end = max(position.value, s.start + 0.2);
+                        s.end = max(position.value, s.start + 0.2).clamp(0.0, _duration).toDouble();
                       }
                       _changed();
                     },
@@ -997,6 +1157,7 @@ class _HelpSheet extends StatelessWidget {
             row('+ / −', 'Zoom in / out'),
             row('P', 'Preview all parts'),
             row('Ctrl/⌘ Z', 'Undo'),
+            row('Ctrl/⌘ Shift Z', 'Redo'),
             row('Ctrl/⌘ E', 'Export'),
             row('Esc', 'Cancel a started mark'),
           ],

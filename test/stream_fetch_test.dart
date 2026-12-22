@@ -24,15 +24,17 @@ class _Server {
     });
   }
 
-  /// Replies to the requested range properly.
-  Future<void> serveRange(HttpRequest req, {int? stopAfter}) async {
+  /// Replies to the requested range properly (or, with [shift], with a part
+  /// of the file starting that many bytes later, saying so in Content-Range).
+  Future<void> serveRange(HttpRequest req, {int? stopAfter, int shift = 0}) async {
     final m = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(req.headers.value('range') ?? '')!;
-    final from = int.parse(m.group(1)!);
+    final from = int.parse(m.group(1)!) + shift;
     final to = m.group(2)!.isEmpty ? body.length - 1 : int.parse(m.group(2)!);
     final slice = body.sublist(from, to + 1);
     req.response
       ..statusCode = 206
-      ..contentLength = slice.length;
+      ..contentLength = slice.length
+      ..headers.set('content-range', 'bytes $from-$to/${body.length}');
     if (stopAfter != null) {
       req.response.bufferOutput = false;
       req.response.add(slice.sublist(0, stopAfter));
@@ -156,5 +158,46 @@ void main() {
       throwsA(isA<CancelledException>()),
     );
     expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+  });
+
+  test('a whole-file reply that ends early is not taken as complete', () async {
+    final s = await serve((s, req, i) async {
+      req.response
+        ..statusCode = 200
+        ..contentLength = 15000
+        ..add(body.sublist(0, 15000));
+      await req.response.close();
+    });
+    await expectLater(fetch(s), throwsA(isA<StreamStalled>().having((e) => e.got, 'got', 15000)));
+  });
+
+  test('a reply for the wrong part of the file is never written', () async {
+    final s = await serve((s, req, i) => s.serveRange(req, shift: i == 0 ? 0 : 100));
+    final out = File('${dir.path}/out.part');
+    await expectLater(
+      fetchInChunks(url: s.url, total: body.length, into: out, chunkSize: 10000, retries: 1,
+          stallAfter: const Duration(milliseconds: 400)),
+      throwsA(isA<StreamRangeMismatch>().having((e) => e.expected, 'expected', 10000)),
+    );
+    // Only the first, correct piece was written.
+    expect(out.readAsBytesSync(), body.sublist(0, 10000));
+  });
+
+  test('a passing wrong range is retried and then the right bytes arrive', () async {
+    final s = await serve((s, req, i) => s.serveRange(req, shift: i == 1 ? 100 : 0));
+    final out = await fetch(s);
+    expect(out.readAsBytesSync(), body);
+    expect(s.ranges, ['bytes=0-9999', 'bytes=10000-19999', 'bytes=10000-19999', 'bytes=20000-24999']);
+  });
+
+  test('extra bytes past the expected size are not written', () async {
+    final s = await serve((s, req, i) async {
+      req.response
+        ..statusCode = 200
+        ..add([...body, 1, 2, 3]);
+      await req.response.close();
+    });
+    final out = await fetch(s);
+    expect(out.readAsBytesSync(), body);
   });
 }

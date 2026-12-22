@@ -23,17 +23,29 @@ class _UploadSheetState extends State<UploadSheet> {
   late final _title = TextEditingController(text: widget.title);
   late final _desc = TextEditingController(text: widget.description);
   String _privacy = SettingsStore.instance.youtubePrivacy;
+  String _category = SettingsStore.instance.youtubeCategory;
   List<PlaylistRef>? _playlists;
   String? _playlistId = SettingsStore.instance.lastPlaylistId;
   bool _busy = false;
   double? _progress;
   String? _error;
-  String? _uploadedId;
+
+  /// Once the video is on YouTube it's remembered here, so a failed playlist
+  /// step is retried on its own instead of uploading the video again.
+  UploadResult? _uploaded;
 
   @override
   void initState() {
     super.initState();
+    if (!youtubeCategories.containsKey(_category)) _category = '27';
     if (yt.isSignedIn) _loadAccount();
+  }
+
+  @override
+  void dispose() {
+    _title.dispose();
+    _desc.dispose();
+    super.dispose();
   }
 
   Future<void> _guard(Future<void> Function() fn) async {
@@ -65,67 +77,106 @@ class _UploadSheetState extends State<UploadSheet> {
         await _loadAccount();
       });
 
+  Future<void> _openSettings() async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
+    if (!mounted) return;
+    setState(() {});
+    // Signing in (or out) may have happened there.
+    if (yt.isSignedIn) {
+      await _loadAccount();
+    } else {
+      setState(() => _playlists = null);
+    }
+  }
+
   Future<void> _newPlaylist() async {
     final ctrl = TextEditingController(text: 'Quran recitations');
-    final name = await showDialog<String>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('New private playlist'),
-        content: TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Create')),
-        ],
-      ),
-    );
-    if (name == null || name.trim().isEmpty) return;
-    await _guard(() async {
-      final p = await yt.createPlaylist(name.trim());
-      setState(() {
-        _playlists = [...?_playlists, p];
-        _playlistId = p.id;
+    try {
+      final name = await showDialog<String>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('New private playlist'),
+          content: TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Create')),
+          ],
+        ),
+      );
+      if (name == null || name.trim().isEmpty || !mounted) return;
+      await _guard(() async {
+        final p = await yt.createPlaylist(name.trim());
+        if (!mounted) return;
+        setState(() {
+          _playlists = [...?_playlists, p];
+          _playlistId = p.id;
+        });
       });
-    });
+    } finally {
+      ctrl.dispose();
+    }
   }
 
   Future<void> _upload() => _guard(() async {
         SettingsStore.instance.youtubePrivacy = _privacy;
         SettingsStore.instance.lastPlaylistId = _playlistId;
+        SettingsStore.instance.youtubeCategory = _category;
         setState(() => _progress = 0);
-        final id = await yt.upload(
+        final result = await yt.upload(
           file: File(widget.videoPath),
-          title: _title.text.trim().isEmpty ? widget.title : _title.text.trim(),
+          title: youtubeTitle(_title.text, fallback: youtubeTitle(widget.title)),
           description: _desc.text,
           privacy: _privacy,
+          categoryId: _category,
           playlistId: _playlistId,
           onProgress: (f) => mounted ? setState(() => _progress = f) : null,
         );
-        if (mounted) setState(() => _uploadedId = id);
+        if (mounted) setState(() => _uploaded = result);
+      });
+
+  Future<void> _retryPlaylist() => _guard(() async {
+        final done = _uploaded!;
+        await yt.addToPlaylist(done.videoId, done.playlistId!);
+        if (mounted) setState(() => _uploaded = UploadResult(videoId: done.videoId, playlistId: done.playlistId));
       });
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
-    return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
-      child: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('Upload to YouTube', style: t.textTheme.titleLarge),
-              const SizedBox(height: 12),
-              ..._body(t),
-              if (_error != null) ...[
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(color: t.colorScheme.errorContainer, borderRadius: BorderRadius.circular(12)),
-                  child: SelectableText(_error!, style: TextStyle(color: t.colorScheme.onErrorContainer)),
+    return PopScope(
+      // An upload in flight can't be swiped or backed out of by accident.
+      canPop: !_busy,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        child: SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(child: Text('Upload to YouTube', style: t.textTheme.titleLarge)),
+                    if (!_busy && _uploaded == null)
+                      IconButton(
+                        tooltip: 'Close',
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                  ],
                 ),
+                const SizedBox(height: 12),
+                ..._body(t),
+                if (_error != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(color: t.colorScheme.errorContainer, borderRadius: BorderRadius.circular(12)),
+                    child: SelectableText(_error!, style: TextStyle(color: t.colorScheme.onErrorContainer)),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -133,18 +184,43 @@ class _UploadSheetState extends State<UploadSheet> {
   }
 
   List<Widget> _body(ThemeData t) {
+    final uploaded = _uploaded;
+    if (uploaded != null) {
+      final playlistFailed = uploaded.playlistError != null;
+      return [
+        Row(children: [
+          Icon(Icons.check_circle, color: t.colorScheme.primary),
+          const SizedBox(width: 8),
+          const Expanded(child: Text('Uploaded. YouTube may take a few minutes to process it.')),
+        ]),
+        if (playlistFailed) ...[
+          const SizedBox(height: 12),
+          Text(
+            'The video is on YouTube, but it could not be added to the playlist: ${uploaded.playlistError}',
+            style: TextStyle(color: t.colorScheme.error),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: _busy ? null : _retryPlaylist,
+            icon: const Icon(Icons.playlist_add),
+            label: const Text('Retry adding to playlist'),
+          ),
+        ],
+        const SizedBox(height: 16),
+        FilledButton.icon(
+          onPressed: () => launchUrl(Uri.parse('https://youtu.be/${uploaded.videoId}'), mode: LaunchMode.externalApplication),
+          icon: const Icon(Icons.open_in_new),
+          label: const Text('Open on YouTube'),
+        ),
+        TextButton(onPressed: _busy ? null : () => Navigator.pop(context), child: const Text('Close')),
+      ];
+    }
     if (!yt.isConfigured) {
       return [
         const Text('To upload, the app needs your own Google API client (free, about 5 minutes to set up). '
             'Settings has step-by-step instructions.'),
         const SizedBox(height: 16),
-        FilledButton(
-          onPressed: () async {
-            await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
-            if (mounted) setState(() {});
-          },
-          child: const Text('Open Settings'),
-        ),
+        FilledButton(onPressed: _openSettings, child: const Text('Open Settings')),
       ];
     }
     if (!yt.isSignedIn) {
@@ -159,22 +235,6 @@ class _UploadSheetState extends State<UploadSheet> {
         ),
       ];
     }
-    if (_uploadedId != null) {
-      return [
-        Row(children: [
-          Icon(Icons.check_circle, color: t.colorScheme.primary),
-          const SizedBox(width: 8),
-          const Expanded(child: Text('Uploaded. YouTube may take a few minutes to process it.')),
-        ]),
-        const SizedBox(height: 16),
-        FilledButton.icon(
-          onPressed: () => launchUrl(Uri.parse('https://youtu.be/$_uploadedId'), mode: LaunchMode.externalApplication),
-          icon: const Icon(Icons.open_in_new),
-          label: const Text('Open on YouTube'),
-        ),
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
-      ];
-    }
     final uploading = _busy && _progress != null;
     return [
       if (yt.channelTitle != null)
@@ -187,7 +247,7 @@ class _UploadSheetState extends State<UploadSheet> {
                 ? null
                 : () async {
                     await yt.signOut();
-                    setState(() {});
+                    if (mounted) setState(() => _playlists = null);
                   },
             child: const Text('Sign out'),
           ),
@@ -221,6 +281,15 @@ class _UploadSheetState extends State<UploadSheet> {
             style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
           ),
         ),
+      const SizedBox(height: 12),
+      DropdownButtonFormField<String>(
+        initialValue: _category,
+        decoration: const InputDecoration(labelText: 'Category'),
+        items: [
+          for (final e in youtubeCategories.entries) DropdownMenuItem(value: e.key, child: Text(e.value)),
+        ],
+        onChanged: uploading ? null : (v) => setState(() => _category = v!),
+      ),
       const SizedBox(height: 12),
       Row(
         children: [

@@ -109,6 +109,24 @@ void main() {
     expect(info.duration, closeTo(stitchedDuration(parts(), s), 0.3));
   }, timeout: const Timeout(Duration(minutes: 5)));
 
+  testWidgets('sixty short parts of footage, out of order, stay in sync', (t) async {
+    // Long enough that the filter graph goes into a script file, and out of
+    // order so every part of the picture is read from its own seek point.
+    final many = [
+      for (var i = 59; i >= 0; i--) Segment(id: '$i', start: 0.2 + i * 0.31, end: 0.2 + i * 0.31 + 0.27),
+    ];
+    final s = ExportSettings(video: VideoMode.original, videoHeight: 180, format: AudioFormat.mp3);
+    final pr = project('many parts test', videoPath: video, parts: many);
+    final r = await export(pr, s);
+    final info = await ffmpeg.probe(r.videoPath!);
+    expect(info.hasVideo, isTrue);
+    expect(info.hasAudio, isTrue);
+    final expected = stitchedDuration(alignSegmentsToFrames(many), alignSettingsToFrames(s), fps: videoFrameRate);
+    expect(info.duration, closeTo(expected, 0.2));
+    File(r.audioPath).deleteSync();
+    File(r.videoPath!).deleteSync();
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
   testWidgets('a whole file goes straight through, as audio and as video', (t) async {
     final length = (await ffmpeg.probe(video)).duration;
     final pr = Project(id: newId(), title: 'whole file test', audioPath: video, videoPath: video, duration: length)..useWholeFile();

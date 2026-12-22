@@ -32,6 +32,7 @@ class WaveformView extends StatefulWidget {
     required this.onSegmentEdited,
     required this.onEditEnd,
     required this.follow,
+    this.onEditStart,
   });
 
   final Waveform? waveform;
@@ -42,6 +43,12 @@ class WaveformView extends StatefulWidget {
   final String? selectedId;
   final ValueChanged<double> onSeek;
   final VoidCallback onSegmentEdited;
+
+  /// Called once per drag of a part's edge, just before the first change, so
+  /// the state before it can be kept for undo.
+  final VoidCallback? onEditStart;
+
+  /// Called when a drag that changed a part ends.
   final VoidCallback onEditEnd;
 
   /// Keep the playhead in view while playing (until the user scrolls away).
@@ -55,6 +62,12 @@ class WaveformViewState extends State<WaveformView> {
   double viewStart = 0;
   double viewSeconds = 60;
   _EdgeDrag? _drag;
+  bool _dragChanged = false;
+
+  /// Where the last pointer went down. The scale gesture only starts once the
+  /// finger has moved past the touch slop (36 px), too far from the edge it
+  /// started on, so edges are picked from here instead.
+  double? _downX;
   bool _panning = false;
   double _scaleStartSeconds = 60;
   double _scaleFocusTime = 0;
@@ -149,6 +162,9 @@ class WaveformViewState extends State<WaveformView> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    // Parts are edited in place, so their values (not the list) say whether
+    // they changed.
+    final signature = Object.hashAll([for (final s in widget.segments) Object.hash(s.id, s.start, s.end)]);
     return LayoutBuilder(builder: (context, c) {
       final width = c.maxWidth;
       return Column(
@@ -158,6 +174,7 @@ class WaveformViewState extends State<WaveformView> {
               children: [
                 Positioned.fill(
                   child: Listener(
+                    onPointerDown: (e) => _downX = e.localPosition.dx,
                     onPointerSignal: (e) {
                       if (e is! PointerScrollEvent) return;
                       final ctrl = HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isMetaPressed;
@@ -177,7 +194,8 @@ class WaveformViewState extends State<WaveformView> {
                           _scaleStartSeconds = viewSeconds;
                           _scaleFocusTime = _timeAt(d.localFocalPoint.dx, width);
                           if (d.pointerCount == 1) {
-                            _drag = _edgeAt(d.localFocalPoint.dx, width);
+                            _drag = _edgeAt(_downX ?? d.localFocalPoint.dx, width);
+                            _dragChanged = false;
                             _panning = _drag == null;
                           }
                         },
@@ -195,6 +213,10 @@ class WaveformViewState extends State<WaveformView> {
                           if (drag != null) {
                             final t = _timeAt(d.localFocalPoint.dx, width);
                             final s = drag.segment;
+                            if (!_dragChanged) {
+                              _dragChanged = true;
+                              widget.onEditStart?.call();
+                            }
                             setState(() {
                               if (drag.isStart) {
                                 s.start = min(t, s.end - 0.2);
@@ -208,25 +230,46 @@ class WaveformViewState extends State<WaveformView> {
                           }
                         },
                         onScaleEnd: (_) {
-                          if (_drag != null) widget.onEditEnd();
+                          if (_drag != null && _dragChanged) widget.onEditEnd();
                           _drag = null;
+                          _dragChanged = false;
                           _panning = false;
                         },
-                        child: ValueListenableBuilder<double>(
-                          valueListenable: widget.position,
-                          builder: (context, pos, _) => CustomPaint(
-                            size: Size.infinite,
-                            painter: _WavePainter(
-                              waveform: widget.waveform,
-                              viewStart: viewStart,
-                              viewSeconds: viewSeconds,
-                              position: pos,
-                              segments: widget.segments,
-                              pendingStart: widget.pendingStart,
-                              selectedId: widget.selectedId,
-                              scheme: scheme,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            // Waveform, parts and ticks only repaint when one
+                            // of them changes, never as the playhead moves.
+                            RepaintBoundary(
+                              child: CustomPaint(
+                                size: Size.infinite,
+                                painter: _WavePainter(
+                                  waveform: widget.waveform,
+                                  viewStart: viewStart,
+                                  viewSeconds: viewSeconds,
+                                  segments: widget.segments,
+                                  segmentsSignature: signature,
+                                  selectedId: widget.selectedId,
+                                  scheme: scheme,
+                                ),
+                              ),
                             ),
-                          ),
+                            RepaintBoundary(
+                              child: ValueListenableBuilder<double>(
+                                valueListenable: widget.position,
+                                builder: (context, pos, _) => CustomPaint(
+                                  size: Size.infinite,
+                                  painter: _PlayheadPainter(
+                                    viewStart: viewStart,
+                                    viewSeconds: viewSeconds,
+                                    position: pos,
+                                    pendingStart: widget.pendingStart,
+                                    scheme: scheme,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -256,20 +299,33 @@ class WaveformViewState extends State<WaveformView> {
               behavior: HitTestBehavior.opaque,
               onTapUp: (d) => _scrollTo(d.localPosition.dx / width * widget.duration - viewSeconds * 0.2),
               onHorizontalDragUpdate: (d) => _scrollTo(d.localPosition.dx / width * widget.duration - viewSeconds / 2),
-              child: ValueListenableBuilder<double>(
-                valueListenable: widget.position,
-                builder: (context, pos, _) => CustomPaint(
-                  size: Size.infinite,
-                  painter: _OverviewPainter(
-                    waveform: widget.waveform,
-                    duration: widget.duration,
-                    viewStart: viewStart,
-                    viewSeconds: viewSeconds,
-                    position: pos,
-                    segments: widget.segments,
-                    scheme: scheme,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  RepaintBoundary(
+                    child: CustomPaint(
+                      size: Size.infinite,
+                      painter: _OverviewPainter(
+                        waveform: widget.waveform,
+                        duration: widget.duration,
+                        viewStart: viewStart,
+                        viewSeconds: viewSeconds,
+                        segments: widget.segments,
+                        segmentsSignature: signature,
+                        scheme: scheme,
+                      ),
+                    ),
                   ),
-                ),
+                  RepaintBoundary(
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: widget.position,
+                      builder: (context, pos, _) => CustomPaint(
+                        size: Size.infinite,
+                        painter: _OverviewPlayheadPainter(duration: widget.duration, position: pos, scheme: scheme),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -279,22 +335,23 @@ class WaveformViewState extends State<WaveformView> {
   }
 }
 
+/// The waveform, the marked parts and the time ticks. Doesn't depend on the
+/// playhead, so it isn't repainted while playing.
 class _WavePainter extends CustomPainter {
   _WavePainter({
     required this.waveform,
     required this.viewStart,
     required this.viewSeconds,
-    required this.position,
     required this.segments,
-    required this.pendingStart,
+    required this.segmentsSignature,
     required this.selectedId,
     required this.scheme,
   });
 
   final Waveform? waveform;
-  final double viewStart, viewSeconds, position;
+  final double viewStart, viewSeconds;
   final List<Segment> segments;
-  final double? pendingStart;
+  final int segmentsSignature;
   final String? selectedId;
   final ColorScheme scheme;
 
@@ -338,9 +395,11 @@ class _WavePainter extends CustomPainter {
       final badge = Rect.fromLTWH(l + 4, 4, tp.width + 10, tp.height + 4);
       canvas.drawRRect(RRect.fromRectAndRadius(badge, const Radius.circular(6)), Paint()..color = scheme.primary);
       tp.paint(canvas, Offset(badge.left + 5, badge.top + 2));
+      tp.dispose();
     }
 
-    // Waveform bars.
+    // Waveform bars, each the loudest peak under it (from a coarser level of
+    // the waveform when zoomed out, so this stays cheap for long files).
     final wf = waveform;
     if (wf != null && wf.peaks.isNotEmpty) {
       final mid = h / 2;
@@ -351,14 +410,9 @@ class _WavePainter extends CustomPainter {
       const step = 2.5;
       for (var px = 0.0; px < w; px += step) {
         final t0 = viewStart + px / w * viewSeconds;
+        if (t0 >= wf.duration) break;
         final t1 = viewStart + (px + step) / w * viewSeconds;
-        final i0 = (t0 * wf.peaksPerSecond).floor();
-        final i1 = max(i0 + 1, (t1 * wf.peaksPerSecond).ceil());
-        if (i0 >= wf.peaks.length) break;
-        var m = 0.0;
-        for (var i = max(0, i0); i < min(i1, wf.peaks.length); i++) {
-          if (wf.peaks[i] > m) m = wf.peaks[i];
-        }
+        final m = wf.maxBetween(t0, t1);
         final amp = max(1.0, sqrt(m) * (mid - 6));
         canvas.drawLine(Offset(px, mid - amp), Offset(px, mid + amp), barPaint);
       }
@@ -375,24 +429,8 @@ class _WavePainter extends CustomPainter {
         textDirection: TextDirection.ltr,
       )..layout();
       tp.paint(canvas, Offset(tx + 3, h - tp.height - 2));
+      tp.dispose();
     }
-
-    // Pending start marker.
-    if (pendingStart != null) {
-      final px = x(pendingStart!);
-      final p = Paint()
-        ..color = scheme.tertiary
-        ..strokeWidth = 2.5;
-      canvas.drawLine(Offset(px, 0), Offset(px, h), p);
-      canvas.drawRect(Rect.fromLTRB(px, 0, max(px, x(position)), h), Paint()..color = scheme.tertiary.withValues(alpha: 0.12));
-    }
-
-    // Playhead.
-    final ph = x(position);
-    canvas.drawLine(Offset(ph, 0), Offset(ph, h), Paint()
-      ..color = scheme.error
-      ..strokeWidth = 2);
-    canvas.drawCircle(Offset(ph, 0), 5, Paint()..color = scheme.error);
     canvas.restore();
   }
 
@@ -405,7 +443,59 @@ class _WavePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
+  bool shouldRepaint(_WavePainter old) =>
+      old.waveform != waveform ||
+      old.viewStart != viewStart ||
+      old.viewSeconds != viewSeconds ||
+      !identical(old.segments, segments) ||
+      old.segmentsSignature != segmentsSignature ||
+      old.selectedId != selectedId ||
+      old.scheme != scheme;
+}
+
+/// The playhead and the part being marked: all that moves while playing.
+class _PlayheadPainter extends CustomPainter {
+  _PlayheadPainter({
+    required this.viewStart,
+    required this.viewSeconds,
+    required this.position,
+    required this.pendingStart,
+    required this.scheme,
+  });
+
+  final double viewStart, viewSeconds, position;
+  final double? pendingStart;
+  final ColorScheme scheme;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width, h = size.height;
+    double x(double t) => (t - viewStart) / viewSeconds * w;
+    canvas.save();
+    canvas.clipRRect(RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(12)));
+    final pending = pendingStart;
+    if (pending != null) {
+      final px = x(pending);
+      canvas.drawLine(Offset(px, 0), Offset(px, h), Paint()
+        ..color = scheme.tertiary
+        ..strokeWidth = 2.5);
+      canvas.drawRect(Rect.fromLTRB(px, 0, max(px, x(position)), h), Paint()..color = scheme.tertiary.withValues(alpha: 0.12));
+    }
+    final ph = x(position);
+    canvas.drawLine(Offset(ph, 0), Offset(ph, h), Paint()
+      ..color = scheme.error
+      ..strokeWidth = 2);
+    canvas.drawCircle(Offset(ph, 0), 5, Paint()..color = scheme.error);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_PlayheadPainter old) =>
+      old.position != position ||
+      old.viewStart != viewStart ||
+      old.viewSeconds != viewSeconds ||
+      old.pendingStart != pendingStart ||
+      old.scheme != scheme;
 }
 
 class _OverviewPainter extends CustomPainter {
@@ -414,14 +504,15 @@ class _OverviewPainter extends CustomPainter {
     required this.duration,
     required this.viewStart,
     required this.viewSeconds,
-    required this.position,
     required this.segments,
+    required this.segmentsSignature,
     required this.scheme,
   });
 
   final Waveform? waveform;
-  final double duration, viewStart, viewSeconds, position;
+  final double duration, viewStart, viewSeconds;
   final List<Segment> segments;
+  final int segmentsSignature;
   final ColorScheme scheme;
 
   @override
@@ -436,15 +527,9 @@ class _OverviewPainter extends CustomPainter {
     final wf = waveform;
     if (wf != null && wf.peaks.isNotEmpty) {
       final p = Paint()..color = scheme.onSurfaceVariant.withValues(alpha: 0.35);
-      final per = wf.peaks.length / w;
+      final perPixel = wf.duration / w;
       for (var px = 0.0; px < w; px += 2) {
-        final i0 = (px * per).floor();
-        final i1 = min(wf.peaks.length, ((px + 2) * per).ceil());
-        var m = 0.0;
-        for (var i = i0; i < i1; i++) {
-          if (wf.peaks[i] > m) m = wf.peaks[i];
-        }
-        final a = sqrt(m) * h / 2;
+        final a = sqrt(wf.maxBetween(px * perPixel, (px + 2) * perPixel)) * h / 2;
         canvas.drawRect(Rect.fromLTRB(px, h / 2 - a, px + 1.2, h / 2 + a), p);
       }
     }
@@ -459,10 +544,33 @@ class _OverviewPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.5,
     );
-    canvas.drawRect(Rect.fromLTWH(x(position) - 1, 0, 2, h), Paint()..color = scheme.error);
     canvas.restore();
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
+  bool shouldRepaint(_OverviewPainter old) =>
+      old.waveform != waveform ||
+      old.duration != duration ||
+      old.viewStart != viewStart ||
+      old.viewSeconds != viewSeconds ||
+      !identical(old.segments, segments) ||
+      old.segmentsSignature != segmentsSignature ||
+      old.scheme != scheme;
+}
+
+class _OverviewPlayheadPainter extends CustomPainter {
+  _OverviewPlayheadPainter({required this.duration, required this.position, required this.scheme});
+  final double duration, position;
+  final ColorScheme scheme;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (duration <= 0) return;
+    final x = position / duration * size.width;
+    canvas.drawRect(Rect.fromLTWH(x - 1, 0, 2, size.height), Paint()..color = scheme.error);
+  }
+
+  @override
+  bool shouldRepaint(_OverviewPlayheadPainter old) =>
+      old.position != position || old.duration != duration || old.scheme != scheme;
 }

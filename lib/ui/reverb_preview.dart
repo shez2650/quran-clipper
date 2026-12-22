@@ -4,7 +4,6 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
-import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/models.dart';
@@ -40,6 +39,12 @@ class _ReverbPreviewState extends State<ReverbPreview> {
   bool _busy = false;
   bool _stalled = false;
   Timer? _stallTimer;
+
+  /// Counts preview requests, so a late timer or result from an older one is
+  /// ignored.
+  int _request = 0;
+
+  /// What's loaded (or was asked for last, before anything is loaded).
   bool _withReverb = true;
   bool _playing = false;
   String? _loaded;
@@ -94,7 +99,21 @@ class _ReverbPreviewState extends State<ReverbPreview> {
     _player?.dispose();
     final dir = _dir;
     if (dir != null) dir.delete(recursive: true).catchError((_) => dir);
+    _dir = null;
     super.dispose();
+  }
+
+  /// A folder of this preview's own, so two previews never share files.
+  Future<Directory> _folder() async {
+    final existing = _dir;
+    if (existing != null) return existing;
+    final temp = await (await getTemporaryDirectory()).create(recursive: true);
+    final dir = await temp.createTemp('quran_clipper_preview_');
+    if (!mounted) {
+      dir.delete(recursive: true).catchError((_) => dir);
+      throw CancelledException();
+    }
+    return _dir = dir;
   }
 
   Player _ensurePlayer() {
@@ -114,37 +133,40 @@ class _ReverbPreviewState extends State<ReverbPreview> {
     return player;
   }
 
-  /// Plays with or without reverb, carrying on from the current moment.
+  /// Plays with or without reverb, carrying on from the current moment. If it
+  /// fails, what was playing stays as it was.
   Future<void> _load(bool withReverb) async {
+    if (!mounted) return;
     final key = _key(withReverb);
+    final request = ++_request;
     final cancelPrevious = _cancel;
     final cancel = _cancel = CancelHandle();
     await cancelPrevious?.cancel();
+    if (!mounted || request != _request) return;
     setState(() {
       _busy = true;
       _error = null;
-      _withReverb = withReverb;
       _stalled = false;
+      if (_loaded == null) _withReverb = withReverb;
     });
     _stallTimer?.cancel();
     _stallTimer = Timer(stallHintAfter, () {
-      if (mounted && _busy) setState(() => _stalled = true);
+      if (mounted && _busy && request == _request) setState(() => _stalled = true);
     });
     try {
       var path = _files[key];
-      if (path == null) {
-        final dir = _dir ??= Directory(p.join((await getTemporaryDirectory()).path, 'quran_clipper_preview'));
+      if (path == null || !File(path).existsSync()) {
         path = await renderPreview(
           project: widget.project,
           settings: widget.settings,
           withReverb: withReverb,
-          dir: dir,
+          dir: await _folder(),
           seconds: _previewSeconds,
           cancel: cancel,
         );
         _files[key] = path;
       }
-      if (!mounted || cancel.cancelled) return;
+      if (!mounted || cancel.cancelled || request != _request) return;
       // Carry on from where playback has got to by now.
       var at = _loaded == null ? Duration.zero : _position;
       if (!withReverb) {
@@ -154,24 +176,24 @@ class _ReverbPreviewState extends State<ReverbPreview> {
         if (at.inMilliseconds / 1000 > end) at = Duration.zero;
       }
       await _ensurePlayer().open(Media(path, start: at));
+      if (!mounted || request != _request) return;
       _stallTimer?.cancel();
-      if (!mounted) return;
       setState(() {
         _loaded = key;
+        _withReverb = withReverb;
         _busy = false;
         _stalled = false;
       });
     } on CancelledException {
-      // A newer request took over.
+      // A newer request took over, or the screen closed.
     } catch (e) {
+      if (!mounted || request != _request) return;
       _stallTimer?.cancel();
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _stalled = false;
-          _error = e.toString();
-        });
-      }
+      setState(() {
+        _busy = false;
+        _stalled = false;
+        _error = e.toString();
+      });
     }
   }
 

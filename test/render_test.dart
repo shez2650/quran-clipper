@@ -33,6 +33,44 @@ Future<Map<String, dynamic>> probe(String path) async {
 
 double durationOf(Map<String, dynamic> p) => double.parse((p['format'] as Map)['duration'] as String);
 
+/// Duration and frame count of each stream, by type.
+Future<Map<String, (double, int?)>> streamsOf(String path) async {
+  final r = await Process.run(ffprobe, [
+    '-v', 'error', '-show_entries', 'stream=codec_type,duration,nb_frames', '-of', 'json', path,
+  ]);
+  final j = jsonDecode(r.stdout as String) as Map<String, dynamic>;
+  return {
+    for (final s in (j['streams'] as List).cast<Map>())
+      s['codec_type'] as String: (double.parse('${s['duration']}'), int.tryParse('${s['nb_frames']}')),
+  };
+}
+
+/// Major version of the system ffmpeg, or 0.
+int ffmpegMajor() {
+  if (ffmpeg.isEmpty) return 0;
+  final out = Process.runSync(ffmpeg, ['-version']).stdout as String;
+  return int.tryParse(RegExp(r'ffmpeg version n?(\d+)').firstMatch(out)?.group(1) ?? '') ?? 0;
+}
+
+/// Footage the way the exporter makes it: frame-aligned sound rendered once,
+/// then the picture cut to the same frames under it.
+Future<void> exportFootage(String videoSrc, List<Segment> parts, ExportSettings s, String out,
+    {ReverbRig? reverb, String? audioSrc}) async {
+  final segs = alignSegmentsToFrames(parts);
+  final aligned = alignSettingsToFrames(s);
+  final sound = '$out.sound.flac';
+  await run(buildAudioArgs(
+    input: audioSrc ?? videoSrc,
+    segments: segs,
+    settings: aligned.copy()..format = AudioFormat.flac,
+    output: sound,
+    reverb: reverb,
+    fps: videoFrameRate,
+  ));
+  await run(buildOriginalVideoArgs(audioInput: sound, videoInput: videoSrc, segments: segs, settings: aligned, output: out));
+  File(sound).deleteSync();
+}
+
 const mainIr = 'assets/reverb/masjid_ir_main.flac';
 const shimmerIr = 'assets/reverb/masjid_ir_shimmer.flac';
 const engine = ReverbEngine(noAutoGain: 'irnorm=-1', pitchUp: ReverbEngine.pitchResample);
@@ -66,6 +104,22 @@ void main() {
       expect(validateSegments(segs([[11, 12]]), 10).first, contains('after the end'));
       expect(validateSegments(segs([[1, 4]]), 10), isEmpty);
     });
+
+    test('rejects times that are not numbers', () {
+      for (final bad in [double.nan, double.infinity, double.negativeInfinity]) {
+        expect(validateSegments(segs([[bad, 4]]), 10).single, contains('not a number'));
+        expect(validateSegments(segs([[1, bad]]), 10).single, contains('not a number'));
+        expect(validateSegments(segs([[1, bad]]), 0).single, contains('not a number'));
+      }
+    });
+
+    test('a part may not run past the end of the source', () {
+      expect(validateSegments(segs([[5, 10.4]]), 10), isEmpty, reason: 'within the tolerance');
+      expect(validateSegments(segs([[5, 11]]), 10).single, contains('ends after the end'));
+      expect(validateSegments(segs([[5, 11]]), 0), isEmpty, reason: 'length unknown');
+      final clamped = clampToSource(segs([[5, 10.4], [1, 2]]), 10);
+      expect([clamped[0].end, clamped[1].end], [10, 2]);
+    });
   });
 
   group('time format', () {
@@ -75,6 +129,25 @@ void main() {
       expect(parseTime('1:15.5'), 75.5);
       expect(parseTime('1:02:05'), 3725);
       expect(parseTime('abc'), isNull);
+    });
+
+    test('rounding carries into minutes and hours', () {
+      expect(formatTime(59.96), '1:00.0');
+      expect(formatTime(59.96, decimals: 1), '1:00.0');
+      expect(formatTime(59.994, decimals: 2), '0:59.99');
+      expect(formatTime(59.996, decimals: 2), '1:00.00');
+      expect(formatTime(3599.96), '1:00:00.0');
+      expect(formatTime(119.6, decimals: 0), '2:00');
+      expect(formatTime(-0.01), '0:00.0');
+      expect(formatTime(-61.25), '-1:01.3');
+      expect(formatTime(double.nan), '--:--');
+    });
+
+    test('parse rejects non-finite and negative values', () {
+      for (final bad in ['NaN', 'nan', 'Infinity', '-Infinity', '1:NaN', '1e999', '-1', '1:-5']) {
+        expect(parseTime(bad), isNull, reason: bad);
+      }
+      expect(formatLength(double.nan), '0s');
     });
   });
 
@@ -100,6 +173,19 @@ void main() {
       Segment(id: 'c', start: 20, end: 25),
     ];
     final one = [Segment(id: 'a', start: 1.5, end: 9.25)];
+    // UPDATE_GOLDENS=1 rewrites only the footage entries; the audio and
+    // still-image entries are never regenerated.
+    final updateGoldens = Platform.environment['UPDATE_GOLDENS'] == '1';
+    final updated = <String, Object?>{};
+    tearDownAll(() {
+      if (!updateGoldens) return;
+      final next = <String, Object?>{
+        for (final e in golden.entries)
+          if (!e.key.startsWith('video_')) e.key: e.value,
+        ...updated,
+      };
+      File('test/goldens/graphs_reverb_off.json').writeAsStringSync('${const JsonEncoder.withIndent(' ').convert(next)}\n');
+    });
 
     for (final join in JoinMode.values) {
       for (final extras in [false, true]) {
@@ -114,14 +200,18 @@ void main() {
               video: VideoMode.original,
             );
             expect(buildAudioArgs(input: 'in.m4a', segments: p, settings: s, output: 'out.mp3'), golden['audio_$k']);
-            expect(
-              buildOriginalVideoArgs(audioInput: 'in.mp4', videoInput: 'in.mp4', segments: p, settings: s, output: 'out.mp4'),
-              golden['video_same_$k'],
+            // Footage changed on purpose (see the golden file's note): the
+            // picture is now cut per part from its own seek point, on the
+            // 30 fps frame grid, under sound rendered once beforehand.
+            final footage = buildOriginalVideoArgs(
+              audioInput: 'sound.flac',
+              videoInput: 'in.mp4',
+              segments: alignSegmentsToFrames(p),
+              settings: alignSettingsToFrames(s),
+              output: 'out.mp4',
             );
-            expect(
-              buildOriginalVideoArgs(audioInput: 'in.m4a', videoInput: 'in.mp4', segments: p, settings: s, output: 'out.mp4'),
-              golden['video_two_$k'],
-            );
+            if (updateGoldens) updated['video_$k'] = footage;
+            expect(footage, updateGoldens ? footage : golden['video_$k']);
           });
         }
       }
@@ -145,7 +235,9 @@ void main() {
       for (final f in ['afir', 'amix', 'alimiter', 'extrastereo', 'highpass', 'acompressor', 'reverbed']) {
         expect(g, isNot(contains(f)));
       }
-      expect(videoGraph(parts, ExportSettings()), isNot(contains('tpad')));
+      // Parts are padded to whole frames, but nothing holds the picture for a tail.
+      expect(videoGraph(parts, ExportSettings()), endsWith('[vcat]null[vout]'));
+      expect(videoGraph(parts, ExportSettings()), isNot(contains('stop_duration=9')));
     });
   });
 
@@ -225,14 +317,28 @@ void main() {
       expect(audio.where((e) => e == '-i').length, 3);
       expect(audio.join(' '), allOf(contains('[1:a]aformat'), contains('[2:a]aformat')));
 
-      final same = buildOriginalVideoArgs(audioInput: 'v.mp4', videoInput: 'v.mp4', segments: parts, settings: s, output: 'o.mp4', reverb: rig);
-      expect(same.join(' '), allOf(contains('[0:v]trim'), contains('[1:a]aformat'), contains('[2:a]aformat')));
-
-      final two = buildOriginalVideoArgs(audioInput: 'a.m4a', videoInput: 'v.mp4', segments: parts, settings: s, output: 'o.mp4', reverb: rig);
-      expect(two.join(' '), allOf(contains('[1:v]trim'), contains('[2:a]aformat'), contains('[3:a]aformat')));
+      // Parts out of order are each read from their own input.
+      final reordered = buildAudioArgs(input: 'a.m4a', segments: parts.reversed.toList(), settings: s, output: 'o.mp3', reverb: rig);
+      expect(reordered.where((e) => e == '-i').length, 4);
+      expect(reordered.join(' '), allOf(contains('[0:a]atrim'), contains('[1:a]atrim'), contains('[2:a]aformat'), contains('[3:a]aformat')));
 
       final dry = buildAudioArgs(input: 'a.m4a', segments: parts, settings: on(sparkle: false), output: 'o.mp3', reverb: rig);
       expect(dry, isNot(contains(shimmerIr)));
+    });
+
+    test('footage reads every part from its own seek point, then the rendered sound', () {
+      final s = alignSettingsToFrames(on()..video = VideoMode.original);
+      final aligned = alignSegmentsToFrames(parts);
+      final args = buildOriginalVideoArgs(audioInput: 'sound.flac', videoInput: 'v.mp4', segments: aligned, settings: s, output: 'o.mp4');
+      expect(args.where((e) => e == '-i').length, parts.length + 1);
+      expect(args.sublist(args.indexOf('-ss'), args.indexOf('-ss') + 6), ['-ss', '1.000000', '-t', '3.500', '-i', 'v.mp4']);
+      expect(args, containsAllInOrder(['-map', '[vout]', '-map', '2:a:0']));
+      expect(args, isNot(contains(mainIr)), reason: 'the reverb is in the sound already');
+      final graph = args[args.indexOf('-filter_complex') + 1];
+      expect(graph, allOf(contains('[0:v]setpts'), contains('[1:v]setpts'), contains('trim=end_frame=90'), contains('trim=end_frame=60')));
+      expect(graph, isNot(contains('[0:a]')));
+      expect(buildOriginalVideoArgs(audioInput: 'a.m4a', videoInput: 'v.mp4', segments: aligned, settings: s,
+          output: 'o.mp4', copyAudio: true), containsAllInOrder(['-c:a', 'copy']));
     });
 
     test('adds the tail to the length, for every join', () {
@@ -242,6 +348,13 @@ void main() {
         expect(stitchedDuration(parts, with9), closeTo(stitchedDuration(parts, off) + 9, 1e-9));
       }
       expect(stitchedDuration([], ExportSettings(masjidReverb: true)), 0);
+    });
+
+    test('without edge fades the tail still dies away instead of stopping', () {
+      final g = audioGraph(parts, on(), engine: engine); // 3 + 2 + 9 = 14
+      expect(g, endsWith('[reverbed]afade=t=out:st=13.250:d=0.750[aout]'));
+      expect(audioGraph(parts, on(extras: true), engine: engine), isNot(contains('st=13.250')));
+      expect(audioGraph(parts, ExportSettings()), isNot(contains('afade=t=out:st=4.250')), reason: 'no reverb, no tail');
     });
 
     test('edge fades end at the end of the tail', () {
@@ -344,7 +457,7 @@ void main() {
       test('original video ${join.name}', () async {
         final s = ExportSettings(join: join, joinSeconds: 0.5, video: VideoMode.original, videoHeight: 240, fadeEdges: true);
         final out = '${dir.path}/vid_${join.name}.mp4';
-        await run(buildOriginalVideoArgs(audioInput: src, videoInput: src, segments: parts, settings: s, output: out));
+        await exportFootage(src, parts, s, out);
         final p = await probe(out);
         expect(durationOf(p), closeTo(stitchedDuration(parts, s), 0.2));
         final streams = (p['streams'] as List).cast<Map>();
@@ -354,7 +467,7 @@ void main() {
       test('original video ${join.name} does not upscale', () async {
         final s = ExportSettings(join: join, joinSeconds: 0.5, video: VideoMode.original, videoHeight: 1080);
         final out = '${dir.path}/big_${join.name}.mp4';
-        await run(buildOriginalVideoArgs(audioInput: src, videoInput: src, segments: parts, settings: s, output: out));
+        await exportFootage(src, parts, s, out);
         final streams = ((await probe(out))['streams'] as List).cast<Map>();
         expect(streams.any((e) => e['codec_type'] == 'video' && e['height'] == 360), isTrue);
       });
@@ -433,9 +546,11 @@ void main() {
         final peak = samples.map((e) => e.abs()).reduce(max);
         expect(peak, lessThanOrEqualTo(reverbLimit + 0.001));
         expect(peak, greaterThan(0.8)); // It really reached the limiter.
-        // The tail isn't silence.
+        // The tail isn't silence, and it fades to nothing rather than stopping.
         final last = samples.sublist(samples.length - 48000 * 2 * 2);
         expect(last.map((e) => e.abs()).reduce(max), greaterThan(0));
+        final end = samples.sublist(samples.length - 240 * 2);
+        expect(end.map((e) => e.abs()).reduce(max), lessThan(0.002));
       });
 
       for (final pitch in [ReverbEngine.pitchResample, ReverbEngine.pitchRubberband]) {
@@ -486,7 +601,7 @@ void main() {
             fadeEdges: join == JoinMode.fade,
           );
           final out = '${dir.path}/rev_vid_${join.name}.mp4';
-          await run(buildOriginalVideoArgs(audioInput: src, videoInput: src, segments: parts, settings: s, output: out, reverb: realRig));
+          await exportFootage(src, parts, s, out, reverb: realRig);
           final p = await probe(out);
           expect(durationOf(p), closeTo(stitchedDuration(parts, s), 0.2));
           final streams = (p['streams'] as List).cast<Map>();
@@ -499,7 +614,7 @@ void main() {
         final audio = '${dir.path}/sep.m4a';
         await run(['-y', '-i', src, '-vn', '-c:a', 'copy', audio]);
         final out = '${dir.path}/sep.mp4';
-        await run(buildOriginalVideoArgs(audioInput: audio, videoInput: src, segments: parts, settings: s, output: out, reverb: realRig));
+        await exportFootage(src, parts, s, out, reverb: realRig, audioSrc: audio);
         expect(durationOf(await probe(out)), closeTo(stitchedDuration(parts, s), 0.2));
       });
 
@@ -514,6 +629,144 @@ void main() {
         await run(buildStillImageArgs(image: image, audio: audio, durationSeconds: total, settings: s, output: out));
         expect(total, 19);
         expect(durationOf(await probe(out)), closeTo(total, 0.6));
+      });
+    });
+
+    group('footage stays in sync', () {
+      // Fifty short parts with fractional edges and lengths: before frame
+      // alignment, rounding each part to whole frames drifted sound and
+      // picture apart by up to a frame per part.
+      List<Segment> fiftyParts() {
+        final out = <Segment>[];
+        for (var i = 0; i < 50; i++) {
+          final start = 1.137 + i * 2.31 + (i % 7) * 0.0173;
+          final length = 0.41 + (i * 37 % 100) / 61.3;
+          out.add(Segment(id: '$i', start: start, end: start + length));
+        }
+        return out;
+      }
+
+      Future<String> source(int fps) async {
+        final path = '${dir.path}/long_$fps.mp4';
+        if (!File(path).existsSync()) {
+          await run([
+            '-y', '-f', 'lavfi', '-i', 'testsrc=size=160x90:rate=$fps:duration=125',
+            '-f', 'lavfi', '-i', 'sine=frequency=330:duration=125',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '$fps', '-c:a', 'aac', '-shortest', path,
+          ]);
+        }
+        return path;
+      }
+
+      for (final (fps, join) in [(25, JoinMode.hardCut), (30, JoinMode.gap), (30, JoinMode.crossfade), (25, JoinMode.fade)]) {
+        test('50 fractional parts from a $fps fps source, ${join.name}', () async {
+          final parts = fiftyParts();
+          final s = ExportSettings(join: join, joinSeconds: 0.37, video: VideoMode.original, videoHeight: 90);
+          final out = '${dir.path}/sync_${fps}_${join.name}.mp4';
+          await exportFootage(await source(fps), parts, s, out);
+          final streams = await streamsOf(out);
+          final (video, frames) = streams['video']!;
+          final (audio, _) = streams['audio']!;
+          const frame = 1 / videoFrameRate;
+          final aligned = alignSegmentsToFrames(parts);
+          final expected = stitchedDuration(aligned, alignSettingsToFrames(s), fps: videoFrameRate);
+          expect((video - audio).abs(), lessThanOrEqualTo(2 * frame), reason: 'video $video, audio $audio');
+          expect(video, closeTo(expected, 2 * frame));
+          if (join != JoinMode.crossfade) {
+            final gapFrames = join == JoinMode.gap ? framesIn(0.37) * (parts.length - 1) : 0;
+            expect(frames, aligned.fold<int>(0, (a, e) => a + framesIn(e.length)) + gapFrames);
+          }
+        }, timeout: const Timeout(Duration(minutes: 3)));
+      }
+    });
+
+    group('parts out of order', () {
+      late String ramp;
+      late String rampWav;
+      setUpAll(() async {
+        // Brightness and loudness both rise with time, so where each part
+        // came from can be read back from the result.
+        ramp = '${dir.path}/ramp.mp4';
+        await run([
+          '-y', '-f', 'lavfi', '-i', "color=c=gray:s=64x64:r=30:d=60,geq=lum='16+3.5*T':cb=128:cr=128",
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-g', '60', '-pix_fmt', 'yuv420p', ramp,
+        ]);
+        rampWav = '${dir.path}/ramp.wav';
+        await run(['-y', '-f', 'lavfi', '-i', 'aevalsrc=0.01*t|0.01*t:s=48000:d=60', '-c:a', 'pcm_s16le', rampWav]);
+      });
+
+      final reversed = [
+        Segment(id: 'c', start: 50, end: 53),
+        Segment(id: 'b', start: 30.4, end: 32.9),
+        Segment(id: 'a', start: 5.2, end: 8),
+      ];
+
+      test('each part of the picture comes from its own place', () async {
+        final s = ExportSettings(video: VideoMode.original, videoHeight: 64);
+        final out = '${dir.path}/reversed.mp4';
+        await exportFootage(ramp, reversed, s, out, audioSrc: rampWav);
+        final aligned = alignSegmentsToFrames(reversed);
+        final starts = stitchedStarts(aligned, s, fps: videoFrameRate);
+        for (var i = 0; i < aligned.length; i++) {
+          final at = starts[i] + 0.5;
+          final r = await Process.run(ffmpeg, ['-v', 'error', '-ss', '$at', '-i', out, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+              stdoutEncoding: null);
+          final bytes = r.stdout as List<int>;
+          final mean = bytes.reduce((a, b) => a + b) / bytes.length;
+          // Video luma 16..235 comes out as full-range gray.
+          final expected = 3.5 * (aligned[i].start + 0.5) * 255 / 219;
+          expect(mean, closeTo(expected, 4), reason: 'part ${i + 1} should come from ${aligned[i].start}s');
+        }
+      });
+
+      test('reading each part separately gives the same sound as one read', () async {
+        final s = ExportSettings(format: AudioFormat.wav);
+        final separate = '${dir.path}/rev_separate.wav';
+        final once = '${dir.path}/rev_once.wav';
+        await run(buildAudioArgs(input: rampWav, segments: reversed, settings: s, output: separate));
+        await run(buildAudioArgs(input: rampWav, segments: reversed, settings: s, output: once, seekEachPart: false));
+        expect(buildAudioArgs(input: rampWav, segments: reversed, settings: s, output: separate).where((e) => e == '-ss'), hasLength(3));
+        final a = File(separate).readAsBytesSync(), b = File(once).readAsBytesSync();
+        expect(a.length, b.length);
+        final va = a.buffer.asInt16List(44, (a.length - 44) ~/ 2), vb = b.buffer.asInt16List(44, (b.length - 44) ~/ 2);
+        var worst = 0;
+        for (var i = 0; i < va.length; i++) {
+          worst = max(worst, (va[i] - vb[i]).abs());
+        }
+        expect(worst, lessThanOrEqualTo(2));
+        // And the first part really is from 50s in: level 0.5 rising.
+        expect(va[48000 * 2] / 32768, closeTo(0.01 * 51, 0.01));
+      });
+    });
+
+    group('long graphs', () {
+      test('move into a script file past the threshold', () {
+        final many = [for (var i = 0; i < 200; i++) Segment(id: '$i', start: i * 0.5, end: i * 0.5 + 0.3)];
+        final args = buildAudioArgs(input: 'in.wav', segments: many, settings: ExportSettings(), output: 'out.wav');
+        final r = withFilterScript(args, '/tmp/graph.txt');
+        expect(args[args.indexOf('-filter_complex') + 1].length, greaterThan(filterScriptThreshold));
+        expect(r.script, args[args.indexOf('-filter_complex') + 1]);
+        expect(r.args, isNot(contains('-filter_complex')));
+        expect(r.args, containsAllInOrder(['-filter_complex_script', '/tmp/graph.txt', '-map', '[aout]']));
+        expect(withFilterScript(args, '/tmp/graph.txt', option: filterScriptOptionModern).args,
+            containsAllInOrder(['-/filter_complex', '/tmp/graph.txt', '-map', '[aout]']));
+        final short = buildAudioArgs(input: 'in.wav', segments: many.take(2).toList(), settings: ExportSettings(), output: 'o.wav');
+        expect(withFilterScript(short, '/tmp/x.txt').args, same(short));
+        expect(withFilterScript(short, '/tmp/x.txt').script, isNull);
+      });
+
+      test('run from the script file', () async {
+        final many = [for (var i = 0; i < 120; i++) Segment(id: '$i', start: i * 0.2, end: i * 0.2 + 0.2)];
+        final s = ExportSettings(format: AudioFormat.flac);
+        final out = '${dir.path}/scripted.flac';
+        final script = '${dir.path}/graph.txt';
+        // The option this ffmpeg understands, as the exporter picks it.
+        final option = ProcessFfmpegRunner(ffmpeg: ffmpeg).filterScriptOption;
+        expect(option, ffmpegMajor() >= 8 ? filterScriptOptionModern : filterScriptOptionClassic);
+        final r = withFilterScript(buildAudioArgs(input: src, segments: many, settings: s, output: out), script, option: option);
+        File(script).writeAsStringSync(r.script!);
+        await run(r.args);
+        expect(durationOf(await probe(out)), closeTo(stitchedDuration(many, s), 0.1));
       });
     });
 

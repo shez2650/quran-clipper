@@ -7,14 +7,18 @@ import '../platform/ffmpeg_runner.dart' show CancelHandle, CancelledException;
 import 'stream_fetch.dart';
 import 'android_youtube.dart';
 import 'yt_dlp.dart';
-export 'yt_dlp.dart' show DownloadException;
+export 'yt_dlp.dart' show DownloadException, DownloadProblem;
 
 class VideoMeta {
-  const VideoMeta({required this.id, required this.title, required this.author, this.duration});
+  const VideoMeta({required this.id, required this.title, required this.author, this.duration, this.problem});
   final String id;
   final String title;
   final String author;
   final Duration? duration;
+
+  /// Why the real title couldn't be looked up, when it couldn't. For
+  /// diagnostics: the download itself decides whether the video is available.
+  final String? problem;
 }
 
 /// Said when YouTube has temporarily blocked this connection.
@@ -30,6 +34,15 @@ const refusedMessage = "YouTube is refusing to let this app download videos at t
 /// Said when YouTube won't play this video at all.
 const unplayableMessage = "This video can't be downloaded. It may be private, age-restricted, "
     'members-only or not available in your country.';
+
+final _idPattern = RegExp(r'^[a-zA-Z0-9_-]{11}$');
+const _youtubeHosts = {
+  'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
+  'youtube-nocookie.com', 'www.youtube-nocookie.com',
+};
+
+/// Punctuation a sentence may put straight after a link.
+final _trailingPunctuation = RegExp('[.,;:!?)\\]"\']+\$');
 
 /// Downloads YouTube audio/video with youtube_explode (pure Dart, all
 /// platforms). Windows and macOS use bundled yt-dlp first.
@@ -50,32 +63,38 @@ class YouTubeDownloader {
   }
 
   Future<YtDlp> _windowsDownloader() async => await _desktopDownloader() ??
-      (throw DownloadException('The bundled YouTube downloader is missing. Reinstall the complete app package and try again.'));
+      (throw DownloadException('The bundled YouTube downloader is missing. Reinstall the complete app package and try again.',
+          problem: DownloadProblem.runtime));
 
-  static String? parseId(String text) {
+  /// The video id in a YouTube link (or shared text containing one), or a
+  /// bare 11-character id when [allowBareId] is set. Null otherwise.
+  static String? parseId(String text, {bool allowBareId = true}) {
     final raw = text.trim();
-    final idPattern = RegExp(r'^[a-zA-Z0-9_-]{11}$');
-    if (idPattern.hasMatch(raw)) return raw;
+    if (allowBareId && _idPattern.hasMatch(raw)) return raw;
     final links = RegExp(r'https?://[^\s<>]+').allMatches(raw);
     for (final match in links) {
-      final uri = Uri.tryParse(match.group(0)!);
+      final uri = Uri.tryParse(match.group(0)!.replaceFirst(_trailingPunctuation, ''));
       if (uri == null || uri.userInfo.isNotEmpty) continue;
       final host = uri.host.toLowerCase();
+      final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
       String? id;
       if (host == 'youtu.be') {
-        id = uri.pathSegments.firstOrNull;
-      } else if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'].contains(host)) {
-        if (uri.path == '/watch') {
+        id = segments.firstOrNull;
+      } else if (_youtubeHosts.contains(host)) {
+        if (segments.length == 1 && segments.first == 'watch') {
           id = uri.queryParameters['v'];
-        } else if (uri.pathSegments.length == 2 &&
-            ['shorts', 'live', 'embed'].contains(uri.pathSegments.first)) {
-          id = uri.pathSegments[1];
+        } else if (segments.length == 2 && const ['shorts', 'live', 'embed', 'v'].contains(segments.first)) {
+          id = segments[1];
         }
       }
-      if (id != null && idPattern.hasMatch(id)) return id;
+      if (id != null && _idPattern.hasMatch(id)) return id;
     }
     return null;
   }
+
+  /// Like [parseId], but only from a link: an ordinary 11-letter word such as
+  /// "recitations" on the clipboard isn't taken for a video id.
+  static String? parseUrlId(String text) => parseId(text, allowBareId: false);
 
   /// Ways of asking YouTube for the streams, tried in turn. In November 2026
   /// YouTube said "sign in to confirm you're not a bot" to the others, and
@@ -95,19 +114,22 @@ class YouTubeDownloader {
     return {...YoutubeHttpClient.defaultHeaders, 'user-agent': ?ua};
   }
 
+  /// The video's title, author and length. Optional: when the lookup fails a
+  /// fallback title is used and the download decides availability, except
+  /// when YouTube has refused outright (sign-in or rate limit), which the
+  /// download would only run into again.
   Future<VideoMeta> fetchMeta(String id, {CancelHandle? cancel}) async {
     if (cancel?.cancelled ?? false) throw CancelledException();
     if (android) {
       try {
-        final meta = await (androidDownloader ?? AndroidYouTube()).metadata(id, cancel: cancel);
-        return VideoMeta(id: id, title: meta['title'] as String? ?? 'YouTube $id',
-            author: meta['uploader'] as String? ?? '',
-            duration: meta['duration'] is num
-                ? Duration(milliseconds: ((meta['duration'] as num) * 1000).round()) : null);
+        return _metaFrom(id, await (androidDownloader ?? AndroidYouTube()).metadata(id, cancel: cancel));
       } on CancelledException {
         rethrow;
-      } catch (_) {
-        return VideoMeta(id: id, title: 'YouTube $id', author: '');
+      } on DownloadException catch (e) {
+        if (e.definitive) rethrow;
+        return VideoMeta(id: id, title: 'YouTube $id', author: '', problem: e.detail ?? e.message);
+      } catch (e) {
+        return VideoMeta(id: id, title: 'YouTube $id', author: '', problem: '$e');
       }
     }
     if (windows || macos) return _desktopMeta(await _windowsDownloader(), id, cancel);
@@ -118,27 +140,54 @@ class YouTubeDownloader {
       return VideoMeta(id: id, title: v.title, author: v.author, duration: v.duration);
     } on CancelledException {
       rethrow;
-    } catch (_) {
+    } catch (e) {
       final desktop = await _desktopDownloader();
       if (desktop != null) return _desktopMeta(desktop, id, cancel);
       // A title lookup is optional: the actual download reports availability.
-      return VideoMeta(id: id, title: 'YouTube $id', author: '');
+      return VideoMeta(id: id, title: 'YouTube $id', author: '', problem: '$e');
     } finally {
       yt.close();
     }
   }
 
+  static VideoMeta _metaFrom(String id, Map<String, dynamic> meta) => VideoMeta(
+        id: id,
+        title: meta['title'] as String? ?? 'YouTube $id',
+        author: meta['uploader'] as String? ?? '',
+        duration: meta['duration'] is num
+            ? Duration(milliseconds: ((meta['duration'] as num) * 1000).round())
+            : null,
+      );
+
   Future<VideoMeta> _desktopMeta(YtDlp downloader, String id, CancelHandle? cancel) async {
     try {
-      final meta = await downloader.metadata(id, cancel: cancel);
-      return VideoMeta(id: id, title: meta['title'] as String? ?? 'YouTube $id',
-          author: meta['uploader'] as String? ?? '',
-          duration: meta['duration'] is num
-              ? Duration(milliseconds: ((meta['duration'] as num) * 1000).round()) : null);
+      return _metaFrom(id, await downloader.metadata(id, cancel: cancel));
     } on CancelledException {
       rethrow;
-    } catch (_) {
-      return VideoMeta(id: id, title: 'YouTube $id', author: '');
+    } on DownloadException catch (e) {
+      if (e.definitive) rethrow;
+      return VideoMeta(id: id, title: 'YouTube $id', author: '', problem: e.detail ?? e.message);
+    } catch (e) {
+      return VideoMeta(id: id, title: 'YouTube $id', author: '', problem: '$e');
+    }
+  }
+
+  /// Android's packaged downloader couldn't run: tries the built-in Dart
+  /// downloader, and if that fails too, says why both failed instead of
+  /// hiding the first problem behind the second.
+  Future<String> _androidFallback(AndroidRuntimeException native, String id, Directory dir,
+      {required bool video, int maxHeight = 1080, void Function(double)? onProgress, CancelHandle? cancel}) async {
+    try {
+      return await _explode(id, dir, video: video, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
+    } on CancelledException {
+      rethrow;
+    } catch (fallback) {
+      final why = fallback is DownloadException ? fallback.message : '$fallback';
+      final fallbackDetail = fallback is DownloadException ? (fallback.detail ?? fallback.message) : '$fallback';
+      throw AndroidRuntimeException(
+        '${native.message}\n\nThe built-in fallback downloader also failed: $why',
+        detail: [native.detail ?? native.message, 'Fallback: $fallbackDetail'].join('\n'),
+      );
     }
   }
 
@@ -151,8 +200,8 @@ class YouTubeDownloader {
             video: false, onProgress: onProgress, cancel: cancel);
       } on CancelledException {
         rethrow;
-      } on AndroidRuntimeException {
-        return _explode(id, dir, video: false, onProgress: onProgress, cancel: cancel);
+      } on AndroidRuntimeException catch (e) {
+        return _androidFallback(e, id, dir, video: false, onProgress: onProgress, cancel: cancel);
       }
     }
     if (windows || macos) {
@@ -179,8 +228,8 @@ class YouTubeDownloader {
             video: true, maxHeight: maxHeight, onProgress: onProgress, cancel: cancel);
       } on CancelledException {
         rethrow;
-      } on AndroidRuntimeException {
-        return _explode(id, dir, video: true, maxHeight: maxHeight,
+      } on AndroidRuntimeException catch (e) {
+        return _androidFallback(e, id, dir, video: true, maxHeight: maxHeight,
             onProgress: onProgress, cancel: cancel);
       }
     }
@@ -274,11 +323,15 @@ class YouTubeDownloader {
       }
     }
     if (cancel?.cancelled ?? false) throw CancelledException();
-    if (limited) throw DownloadException(rateLimitedMessage);
-    if (unplayable == clients.length) throw DownloadException(unplayableMessage);
-    if (lastProblem is StreamRefused) throw DownloadException(refusedMessage);
+    final detail = attempts.join('\n');
+    if (limited) throw DownloadException(rateLimitedMessage, detail: detail, problem: DownloadProblem.rateLimited);
+    if (unplayable == clients.length) {
+      throw DownloadException(unplayableMessage, detail: detail, problem: DownloadProblem.unavailable);
+    }
+    if (lastProblem is StreamRefused) throw DownloadException(refusedMessage, detail: detail);
     throw DownloadException("YouTube wouldn't let the app download this ${video ? 'video' : 'audio'}"
-        "${lastProblem == null ? '' : ' ($lastProblem)'}. Try again later, or save it another way and open the file.");
+        "${lastProblem == null ? '' : ' ($lastProblem)'}. Try again later, or save it another way and open the file.",
+        detail: detail);
   }
 
   static StreamInfo? _pickAudio(StreamManifest manifest) {
@@ -306,5 +359,4 @@ class YouTubeDownloader {
     });
     return candidates.first;
   }
-
 }

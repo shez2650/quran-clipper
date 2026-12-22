@@ -13,22 +13,28 @@ String bundledYtDlpPath(String executable) =>
 String bundledMacYtDlpPath(String executable) => p.normalize(p.join(
     p.dirname(executable), '..', 'Resources', 'tools', 'yt-dlp_macos'));
 
+/// Folders checked after PATH on macOS and Linux (Homebrew).
+const defaultUnixFallbackFolders = ['/opt/homebrew/bin', '/usr/local/bin'];
+
+/// Finds yt-dlp: the copy bundled with the app first, then (on Windows) the
+/// WinGet link, then PATH, then [fallbackFolders]. The bundled copy always
+/// wins, whatever else is installed.
 Future<String?> findYtDlp({String? executable, bool? windows, bool? macos,
-    Map<String, String>? environment}) async {
+    Map<String, String>? environment, List<String>? fallbackFolders}) async {
   final win = windows ?? Platform.isWindows;
   final mac = macos ?? Platform.isMacOS;
   if (!win && !mac && !Platform.isLinux) return null;
   final env = environment ?? Platform.environment;
+  final name = win ? 'yt-dlp.exe' : 'yt-dlp';
   final candidates = <String>[
     if (win) bundledYtDlpPath(executable ?? Platform.resolvedExecutable),
-    if (mac)
-      bundledMacYtDlpPath(executable ?? Platform.resolvedExecutable),
+    if (mac) bundledMacYtDlpPath(executable ?? Platform.resolvedExecutable),
     if (win && env['LOCALAPPDATA'] != null)
       p.join(env['LOCALAPPDATA']!, 'Microsoft', 'WinGet', 'Links', 'yt-dlp.exe'),
-    if (!win) ...['/opt/homebrew/bin/yt-dlp', '/usr/local/bin/yt-dlp'],
-    for (final folder in (env['PATH'] ?? env['Path'] ?? '').split(Platform.isWindows ? ';' : ':'))
-      if (folder.trim().isNotEmpty)
-        p.join(folder.replaceAll('"', ''), win ? 'yt-dlp.exe' : 'yt-dlp'),
+    for (final folder in (env['PATH'] ?? env['Path'] ?? '').split(win ? ';' : ':'))
+      if (folder.trim().isNotEmpty) p.join(folder.replaceAll('"', ''), name),
+    if (!win)
+      for (final folder in fallbackFolders ?? defaultUnixFallbackFolders) p.join(folder, name),
   ];
   for (final candidate in candidates) {
     if (await File(candidate).exists()) return p.absolute(candidate);
@@ -36,32 +42,109 @@ Future<String?> findYtDlp({String? executable, bool? windows, bool? macos,
   return null;
 }
 
+/// What kind of problem stopped a download, for choosing what to do next.
+enum DownloadProblem {
+  /// YouTube asked for sign-in or bot verification.
+  signIn,
+
+  /// YouTube is limiting this connection.
+  rateLimited,
+
+  /// Private, removed, restricted or otherwise not available.
+  unavailable,
+
+  /// The downloader itself couldn't run.
+  runtime,
+  other,
+}
+
 class DownloadException implements Exception {
-  DownloadException(this.message);
+  DownloadException(this.message, {this.detail, this.problem = DownloadProblem.other});
+
+  /// What to tell the user.
   final String message;
+
+  /// What the downloader actually said, for diagnostics.
+  final String? detail;
+  final DownloadProblem problem;
+
+  /// YouTube's own answer, which trying again another way won't change.
+  bool get definitive => problem == DownloadProblem.signIn || problem == DownloadProblem.rateLimited;
+
   @override
   String toString() => message;
 }
 
 class YtDlpException extends DownloadException {
-  YtDlpException(super.message);
+  YtDlpException(super.message, {super.detail, super.problem});
 }
+
+const signInMessage = 'YouTube requires sign-in or bot verification for this video or connection. '
+    'Quran Clipper cannot authenticate this request. Try a public video later or open a local file.';
+
+const limitedMessage = 'YouTube is limiting this connection. Wait and try again later.';
+
+/// The most useful line of a downloader's error output.
+String _keyLine(String detail) {
+  final lines = detail.split('\n').map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+  return lines.lastWhere((l) => l.contains('ERROR'), orElse: () => lines.isEmpty ? '' : lines.last);
+}
+
+/// A plain explanation of a failed YouTube request, keeping what the
+/// downloader said in [DownloadException.detail] and at the end of the message.
+DownloadException youTubeFailure(String detail, {String? fallback}) {
+  final said = _keyLine(detail);
+  final tail = said.isEmpty ? '' : '\n\nYouTube said: $said';
+  if (RegExp(r"confirm you.re not a bot|sign in|login required|authentication", caseSensitive: false)
+      .hasMatch(detail)) {
+    return YtDlpException('$signInMessage$tail', detail: detail, problem: DownloadProblem.signIn);
+  }
+  if (RegExp(r'http error 429|rate.limit|too many requests', caseSensitive: false).hasMatch(detail)) {
+    return YtDlpException('$limitedMessage$tail', detail: detail, problem: DownloadProblem.rateLimited);
+  }
+  final unavailable = RegExp(r'private video|video unavailable|not available|removed|members.only|age.restricted|copyright',
+          caseSensitive: false)
+      .hasMatch(detail);
+  return YtDlpException(
+    '${fallback ?? 'YouTube could not download this video. It may be unavailable, private, restricted, or blocked by '
+        'YouTube. Try again later or open a local file.'}${detail.trim().isEmpty ? '' : '\n${detail.trim()}'}',
+    detail: detail,
+    problem: unavailable ? DownloadProblem.unavailable : DownloadProblem.other,
+  );
+}
+
+/// yt-dlp's format choice for audio, with any single file as a last resort.
+const audioFormatSelector = 'ba[ext=m4a]/ba/b';
+
+/// yt-dlp's format choice for video up to [maxHeight]: H.264 MP4 first, then
+/// any MP4, then any video, then any single file.
+String videoFormatSelector(int maxHeight) =>
+    'bv*[height<=$maxHeight][ext=mp4][vcodec^=avc1]/bv*[height<=$maxHeight][ext=mp4]/bv*[height<=$maxHeight]/b';
+
+/// How long a download may go without any output before it's stopped.
+const downloadIdleTimeout = Duration(seconds: 60);
 
 typedef StartDownloader = Future<Process> Function(String executable, List<String> arguments);
 
 /// Uses separate arguments throughout; never invokes a shell.
 class YtDlp {
-  YtDlp(this.executable, {StartDownloader? start})
-      : _start = start ?? ((exe, args) => Process.start(exe, args));
+  YtDlp(this.executable, {StartDownloader? start, this.idleTimeout = downloadIdleTimeout, String? cacheDir})
+      : _start = start ?? ((exe, args) => Process.start(exe, args)),
+        cacheDir = cacheDir ?? p.join(Directory.systemTemp.path, 'quran_clipper_yt_dlp_cache');
   final String executable;
   final StartDownloader _start;
+  final Duration idleTimeout;
+
+  /// yt-dlp keeps what it learns about YouTube's player here between runs.
+  final String cacheDir;
 
   List<String> get _common {
     final deno = p.join(p.dirname(executable), Platform.isWindows ? 'deno.exe' : 'deno');
     return [
       '--ignore-config', '--no-playlist', '--no-plugin-dirs',
-      '--no-remote-components', '--no-cache-dir', '--encoding', 'utf-8',
+      '--no-remote-components', '--cache-dir', cacheDir, '--encoding', 'utf-8',
       '--socket-timeout', '20', '--retries', '2', '--fragment-retries', '2',
+      '--abort-on-unavailable-fragments',
       if (File(deno).existsSync())
         ...['--no-js-runtimes', '--js-runtimes', 'deno:$deno'],
     ];
@@ -78,7 +161,11 @@ class YtDlp {
     await _run([..._common, '--skip-download', '--dump-single-json',
       '--', 'https://www.youtube.com/watch?v=$id'],
       cancel: cancel, onLine: lines.add, timeout: const Duration(seconds: 90));
-    return jsonDecode(lines.join('\n')) as Map<String, dynamic>;
+    try {
+      return jsonDecode(lines.join('\n')) as Map<String, dynamic>;
+    } on FormatException catch (e) {
+      throw YtDlpException('YouTube sent back details the app could not read.', detail: '$e');
+    }
   }
 
   Future<String> download(String id, Directory directory, {required bool video,
@@ -92,17 +179,16 @@ class YtDlp {
       String? downloaded;
       await _run([
         ..._common, '--newline', '--progress', '--no-simulate',
-        '-f', video
-            ? 'bv[height<=$maxHeight][ext=mp4][vcodec^=avc1]/bv[height<=$maxHeight][ext=mp4]/bv[height<=$maxHeight]'
-            : 'ba[ext=m4a]/ba',
+        '-f', video ? videoFormatSelector(maxHeight) : audioFormatSelector,
         '-o', p.join(temp.path, '$base.%(ext)s'),
         '--progress-template', 'download:progress:%(progress._percent_str)s',
         '--print', 'after_move:filepath',
         '--', 'https://www.youtube.com/watch?v=$id',
-      ], cancel: cancel, onLine: (line) {
+      ], cancel: cancel, idleTimeout: idleTimeout, onLine: (line) {
         final match = RegExp(r'^progress:\s*([\d.]+)%').firstMatch(line);
         if (match != null) {
-          onProgress?.call((double.parse(match.group(1)!) / 100).clamp(0, 1));
+          final v = double.tryParse(match.group(1)!);
+          if (v != null) onProgress?.call((v / 100).clamp(0, 1));
         } else if (line.trim().isNotEmpty) {
           final candidate = p.normalize(p.absolute(line.trim()));
           if (p.isWithin(p.absolute(temp.path), candidate) && File(candidate).existsSync()) {
@@ -115,27 +201,41 @@ class YtDlp {
         throw YtDlpException('YouTube returned no usable media. Try another video or open a local file.');
       }
       final target = p.join(directory.path, '$base${p.extension(downloaded!)}');
+      if (await File(target).exists()) await File(target).delete();
       await File(downloaded!).rename(target);
       onProgress?.call(1);
       return target;
     } finally {
-      if (await temp.exists()) await temp.delete(recursive: true);
+      // Windows can hold a just-killed process's files for a moment. A
+      // leftover temporary folder must not hide why the download stopped.
+      try {
+        if (await temp.exists()) await temp.delete(recursive: true);
+      } catch (_) {}
     }
   }
 
+  /// Runs yt-dlp. Cancelling sends SIGTERM first (so the one-file launcher
+  /// can stop Python and Deno and clean up after itself), then SIGKILL if it
+  /// hasn't stopped after 1.5 seconds; on Windows the whole process tree is
+  /// ended. It never waits forever on output pipes that a leftover child
+  /// process still holds open.
   Future<void> _run(List<String> arguments, {CancelHandle? cancel,
-      required void Function(String) onLine, Duration? timeout}) async {
+      required void Function(String) onLine, Duration? timeout, Duration? idleTimeout}) async {
     if (cancel?.cancelled ?? false) throw CancelledException();
     final Process process;
     try {
       process = await _start(executable, arguments);
     } on ProcessException catch (e) {
-      throw YtDlpException('Could not start the YouTube downloader. Reinstall the complete app package. ${e.message}');
+      throw YtDlpException('Could not start the YouTube downloader. Reinstall the complete app package. ${e.message}',
+          detail: '$e', problem: DownloadProblem.runtime);
     }
     var stopping = false;
+    var exited = false;
     var timedOut = false;
+    var stalled = false;
+    Timer? forceKill;
     Future<void> stop() async {
-      if (stopping) return;
+      if (stopping || exited) return;
       stopping = true;
       if (Platform.isWindows) {
         // yt-dlp's one-file launcher and JavaScript runtime are child processes.
@@ -147,41 +247,67 @@ class YtDlp {
           process.kill();
         }
       } else {
-        process.kill(ProcessSignal.sigkill);
+        process.kill(ProcessSignal.sigterm);
+        forceKill = Timer(const Duration(milliseconds: 1500), () {
+          if (!exited) process.kill(ProcessSignal.sigkill);
+        });
       }
     }
 
-    final timer = Timer.periodic(const Duration(milliseconds: 100), (_) {
+    var lastActivity = DateTime.now();
+    final errors = <String>[];
+    final outDone = Completer<void>();
+    final errDone = Completer<void>();
+    final outSub = process.stdout
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .listen((line) {
+      lastActivity = DateTime.now();
+      onLine(line);
+    }, onDone: () => outDone.isCompleted ? null : outDone.complete(),
+        onError: (Object _) => outDone.isCompleted ? null : outDone.complete());
+    final errSub = process.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .listen((line) {
+      lastActivity = DateTime.now();
+      errors.add(line);
+      if (errors.length > 12) errors.removeAt(0);
+    }, onDone: () => errDone.isCompleted ? null : errDone.complete(),
+        onError: (Object _) => errDone.isCompleted ? null : errDone.complete());
+
+    final watch = Timer.periodic(const Duration(milliseconds: 100), (_) {
       if (cancel?.cancelled ?? false) unawaited(stop());
+      if (idleTimeout != null && DateTime.now().difference(lastActivity) > idleTimeout) {
+        stalled = true;
+        unawaited(stop());
+      }
     });
     final deadline = timeout == null ? null : Timer(timeout, () {
       timedOut = true;
       unawaited(stop());
     });
-    final errors = <String>[];
     try {
-      await Future.wait([
-        process.stdout.transform(const Utf8Decoder(allowMalformed: true))
-            .transform(const LineSplitter()).forEach(onLine),
-        process.stderr.transform(const Utf8Decoder(allowMalformed: true))
-            .transform(const LineSplitter()).forEach((line) {
-          errors.add(line);
-          if (errors.length > 8) errors.removeAt(0);
-        }),
-      ]);
       final code = await process.exitCode;
+      exited = true;
+      // Read what's left, but a child still holding the pipes can't hold us.
+      await Future.wait([outDone.future, errDone.future])
+          .timeout(Duration(seconds: stopping ? 1 : 5), onTimeout: () => const []);
       if (cancel?.cancelled ?? false) throw CancelledException();
-      if (timedOut) throw YtDlpException('YouTube did not respond in time. Try again later.');
-      if (code != 0) {
-        throw YtDlpException("YouTube could not download this video. It may be unavailable, private, "
-            "restricted, or blocked by YouTube. Try again later or open a local file.\n${errors.join('\n')}");
+      final said = errors.join('\n');
+      if (timedOut) throw YtDlpException('YouTube did not respond in time. Try again later.', detail: said);
+      if (stalled) {
+        throw YtDlpException('The download stopped arriving for over ${idleTimeout!.inSeconds} seconds. '
+            'Check the connection and try again.', detail: said);
       }
+      if (code != 0) throw youTubeFailure(said);
     } finally {
-      timer.cancel();
+      exited = true;
+      watch.cancel();
       deadline?.cancel();
-      if (!stopping) {
-        process.kill();
-      }
+      forceKill?.cancel();
+      await outSub.cancel();
+      await errSub.cancel();
     }
   }
 }

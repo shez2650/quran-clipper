@@ -7,6 +7,7 @@ import 'package:googleapis_auth/auth_io.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/mime.dart';
 import '../platform/stay_awake.dart';
 import 'storage.dart';
 
@@ -15,6 +16,43 @@ class PlaylistRef {
   final String id;
   final String title;
   final String privacy;
+}
+
+/// What an upload produced. The video is on YouTube even when adding it to
+/// the playlist failed ([playlistError]), so that can be retried on its own.
+class UploadResult {
+  const UploadResult({required this.videoId, this.playlistId, this.playlistError});
+  final String videoId;
+  final String? playlistId;
+  final Object? playlistError;
+}
+
+/// YouTube categories offered for uploads.
+const youtubeCategories = {
+  '27': 'Education',
+  '22': 'People & Blogs',
+  '29': 'Nonprofits & Activism',
+  '10': 'Music',
+};
+
+/// [title] as YouTube accepts it: no angle brackets, at most 100 characters.
+String youtubeTitle(String title, {String fallback = 'Recitation'}) {
+  final cleaned = title.replaceAll(RegExp('[<>]'), '').replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (cleaned.isEmpty) return fallback;
+  final runes = cleaned.runes.toList();
+  return runes.length > 100 ? String.fromCharCodes(runes.take(100)).trim() : cleaned;
+}
+
+/// Whether [e] means Google no longer accepts the saved sign-in, as opposed
+/// to a passing problem (a 5xx, a dropped connection) that mustn't sign out.
+bool isSignInRejected(Object e) {
+  if (e is AccessDeniedException) return true;
+  if (e is ServerRequestFailedException) {
+    final text = '${e.message} ${e.responseContent}';
+    return e.statusCode == 401 || text.contains('invalid_grant') || text.contains('unauthorized_client');
+  }
+  if (e is yt.DetailedApiRequestError) return e.status == 401;
+  return false;
 }
 
 class YouTubeAuthException implements Exception {
@@ -84,6 +122,11 @@ class YouTubeService {
           customPostAuthPage: _postAuthPage,
         ).timeout(const Duration(minutes: 5), onTimeout: () => throw YouTubeAuthException('Sign-in timed out.')),
       );
+      // Without a refresh token the sign-in would stop working within the hour.
+      if (creds.refreshToken == null || creds.refreshToken!.isEmpty) {
+        throw YouTubeAuthException('Google did not allow a lasting sign-in. Remove Quran Clipper from your '
+            "Google account's third-party access, then sign in again.");
+      }
       _settings.googleCredentials = jsonEncode(creds.toJson());
       _attach(creds);
       await loadChannel();
@@ -118,21 +161,15 @@ class YouTubeService {
 
   /// Runs [fn]; if Google rejected the saved login (expired after 7 days in
   /// Testing mode, or revoked), forgets it so the user is asked to sign in.
+  /// Anything else, such as a server error, is passed on with the sign-in
+  /// kept.
   Future<T> _guard<T>(Future<T> Function(yt.YouTubeApi api) fn) async {
     try {
       return await fn(await _api());
-    } on AccessDeniedException {
+    } catch (e) {
+      if (!isSignInRejected(e)) rethrow;
       await signOut();
       throw YouTubeAuthException('Your Google sign-in expired. Please sign in again.');
-    } on ServerRequestFailedException {
-      await signOut();
-      throw YouTubeAuthException('Your Google sign-in expired. Please sign in again.');
-    } on yt.DetailedApiRequestError catch (e) {
-      if (e.status == 401) {
-        await signOut();
-        throw YouTubeAuthException('Your Google sign-in expired. Please sign in again.');
-      }
-      rethrow;
     }
   }
 
@@ -167,52 +204,68 @@ class YouTubeService {
         return PlaylistRef(p.id!, title, privacy);
       });
 
-  /// Uploads [file] and returns the new video's id.
-  Future<String> upload({
+  /// Uploads [file]. Once YouTube has the video, a failure to add it to
+  /// [playlistId] is reported in the result instead of thrown, so the video
+  /// isn't uploaded twice.
+  Future<UploadResult> upload({
     required File file,
     required String title,
     String description = '',
     String privacy = 'private',
+    String categoryId = '27',
     String? playlistId,
     void Function(double fraction)? onProgress,
   }) =>
-      StayAwake.during('Uploading to YouTube…', () => _upload(file, title, description, privacy, playlistId, onProgress));
+      StayAwake.during('Uploading to YouTube…', () async {
+        final videoId = await _upload(file, title, description, privacy, categoryId, onProgress);
+        if (playlistId == null) return UploadResult(videoId: videoId);
+        try {
+          await addToPlaylist(videoId, playlistId);
+          return UploadResult(videoId: videoId, playlistId: playlistId);
+        } catch (e) {
+          return UploadResult(videoId: videoId, playlistId: playlistId, playlistError: e);
+        }
+      });
 
-  Future<String> _upload(File file, String title, String description, String privacy, String? playlistId,
+  Future<void> addToPlaylist(String videoId, String playlistId) => _guard((api) async {
+        await api.playlistItems.insert(
+          yt.PlaylistItem(
+            snippet: yt.PlaylistItemSnippet(
+              playlistId: playlistId,
+              resourceId: yt.ResourceId(kind: 'youtube#video', videoId: videoId),
+            ),
+          ),
+          ['snippet'],
+        );
+      });
+
+  Future<String> _upload(File file, String title, String description, String privacy, String categoryId,
           void Function(double fraction)? onProgress) =>
       _guard((api) async {
         final length = await file.length();
+        if (length <= 0) throw FileSystemException('The video file is empty.', file.path);
         var sent = 0;
         final stream = file.openRead().map((chunk) {
           sent += chunk.length;
-          onProgress?.call(sent / length);
+          onProgress?.call((sent / length).clamp(0.0, 1.0));
           return chunk;
         });
         final video = await api.videos.insert(
           yt.Video(
             snippet: yt.VideoSnippet(
-              title: title.length > 100 ? title.substring(0, 100) : title,
+              title: youtubeTitle(title),
               description: description,
-              categoryId: '10', // Music
+              categoryId: youtubeCategories.containsKey(categoryId) ? categoryId : '27',
             ),
             status: yt.VideoStatus(privacyStatus: privacy, selfDeclaredMadeForKids: false),
           ),
           ['snippet', 'status'],
-          uploadMedia: yt.Media(stream, length, contentType: 'video/mp4'),
+          uploadMedia: yt.Media(stream, length, contentType: mimeTypeFor(file.path)),
           uploadOptions: yt.ResumableUploadOptions(chunkSize: 8 * 1024 * 1024),
           notifySubscribers: false,
         );
-        if (playlistId != null) {
-          await api.playlistItems.insert(
-            yt.PlaylistItem(
-              snippet: yt.PlaylistItemSnippet(
-                playlistId: playlistId,
-                resourceId: yt.ResourceId(kind: 'youtube#video', videoId: video.id),
-              ),
-            ),
-            ['snippet'],
-          );
-        }
-        return video.id!;
+        final id = video.id;
+        if (id == null) throw StateError('YouTube did not return the new video.');
+        return id;
       });
 }

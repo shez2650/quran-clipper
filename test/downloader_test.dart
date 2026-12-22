@@ -14,12 +14,14 @@ class FakeProcess extends Fake implements Process {
   FakeProcess(String output, {String error = '', int code = 0})
       : stdout = Stream.value(utf8.encode(output)),
         stderr = Stream.value(utf8.encode(error)), exitCode = Future.value(code);
-  FakeProcess.held()
-      : stdout = const Stream.empty(), stderr = const Stream.empty() {
+  FakeProcess.held({this.ignoreSigterm = false, Stream<List<int>>? stdout})
+      : stdout = stdout ?? const Stream.empty(), stderr = const Stream.empty() {
     exitCode = finished.future;
   }
   final finished = Completer<int>();
   bool killed = false;
+  bool ignoreSigterm = false;
+  final signals = <ProcessSignal>[];
   @override
   final Stream<List<int>> stdout;
   @override
@@ -30,10 +32,19 @@ class FakeProcess extends Fake implements Process {
   int get pid => 2147483647;
   @override
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    signals.add(signal);
     killed = true;
+    if (ignoreSigterm && signal == ProcessSignal.sigterm) return true;
     if (!finished.isCompleted) finished.complete(1);
     return true;
   }
+}
+
+/// Lets a mocked native channel send calls to Dart, as the platform would.
+Future<void> fromPlatform(MethodChannel channel, String method, Object? arguments) async {
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  await messenger.handlePlatformMessage(
+      channel.name, const StandardMethodCodec().encodeMethodCall(MethodCall(method, arguments)), (_) {});
 }
 
 void main() {
@@ -64,7 +75,7 @@ void main() {
     expect(await find(), isNull);
   });
 
-  test('macOS app bundle takes priority over PATH', () async {
+  test('macOS app bundle takes priority over PATH and Homebrew', () async {
     final app = p.join(dir.path, 'Quran Clipper.app', 'Contents', 'MacOS', 'Quran Clipper');
     final bundled = File(bundledMacYtDlpPath(app));
     await bundled.parent.create(recursive: true);
@@ -72,10 +83,35 @@ void main() {
     final system = File(p.join(dir.path, 'system', 'yt-dlp'));
     await system.parent.create();
     await system.writeAsString('');
+    final brew = File(p.join(dir.path, 'homebrew', 'bin', 'yt-dlp'));
+    await brew.parent.create(recursive: true);
+    await brew.writeAsString('');
     final env = {'PATH': system.parent.path};
+    Future<String?> find({List<String>? fallback}) =>
+        findYtDlp(executable: app, windows: false, macos: true, environment: env, fallbackFolders: fallback ?? [brew.parent.path]);
+    expect(await find(), bundled.path);
+    // Whatever this machine has in /opt/homebrew, the bundle still wins.
     expect(await findYtDlp(executable: app, windows: false, macos: true, environment: env), bundled.path);
     await bundled.delete();
-    expect(await findYtDlp(executable: app, windows: false, macos: true, environment: env), system.path);
+    expect(await find(), system.path, reason: 'PATH comes before the Homebrew folders');
+    await system.delete();
+    expect(await find(), brew.path);
+    expect(await find(fallback: []), isNull);
+  });
+
+  test('PATH is split the way the target platform splits it', () async {
+    final a = Directory(p.join(dir.path, 'a'))..createSync();
+    final b = Directory(p.join(dir.path, 'b'))..createSync();
+    File(p.join(b.path, 'yt-dlp.exe')).writeAsStringSync('');
+    File(p.join(b.path, 'yt-dlp')).writeAsStringSync('');
+    final app = p.join(dir.path, 'nowhere', 'QuranClipper.exe');
+    expect(await findYtDlp(executable: app, windows: true, environment: {'Path': '${a.path};"${b.path}"'}),
+        p.join(b.path, 'yt-dlp.exe'));
+    expect(await findYtDlp(executable: app, windows: false, macos: true,
+        environment: {'PATH': '${a.path}:${b.path}'}, fallbackFolders: []), p.join(b.path, 'yt-dlp'));
+    // A ';' list isn't split on a Mac, and a ':' list isn't split on Windows.
+    expect(await findYtDlp(executable: app, windows: false, macos: true,
+        environment: {'PATH': '${a.path};${b.path}'}, fallbackFolders: []), isNull);
   });
 
   test('Android native channel hands metadata and media to the existing importer', () async {
@@ -133,9 +169,25 @@ void main() {
       'https://youtube.com/live/BaW_jenozKc',
       'Watch this https://youtu.be/BaW_jenozKc',
       'BaW_jenozKc',
+      'Listen: https://youtu.be/BaW_jenozKc.',
+      'https://www.youtube.com/watch?v=BaW_jenozKc, beautiful',
+      '(https://youtu.be/BaW_jenozKc)',
+      '"https://youtu.be/BaW_jenozKc"!',
+      "'https://youtu.be/BaW_jenozKc'?",
+      'https://youtu.be/BaW_jenozKc/',
+      'https://www.youtube.com/shorts/BaW_jenozKc/',
+      'https://www.youtube.com/watch/?v=BaW_jenozKc',
+      'https://www.youtube-nocookie.com/embed/BaW_jenozKc?rel=0',
+      'https://youtube-nocookie.com/embed/BaW_jenozKc',
     ]) {
       expect(YouTubeDownloader.parseId(url), 'BaW_jenozKc', reason: url);
     }
+    // From the clipboard, only a link counts: not an ordinary 11-letter word.
+    for (final word in ['recitations', 'downloading', 'BaW_jenozKc']) {
+      expect(YouTubeDownloader.parseUrlId(word), isNull, reason: word);
+    }
+    expect(YouTubeDownloader.parseUrlId('https://youtu.be/BaW_jenozKc'), 'BaW_jenozKc');
+    expect(YouTubeDownloader.parseId('https://youtube-nocookie.com.evil.test/embed/BaW_jenozKc'), isNull);
     for (final url in [
       '', 'https://evil.test/watch?v=BaW_jenozKc',
       'https://youtube.com.evil.test/watch?v=BaW_jenozKc',
@@ -152,7 +204,7 @@ void main() {
     final native = YtDlp('bundled downloader.exe', start: (exe, args) async {
       calls.add(args);
       if (args.contains('--dump-single-json')) return FakeProcess('', code: 1, error: 'metadata refused');
-      final output = args[args.indexOf('-o') + 1].replaceAll('%(ext)s', args.contains('ba[ext=m4a]/ba') ? 'm4a' : 'mp4');
+      final output = args[args.indexOf('-o') + 1].replaceAll('%(ext)s', args.contains(audioFormatSelector) ? 'm4a' : 'mp4');
       await File(output).writeAsString('media');
       return FakeProcess('progress: 50.0%\n$output\n');
     });
@@ -164,7 +216,13 @@ void main() {
     expect(p.extension(video), '.mp4');
     expect(progress, containsAllInOrder([0.5, 1.0]));
     expect(calls.last, contains('--progress'));
-    expect(calls.last[calls.last.indexOf('-f') + 1], contains('height<=720'));
+    expect(calls.last[calls.last.indexOf('-f') + 1], videoFormatSelector(720));
+    expect(calls[1][calls[1].indexOf('-f') + 1], 'ba[ext=m4a]/ba/b');
+    expect(videoFormatSelector(720), endsWith('/bv*[height<=720]/b'));
+    for (final args in calls) {
+      expect(args, containsAll(['--abort-on-unavailable-fragments', '--cache-dir']));
+      expect(args, isNot(contains('--no-cache-dir')));
+    }
     for (final args in calls) {
       expect(args.last, 'https://www.youtube.com/watch?v=BaW_jenozKc');
       expect(args[args.length - 2], '--');
@@ -235,6 +293,221 @@ void main() {
         throwsA(isA<CancelledException>()));
     expect(proc.killed, isTrue);
     expect(await dir.list().toList(), isEmpty);
+  });
+
+  test('cancel asks politely first, then forces a process that ignores it', () async {
+    final cancel = CancelHandle();
+    final proc = FakeProcess.held(ignoreSigterm: true);
+    final dl = YtDlp('fake', start: (_, _) async {
+      Timer(const Duration(milliseconds: 10), cancel.cancel);
+      return proc;
+    });
+    final clock = Stopwatch()..start();
+    await expectLater(dl.download('BaW_jenozKc', dir, video: false, cancel: cancel), throwsA(isA<CancelledException>()));
+    expect(proc.signals, [ProcessSignal.sigterm, ProcessSignal.sigkill]);
+    expect(clock.elapsed, lessThan(const Duration(seconds: 4)));
+    expect(await dir.list().toList(), isEmpty);
+  }, skip: Platform.isWindows ? 'Windows ends the whole process tree with taskkill' : null);
+
+  test('a child process still holding the output open cannot hold up a cancel', () async {
+    final cancel = CancelHandle();
+    final held = StreamController<List<int>>(); // Never closed, like a pipe a child inherited.
+    addTearDown(held.close);
+    final proc = FakeProcess.held(stdout: held.stream);
+    final dl = YtDlp('fake', start: (_, _) async {
+      Timer(const Duration(milliseconds: 10), cancel.cancel);
+      return proc;
+    });
+    final clock = Stopwatch()..start();
+    await expectLater(dl.download('BaW_jenozKc', dir, video: false, cancel: cancel), throwsA(isA<CancelledException>()));
+    expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+  }, skip: Platform.isWindows ? 'Windows ends the whole process tree with taskkill' : null);
+
+  test('a download that goes quiet is stopped and explained', () async {
+    final proc = FakeProcess.held();
+    final dl = YtDlp('fake', idleTimeout: const Duration(milliseconds: 300), start: (_, _) async => proc);
+    await expectLater(dl.download('BaW_jenozKc', dir, video: false),
+        throwsA(isA<YtDlpException>().having((e) => e.message, 'message', contains('stopped arriving'))));
+    expect(proc.killed, isTrue);
+    expect(await dir.list().toList(), isEmpty);
+  }, skip: Platform.isWindows ? 'Windows ends the whole process tree with taskkill' : null);
+
+  test('YouTube refusals keep what yt-dlp said', () async {
+    final dl = YtDlp('fake', start: (_, _) async => FakeProcess('', code: 1,
+        error: "WARNING: something\nERROR: [youtube] BaW_jenozKc: Sign in to confirm you're not a bot"));
+    await expectLater(dl.download('BaW_jenozKc', dir, video: false), throwsA(isA<DownloadException>()
+        .having((e) => e.problem, 'problem', DownloadProblem.signIn)
+        .having((e) => e.message, 'message', allOf(contains('bot verification'), contains('YouTube said: ERROR: [youtube]')))
+        .having((e) => e.detail, 'detail', contains('WARNING: something'))));
+    final limited = YtDlp('fake', start: (_, _) async => FakeProcess('', code: 1, error: 'ERROR: HTTP Error 429: Too Many Requests'));
+    await expectLater(limited.download('BaW_jenozKc', dir, video: false),
+        throwsA(isA<DownloadException>().having((e) => e.problem, 'problem', DownloadProblem.rateLimited)));
+  });
+
+  test('a definite refusal during the title lookup is reported, not hidden behind a fallback title', () async {
+    final refused = YtDlp('fake', start: (_, _) async =>
+        FakeProcess('', code: 1, error: "ERROR: [youtube] x: Sign in to confirm you're not a bot"));
+    await expectLater(YouTubeDownloader(windows: true, ytDlp: refused).fetchMeta('BaW_jenozKc'),
+        throwsA(isA<DownloadException>().having((e) => e.definitive, 'definitive', isTrue)));
+    final other = YtDlp('fake', start: (_, _) async => FakeProcess('', code: 1, error: 'ERROR: something odd'));
+    final meta = await YouTubeDownloader(windows: true, ytDlp: other).fetchMeta('BaW_jenozKc');
+    expect(meta.title, 'YouTube BaW_jenozKc');
+    expect(meta.problem, contains('something odd'));
+  });
+
+  group('Android channel', () {
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late MethodChannel channel;
+    var seq = 0;
+    setUp(() => channel = MethodChannel('quran_clipper/youtube-test-${seq++}'));
+    tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    test('progress reaches only the request it belongs to, with downloads running together', () async {
+      final ids = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final args = call.arguments as Map;
+        final id = args['requestId'] as String;
+        expect(RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(id), isTrue);
+        ids.add(id);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await fromPlatform(channel, 'progress', {'requestId': id, 'fraction': args['video'] == true ? 0.25 : 0.75});
+        await fromPlatform(channel, 'progress', {'requestId': 'someone-else', 'fraction': 0.5});
+        final path = p.join(args['directory'] as String, args['video'] == true ? 'video.mp4' : 'audio.m4a');
+        await File(path).writeAsString('media');
+        return path;
+      });
+      final android = AndroidYouTube(channel: channel);
+      final audioProgress = <double>[], videoProgress = <double>[];
+      final results = await Future.wait([
+        android.download('BaW_jenozKc', dir, video: false, onProgress: audioProgress.add),
+        android.download('BaW_jenozKc', Directory(p.join(dir.path, 'v')), video: true, onProgress: videoProgress.add),
+      ]);
+      expect(ids.toSet(), hasLength(2));
+      expect(audioProgress, [0.75, 1]);
+      expect(videoProgress, [0.25, 1]);
+      expect(p.basename(results[0]), 'audio.m4a');
+      expect(p.basename(results[1]), 'video.mp4');
+    });
+
+    test('cancelling sends one cancel for the request and cleans up', () async {
+      final running = Completer<Object?>();
+      final cancels = <String>[];
+      String? downloadId;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final args = call.arguments as Map;
+        if (call.method == 'cancel') {
+          cancels.add(args['requestId'] as String);
+          running.completeError(PlatformException(code: 'youtube_cancelled', message: 'Cancelled'));
+          return true;
+        }
+        downloadId = args['requestId'] as String;
+        await File(p.join(args['directory'] as String, 'audio.m4a.part')).writeAsString('partial');
+        return running.future;
+      });
+      final cancel = CancelHandle();
+      final download = AndroidYouTube(channel: channel).download('BaW_jenozKc', dir, video: false, cancel: cancel);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await cancel.cancel();
+      await expectLater(download, throwsA(isA<CancelledException>()));
+      expect(cancels, [downloadId]);
+      expect(cancel.onCancel, isNull);
+      expect(await dir.list().toList(), isEmpty);
+    });
+
+    test('a native download that never stops is given up on, and cleaned up when it does', () async {
+      final stuck = Completer<Object?>();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'cancel') return false; // The native thread is wedged.
+        final args = call.arguments as Map;
+        return stuck.future.then((_) async {
+          final path = p.join(args['directory'] as String, 'audio.m4a');
+          await File(path).writeAsString('late');
+          return path;
+        });
+      });
+      final cancel = CancelHandle();
+      final android = AndroidYouTube(channel: channel, cancelGiveUpAfter: const Duration(milliseconds: 200));
+      final download = android.download('BaW_jenozKc', dir, video: false, cancel: cancel);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final clock = Stopwatch()..start();
+      await cancel.cancel();
+      await expectLater(download, throwsA(isA<CancelledException>()));
+      expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+      stuck.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(await dir.list().toList(), isEmpty, reason: 'the late file is removed with its folder');
+    });
+
+    test('a file reported by its canonical path is accepted', () async {
+      // Android reports /data/data/… for a folder given as /data/user/0/…;
+      // the macOS temp folder (/var → /private/var) has the same shape.
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final folder = Directory((call.arguments as Map)['directory'] as String).resolveSymbolicLinksSync();
+        final path = p.join(folder, 'audio.m4a');
+        await File(path).writeAsString('media');
+        return path;
+      });
+      final path = await AndroidYouTube(channel: channel).download('BaW_jenozKc', dir, video: false);
+      expect(p.basename(path), 'audio.m4a');
+      expect(await File(path).readAsString(), 'media');
+      // A real file outside the folder is still refused.
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        final outside = File(p.join(dir.path, 'elsewhere.m4a'))..writeAsStringSync('x');
+        return outside.resolveSymbolicLinksSync();
+      });
+      await expectLater(AndroidYouTube(channel: channel).download('BaW_jenozKc', Directory(p.join(dir.path, 'n')), video: false),
+          throwsA(isA<DownloadException>()));
+    });
+
+    test('cancel before the call never reaches the native side', () async {
+      var calls = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async => calls++);
+      await expectLater(AndroidYouTube(channel: channel).download('BaW_jenozKc', dir, video: false,
+          cancel: CancelHandle()..cancelled = true), throwsA(isA<CancelledException>()));
+      expect(calls, 0);
+    });
+
+    test('when the native runtime and the fallback both fail, both reasons are given', () async {
+      final saved = [...YouTubeDownloader.clients];
+      YouTubeDownloader.clients.clear(); // No network: the fallback fails at once.
+      addTearDown(() => YouTubeDownloader.clients
+        ..clear()
+        ..addAll(saved));
+      messenger.setMockMethodCallHandler(channel, (call) async =>
+          throw PlatformException(code: 'youtube_runtime', message: 'CANNOT LINK EXECUTABLE libpython.so'));
+      final dl = YouTubeDownloader(windows: false, macos: false, android: true, androidDownloader: AndroidYouTube(channel: channel));
+      await expectLater(dl.downloadAudio('BaW_jenozKc', dir), throwsA(isA<AndroidRuntimeException>()
+          .having((e) => e.message, 'message', allOf(contains('packaged Android downloader could not start'),
+              contains('CANNOT LINK EXECUTABLE'), contains('fallback downloader also failed')))
+          .having((e) => e.detail, 'detail', allOf(contains('libpython.so'), contains('Fallback:')))));
+    });
+
+    test('YouTube refusals keep the native detail', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async =>
+          throw PlatformException(code: 'youtube_failed', message: 'ERROR: [youtube] BaW_jenozKc: Private video'));
+      final dl = YouTubeDownloader(windows: false, macos: false, android: true, androidDownloader: AndroidYouTube(channel: channel));
+      await expectLater(dl.downloadAudio('BaW_jenozKc', dir), throwsA(isA<DownloadException>()
+          .having((e) => e.problem, 'problem', DownloadProblem.unavailable)
+          .having((e) => e.message, 'message', contains('Private video'))
+          .having((e) => e.detail, 'detail', contains('ERROR: [youtube]'))));
+    });
+
+    test('the title lookup reports a sign-in refusal instead of a fallback title', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async =>
+          throw PlatformException(code: 'youtube_failed', message: "Sign in to confirm you're not a bot"));
+      final dl = YouTubeDownloader(windows: false, macos: false, android: true, androidDownloader: AndroidYouTube(channel: channel));
+      await expectLater(dl.fetchMeta('BaW_jenozKc'), throwsA(isA<DownloadException>()));
+    });
+
+    test('native options match the desktop downloader', () {
+      final kotlin = File('android/app/src/main/kotlin/app/quranclipper/quran_clipper/YouTubeChannel.kt').readAsStringSync();
+      expect(kotlin, contains('"$audioFormatSelector"'));
+      expect(kotlin, contains(r'"bv*[height<=$height][ext=mp4][vcodec^=avc1]/bv*[height<=$height][ext=mp4]/bv*[height<=$height]/b"'));
+      for (final option in ['"--progress"', '"--newline"', '"--abort-on-unavailable-fragments"', '"--socket-timeout", "20"',
+        '"--retries", "2"', '"--fragment-retries", "2"', '"--cache-dir"', 'listOf("--")']) {
+        expect(kotlin, contains(option));
+      }
+    });
   });
 
   test('cancelled metadata is not converted into fallback title', () async {

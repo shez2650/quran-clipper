@@ -11,6 +11,26 @@ const double edgeFadeSeconds = 1.5;
 /// Seconds of reverb ringing added after the last part.
 const double reverbTailSeconds = 9;
 
+/// The impulse response rings for longer than [reverbTailSeconds], so without
+/// an edge fade the very end of the tail is faded out over this long instead
+/// of being cut off mid-ring.
+const double reverbTailFadeSeconds = 0.75;
+
+/// Frame rate of exported footage. Parts cut for a video are aligned to this
+/// frame grid so picture and sound have exactly the same length.
+const int videoFrameRate = 30;
+
+/// Sample rate everything is rendered at.
+const int renderSampleRate = 48000;
+
+/// Seconds read before a seek point when each part is read separately.
+const double seekPreRollSeconds = 1;
+
+/// Filter graphs longer than this many characters are passed in a file, so
+/// long projects can't run into a command-line length limit (32,767
+/// characters on Windows).
+const int filterScriptThreshold = 8192;
+
 /// Reverb gains, tuned by ear. They include the gain the impulse response
 /// files were scaled by (+30.39 dB and +29.42 dB), so the real wet level is
 /// [reverbWetTargetDb].
@@ -45,20 +65,57 @@ class ReverbRig {
 }
 
 String _n(double v) => v.toStringAsFixed(3);
+
+/// A length that adds to the duration: finer for frame-aligned renders, so
+/// many joins can't add up to a drift.
+String _len(double v, int? fps) => fps == null ? _n(v) : v.toStringAsFixed(6);
 String _db(double v) => '${v.toStringAsFixed(2)}dB';
+
+/// A seek position for `-ss`. Rounded down at microsecond precision so a
+/// frame that starts exactly on a part's first frame is never skipped.
+String _seekTo(double v) => ((v * 1e6).floor() / 1e6).toStringAsFixed(6);
 
 const _irFormat = 'aformat=sample_fmts=fltp:channel_layouts=stereo';
 
-/// Crossfade length actually used: never more than half the shortest part,
-/// otherwise ffmpeg's acrossfade fails.
-double crossfadeSeconds(List<Segment> segs, ExportSettings s) {
-  if (segs.length < 2) return 0;
-  final shortest = segs.map((e) => e.length).reduce(min);
-  return max(0, min(s.joinSeconds, shortest / 2 - 0.01));
+/// [seconds] moved to the nearest frame of a [fps] video.
+double alignToFrame(double seconds, {int fps = videoFrameRate}) => (seconds * fps).round() / fps;
+
+/// Whole frames in [seconds] of [fps] video.
+int framesIn(double seconds, {int fps = videoFrameRate}) => (seconds * fps).round();
+
+/// Copies of [segs] with both edges moved to the nearest frame of a [fps]
+/// video (at most half a frame), and never shorter than one frame. Cutting
+/// sound and picture at the same frame-aligned edges keeps them the same
+/// length however many short parts are joined.
+List<Segment> alignSegmentsToFrames(List<Segment> segs, {int fps = videoFrameRate}) {
+  final out = <Segment>[];
+  for (final s in segs) {
+    final start = max(0.0, alignToFrame(s.start, fps: fps));
+    final end = max(start + 1 / fps, alignToFrame(s.end, fps: fps));
+    out.add(Segment(id: s.id, start: start, end: end, label: s.label));
+  }
+  return out;
 }
 
-/// Length of the finished recitation in seconds.
-double stitchedDuration(List<Segment> segs, ExportSettings s) {
+/// [s] with its join length on the same frame grid, so gaps and fades add
+/// whole frames to the picture and exactly as long to the sound.
+ExportSettings alignSettingsToFrames(ExportSettings s, {int fps = videoFrameRate}) =>
+    s.copy()..joinSeconds = max(1 / fps, alignToFrame(s.joinSeconds, fps: fps));
+
+/// Crossfade length actually used: never more than half the shortest part,
+/// otherwise ffmpeg's acrossfade fails. With [fps] it is rounded down to whole
+/// frames, for exports with footage.
+double crossfadeSeconds(List<Segment> segs, ExportSettings s, {int? fps}) {
+  if (segs.length < 2) return 0;
+  final shortest = segs.map((e) => e.length).reduce(min);
+  final xf = max(0.0, min(s.joinSeconds, shortest / 2 - 0.01));
+  if (fps == null) return xf;
+  return (xf * fps + 1e-9).floor() / fps;
+}
+
+/// Length of the finished recitation in seconds. Pass the same [fps] as the
+/// render, for exports with footage.
+double stitchedDuration(List<Segment> segs, ExportSettings s, {int? fps}) {
   if (segs.isEmpty) return 0;
   final sum = segs.fold(0.0, (a, e) => a + e.length);
   final joins = segs.length - 1;
@@ -67,11 +124,38 @@ double stitchedDuration(List<Segment> segs, ExportSettings s) {
     case JoinMode.gap:
       return sum + s.joinSeconds * joins + tail;
     case JoinMode.crossfade:
-      return sum - crossfadeSeconds(segs, s) * joins + tail;
+      return sum - crossfadeSeconds(segs, s, fps: fps) * joins + tail;
     case JoinMode.hardCut:
     case JoinMode.fade:
       return sum + tail;
   }
+}
+
+/// Where each part starts in the finished recitation, in seconds. Used for
+/// chapter timestamps, so it follows gaps and crossfades.
+List<double> stitchedStarts(List<Segment> segs, ExportSettings s, {int? fps}) {
+  final out = <double>[];
+  final xf = s.join == JoinMode.crossfade ? crossfadeSeconds(segs, s, fps: fps) : 0.0;
+  var at = 0.0;
+  for (var i = 0; i < segs.length; i++) {
+    out.add(at);
+    at += segs[i].length;
+    if (i < segs.length - 1) {
+      if (s.join == JoinMode.gap) at += s.joinSeconds;
+      if (s.join == JoinMode.crossfade) at -= xf;
+    }
+  }
+  return out;
+}
+
+/// Whether [segs] are in time order without overlapping, so reading the
+/// source once from start to end serves every part as it's needed. Otherwise
+/// a single read would have to hold everything between parts in memory.
+bool playsInSourceOrder(List<Segment> segs) {
+  for (var i = 1; i < segs.length; i++) {
+    if (segs[i].start < segs[i - 1].end) return false;
+  }
+  return true;
 }
 
 /// A short stretch to audition settings on, ending where a part really ends
@@ -129,30 +213,73 @@ List<String> validateSegments(List<Segment> segs, double sourceDuration) {
   for (var i = 0; i < segs.length; i++) {
     final s = segs[i];
     final name = 'Part ${i + 1}';
+    if (!s.start.isFinite || !s.end.isFinite) {
+      problems.add('$name has a start or end time that is not a number.');
+      continue;
+    }
     if (s.start < 0) problems.add('$name starts before the beginning.');
     if (s.end <= s.start) problems.add('$name ends before it starts.');
     if (s.length > 0 && s.length < 0.2) problems.add('$name is shorter than 0.2s.');
     if (sourceDuration > 0 && s.start >= sourceDuration) {
       problems.add('$name starts after the end of the source.');
+    } else if (sourceDuration > 0 && s.end > sourceDuration + sourceEndTolerance) {
+      problems.add('$name ends after the end of the source.');
     }
   }
   return problems;
 }
 
+/// How far a part may run past the reported source length. Players and
+/// probes disagree about the exact end by a fraction of a second.
+const double sourceEndTolerance = 0.5;
+
+/// [segs] with their ends kept within [sourceDuration] (when known), as
+/// copies. Parts that run past the end by less than [sourceEndTolerance] would
+/// otherwise come out shorter than planned.
+List<Segment> clampToSource(List<Segment> segs, double sourceDuration) => [
+      for (final s in segs)
+        Segment(
+          id: s.id,
+          start: s.start,
+          end: sourceDuration > 0 ? min(s.end, sourceDuration) : s.end,
+          label: s.label,
+        ),
+    ];
+
 /// Per-part audio chains plus the join, ending in the label [aout]. With the
 /// reverb on, [engine] is required and the impulse responses start at input
 /// [irInput].
-String audioGraph(List<Segment> segs, ExportSettings s, {int input = 0, ReverbEngine? engine, int irInput = 1}) {
+///
+/// With [seekOffsets], part i is read from its own input `input + i`, which
+/// starts at `seekOffsets[i]` seconds into the source. With [fps], every part
+/// comes out exactly its frame-aligned length, for exports with footage.
+String audioGraph(
+  List<Segment> segs,
+  ExportSettings s, {
+  int input = 0,
+  ReverbEngine? engine,
+  int irInput = 1,
+  List<double>? seekOffsets,
+  int? fps,
+}) {
   final parts = <String>[];
   final n = segs.length;
-  final xf = s.join == JoinMode.crossfade ? crossfadeSeconds(segs, s) : 0.0;
+  final xf = s.join == JoinMode.crossfade ? crossfadeSeconds(segs, s, fps: fps) : 0.0;
 
   for (var i = 0; i < n; i++) {
     final seg = segs[i];
     final len = seg.length;
-    final f = StringBuffer('[$input:a]atrim=start=${_n(seg.start)}:end=${_n(seg.end)},'
-        'asetpts=PTS-STARTPTS,aresample=48000,'
-        'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo');
+    final from = seekOffsets == null ? input : input + i;
+    final offset = seekOffsets == null ? 0.0 : seekOffsets[i];
+    final f = StringBuffer('[$from:a]atrim=start=${_n(seg.start - offset)}:end=${_n(seg.end - offset)},'
+        'asetpts=PTS-STARTPTS,aresample=$renderSampleRate,'
+        'aformat=sample_fmts=fltp:sample_rates=$renderSampleRate:channel_layouts=stereo');
+    if (fps != null) {
+      // Exactly as many samples as the picture has frames, even where the
+      // source's sound stops early or has a hole.
+      final samples = framesIn(len, fps: fps) * renderSampleRate ~/ fps;
+      f.write(',apad=whole_len=$samples,atrim=end_sample=$samples');
+    }
     switch (s.join) {
       case JoinMode.hardCut:
       case JoinMode.gap:
@@ -161,7 +288,7 @@ String audioGraph(List<Segment> segs, ExportSettings s, {int input = 0, ReverbEn
               ',afade=t=out:st=${_n(len - declickSeconds)}:d=${_n(declickSeconds)}');
         }
         if (s.join == JoinMode.gap && i < n - 1 && s.joinSeconds > 0) {
-          f.write(',apad=pad_dur=${_n(s.joinSeconds)}');
+          f.write(',apad=pad_dur=${_len(s.joinSeconds, fps)}');
         }
       case JoinMode.fade:
         final d = min(s.joinSeconds, len / 2);
@@ -181,7 +308,7 @@ String audioGraph(List<Segment> segs, ExportSettings s, {int input = 0, ReverbEn
     var prev = 'a0';
     for (var i = 1; i < n; i++) {
       final out = 'x$i';
-      parts.add('[$prev][a$i]acrossfade=d=${_n(xf)}:c1=tri:c2=tri[$out]');
+      parts.add('[$prev][a$i]acrossfade=d=${_len(xf, fps)}:c1=tri:c2=tri[$out]');
       prev = out;
     }
     joined = prev;
@@ -196,33 +323,45 @@ String audioGraph(List<Segment> segs, ExportSettings s, {int input = 0, ReverbEn
   }
 
   final post = <String>[];
-  if (s.normalize) post.add('loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000');
-  final total = stitchedDuration(segs, s);
+  if (s.normalize) post.add('loudnorm=I=-16:TP=-1.5:LRA=11,aresample=$renderSampleRate');
+  final total = stitchedDuration(segs, s, fps: fps);
   if (s.fadeEdges && total > 1) {
     final d = min(edgeFadeSeconds, total / 4);
     post.add('afade=t=in:d=${_n(d)},afade=t=out:st=${_n(total - d)}:d=${_n(d)}');
+  } else if (s.masjidReverb && total > reverbTailFadeSeconds) {
+    // Let the tail die away instead of stopping while it still rings.
+    post.add('afade=t=out:st=${_n(total - reverbTailFadeSeconds)}:d=${_n(reverbTailFadeSeconds)}');
   }
   parts.add('[$joined]${post.isEmpty ? 'anull' : post.join(',')}[aout]');
   return parts.join(';');
 }
 
 /// Per-part video chains matching [audioGraph] timing, ending in [vout].
-String videoGraph(List<Segment> segs, ExportSettings s, {int input = 0}) {
+///
+/// Part i is read from input `input + i`, already seeked to the part's start
+/// (see [buildOriginalVideoArgs]), so the source is never decoded between
+/// parts and reordered parts never have to be held in memory. Each part is
+/// made exactly its frame-aligned length at [fps], so it lines up with sound
+/// rendered by [audioGraph] with the same [fps].
+String videoGraph(List<Segment> segs, ExportSettings s, {int input = 0, int fps = videoFrameRate}) {
   final parts = <String>[];
   final n = segs.length;
   final h = s.videoHeight;
-  final xf = s.join == JoinMode.crossfade ? crossfadeSeconds(segs, s) : 0.0;
+  final xf = s.join == JoinMode.crossfade ? crossfadeSeconds(segs, s, fps: fps) : 0.0;
 
   for (var i = 0; i < n; i++) {
     final seg = segs[i];
     final len = seg.length;
-    final f = StringBuffer('[$input:v]trim=start=${_n(seg.start)}:end=${_n(seg.end)},'
+    final frames = max(1, framesIn(len, fps: fps));
+    final f = StringBuffer('[${input + i}:v]setpts=PTS-STARTPTS,'
         // Never upscale: a 360p source stays 360p.
-        "setpts=PTS-STARTPTS,scale=-2:'trunc(min($h,ih)/2)*2',fps=30,format=yuv420p,setsar=1");
+        "scale=-2:'trunc(min($h,ih)/2)*2',fps=$fps,format=yuv420p,setsar=1,"
+        // Exactly [frames] frames: repeat the last one if the source ends early.
+        'tpad=stop_mode=clone:stop_duration=${_n(len + 1)},trim=end_frame=$frames,setpts=PTS-STARTPTS');
     switch (s.join) {
       case JoinMode.gap:
         if (i < n - 1 && s.joinSeconds > 0) {
-          f.write(',tpad=stop_mode=add:stop_duration=${_n(s.joinSeconds)}:color=black');
+          f.write(',tpad=stop_mode=add:stop_duration=${_len(s.joinSeconds, fps)}:color=black');
         }
       case JoinMode.fade:
         final d = min(s.joinSeconds, len / 2);
@@ -245,7 +384,7 @@ String videoGraph(List<Segment> segs, ExportSettings s, {int input = 0}) {
     for (var i = 1; i < n; i++) {
       offset += segs[i - 1].length - xf;
       final out = 'y$i';
-      parts.add('[$prev][v$i]xfade=transition=fade:duration=${_n(xf)}:offset=${_n(offset)}[$out]');
+      parts.add('[$prev][v$i]xfade=transition=fade:duration=${_len(xf, fps)}:offset=${_len(offset, fps)}[$out]');
       prev = out;
     }
     joined = prev;
@@ -258,7 +397,7 @@ String videoGraph(List<Segment> segs, ExportSettings s, {int input = 0}) {
     // Hold the last frame while the reverb rings out.
     if (s.masjidReverb) 'tpad=stop_mode=clone:stop_duration=${reverbTailSeconds.toStringAsFixed(0)}',
   ];
-  final total = stitchedDuration(segs, s);
+  final total = stitchedDuration(segs, s, fps: fps);
   if (s.fadeEdges && total > 1) {
     final d = min(edgeFadeSeconds, total / 4);
     post.add('fade=t=in:st=0:d=${_n(d)},fade=t=out:st=${_n(total - d)}:d=${_n(d)}');
@@ -274,7 +413,7 @@ List<String> audioEncoderArgs(AudioFormat f, int kbps) {
     case AudioFormat.m4a:
       return ['-c:a', 'aac', '-b:a', '${kbps}k', '-movflags', '+faststart'];
     case AudioFormat.opus:
-      return ['-c:a', 'libopus', '-b:a', '${min(kbps, 256)}k'];
+      return ['-c:a', 'libopus', '-b:a', '${min(kbps, maxOpusKbps)}k'];
     case AudioFormat.wav:
       return ['-c:a', 'pcm_s16le'];
     case AudioFormat.flac:
@@ -282,64 +421,108 @@ List<String> audioEncoderArgs(AudioFormat f, int kbps) {
   }
 }
 
+/// libopus can't go higher than this for stereo.
+const int maxOpusKbps = 256;
+
+/// Bitrates offered for [f]. Opus stops at [maxOpusKbps].
+List<int> bitrateChoices(AudioFormat f) =>
+    [for (final b in const [96, 128, 160, 192, 256, 320]) if (f != AudioFormat.opus || b <= maxOpusKbps) b];
+
 /// Cut + join the audio into [output].
+///
+/// When the parts are not in time order (or [seekEachPart] is set), each part
+/// is read separately from just before where it starts, instead of decoding
+/// the whole source once and holding everything between parts in memory. The
+/// reverb preview uses that to skip straight to the stretch it plays. Pass
+/// [fps] for the sound of an export with footage (see [audioGraph]).
 List<String> buildAudioArgs({
   required String input,
   required List<Segment> segments,
   required ExportSettings settings,
   required String output,
   ReverbRig? reverb,
-}) =>
-    [
+  bool? seekEachPart,
+  int? fps,
+}) {
+  final separate = seekEachPart ?? !playsInSourceOrder(segments);
+  final offsets = separate ? [for (final s in segments) max(0.0, s.start - seekPreRollSeconds)] : null;
+  return [
+    '-y', '-hide_banner',
+    if (offsets == null)
+      ...['-i', input]
+    else
+      for (var i = 0; i < segments.length; i++)
+        ...['-ss', _seekTo(offsets[i]), '-t', _n(segments[i].end - offsets[i] + 0.5), '-i', input],
+    if (settings.masjidReverb) ...reverb!.inputArgs(settings),
+    '-filter_complex',
+    audioGraph(segments, settings,
+        engine: reverb?.engine, irInput: offsets?.length ?? 1, seekOffsets: offsets, fps: fps),
+    '-map', '[aout]',
+    '-vn', '-map_metadata', '-1',
+    ...audioEncoderArgs(settings.format, settings.bitrateKbps),
+    output,
+  ];
+}
+
+/// Encodes an already-rendered [input] (the lossless master of an export
+/// with video) into the chosen audio format, without changing the sound.
+List<String> buildEncodeAudioArgs({required String input, required ExportSettings settings, required String output}) => [
       '-y', '-hide_banner',
       '-i', input,
-      if (settings.masjidReverb) ...reverb!.inputArgs(settings),
-      '-filter_complex', audioGraph(segments, settings, engine: reverb?.engine),
-      '-map', '[aout]',
+      '-map', '0:a:0',
       '-vn', '-map_metadata', '-1',
       ...audioEncoderArgs(settings.format, settings.bitrateKbps),
       output,
     ];
 
-/// Cut + join picture and sound into an MP4 in one pass.
+/// Cut + join the picture into an MP4, under already-rendered [audioInput]
+/// (the finished, joined sound of the same [segments]). Each part reads the
+/// video from its own seek point; see [videoGraph].
+///
+/// [segments] and [settings] must be frame-aligned ([alignSegmentsToFrames],
+/// [alignSettingsToFrames]) and the sound rendered with the same `fps`, or
+/// picture and sound drift apart over many parts. [copyAudio] keeps AAC
+/// sound as it is.
 List<String> buildOriginalVideoArgs({
   required String audioInput,
   required String videoInput,
   required List<Segment> segments,
   required ExportSettings settings,
   required String output,
-  ReverbRig? reverb,
+  bool copyAudio = false,
 }) {
-  final sameFile = audioInput == videoInput;
-  final v = sameFile ? 0 : 1;
+  final n = segments.length;
   return [
     '-y', '-hide_banner',
+    for (final seg in segments) ...[
+      // Many parts means many decoders at once: keep each one small.
+      if (n > 4) ...['-threads', '2'],
+      '-ss', _seekTo(seg.start), '-t', _n(seg.length + 0.5), '-i', videoInput,
+    ],
     '-i', audioInput,
-    if (!sameFile) ...['-i', videoInput],
-    if (settings.masjidReverb) ...reverb!.inputArgs(settings),
-    '-filter_complex',
-    '${audioGraph(segments, settings, engine: reverb?.engine, irInput: v + 1)};'
-        '${videoGraph(segments, settings, input: v)}',
-    '-map', '[vout]', '-map', '[aout]',
+    '-filter_complex', videoGraph(segments, settings),
+    '-map', '[vout]', '-map', '$n:a:0',
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac', '-b:a', '${max(settings.bitrateKbps, 128)}k',
+    if (copyAudio) ...['-c:a', 'copy'] else ...['-c:a', 'aac', '-b:a', '${max(settings.bitrateKbps, 128)}k'],
     '-map_metadata', '-1',
     '-movflags', '+faststart',
     output,
   ];
 }
 
-/// Put an already-rendered [audio] file under a still [image].
+/// Put an already-rendered [audio] file under a still [image]. [copyAudio]
+/// (by default for M4A exports) keeps AAC sound as it is.
 List<String> buildStillImageArgs({
   required String image,
   required String audio,
   required double durationSeconds,
   required ExportSettings settings,
   required String output,
+  bool? copyAudio,
 }) {
   final h = settings.videoHeight;
   final w = (h * 16 / 9).round() ~/ 2 * 2;
-  final copyAudio = settings.format == AudioFormat.m4a;
+  final copy = copyAudio ?? settings.format == AudioFormat.m4a;
   return [
     '-y', '-hide_banner',
     '-loop', '1', '-framerate', '2', '-i', image,
@@ -349,11 +532,30 @@ List<String> buildStillImageArgs({
         'pad=$w:$h:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[v]',
     '-map', '[v]', '-map', '1:a',
     '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-r', '2',
-    if (copyAudio) ...['-c:a', 'copy'] else ...['-c:a', 'aac', '-b:a', '${max(settings.bitrateKbps, 128)}k'],
+    if (copy) ...['-c:a', 'copy'] else ...['-c:a', 'aac', '-b:a', '${max(settings.bitrateKbps, 128)}k'],
     '-t', _n(durationSeconds),
     '-movflags', '+faststart',
     output,
   ];
+}
+
+/// How ffmpeg is told to read the filter graph from a file. FFmpegKit, which
+/// the app bundles on every platform, parses options like FFmpeg 6 and only
+/// knows the first; FFmpeg 8 and later only know the second.
+const filterScriptOptionClassic = '-filter_complex_script';
+const filterScriptOptionModern = '-/filter_complex';
+
+/// [args] with a long `-filter_complex` graph moved into the file at
+/// [scriptPath], passed with [option]: returns the new arguments and the graph
+/// to write there, or [args] unchanged and no script when the graph is short.
+({List<String> args, String? script}) withFilterScript(List<String> args, String scriptPath,
+    {int threshold = filterScriptThreshold, String option = filterScriptOptionClassic}) {
+  final at = args.indexOf('-filter_complex');
+  if (at < 0 || at + 1 >= args.length || args[at + 1].length <= threshold) return (args: args, script: null);
+  return (
+    args: [...args.sublist(0, at), option, scriptPath, ...args.sublist(at + 2)],
+    script: args[at + 1],
+  );
 }
 
 /// Sends [click] through only the main reverb branch into raw 32-bit floats,

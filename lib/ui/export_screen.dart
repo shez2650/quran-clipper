@@ -1,16 +1,20 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/description.dart';
 import '../core/models.dart';
 import '../core/render.dart';
 import '../core/time_format.dart';
 import '../platform/ffmpeg_runner.dart';
+import '../platform/file_save.dart';
 import '../platform/stay_awake.dart';
 import '../services/exporter.dart';
 import '../services/storage.dart';
@@ -38,6 +42,13 @@ class _ExportScreenState extends State<ExportScreen> {
   final _scroll = ScrollController();
   ExportResult? _result;
   String? _error;
+  bool _cancelled = false;
+
+  /// Finished audio from an export whose video then failed or was cancelled.
+  String? _partialAudio;
+
+  /// The settings of the last export, for its upload description.
+  ExportSettings? _lastSettings;
   Timer? _stallTimer;
   bool _stalled = false;
 
@@ -53,6 +64,21 @@ class _ExportScreenState extends State<ExportScreen> {
     if (_reverbOnly) s = s.forWholeFile();
     if (s.video == VideoMode.original && !_canUseFootage) s.video = VideoMode.stillImage;
     if (s.imagePath != null && !File(s.imagePath!).existsSync()) s.imagePath = null;
+    _fitBitrate();
+  }
+
+  /// Keeps the chosen bitrate one the format offers (Opus stops at 256 kbps).
+  void _fitBitrate() {
+    final choices = bitrateChoices(s.format);
+    if (!choices.contains(s.bitrateKbps)) {
+      s.bitrateKbps = choices.lastWhere((b) => b <= s.bitrateKbps, orElse: () => choices.last);
+    }
+  }
+
+  /// Crossfades and fades go up to 3 seconds; only gaps can be longer.
+  void _setJoin(JoinMode join) {
+    s.join = join;
+    if (join != JoinMode.gap) s.joinSeconds = min(s.joinSeconds, 3.0);
   }
 
   @override
@@ -67,10 +93,13 @@ class _ExportScreenState extends State<ExportScreen> {
     final settings = s.copy();
     if (thenUpload && settings.video == VideoMode.none) settings.video = VideoMode.stillImage;
     final cancel = _cancel = CancelHandle();
+    _lastSettings = settings;
     setState(() {
       _running = true;
       _error = null;
       _result = null;
+      _cancelled = false;
+      _partialAudio = null;
       _progress = 0;
       _stalled = false;
     });
@@ -97,8 +126,20 @@ class _ExportScreenState extends State<ExportScreen> {
       if (!mounted) return;
       setState(() => _result = r);
       if (thenUpload && r.videoPath != null) _upload(r.videoPath!);
+    } on ExportIncomplete catch (e) {
+      // The audio was saved; only the video is missing.
+      if (mounted) {
+        setState(() {
+          _partialAudio = e.audioPath;
+          if (e.cancelled) {
+            _cancelled = true;
+          } else {
+            _error = 'The audio was saved, but the video could not be made:\n${e.cause}';
+          }
+        });
+      }
     } on CancelledException {
-      if (mounted) setState(() => _status = 'Cancelled');
+      if (mounted) setState(() => _cancelled = true);
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
     } finally {
@@ -128,42 +169,64 @@ class _ExportScreenState extends State<ExportScreen> {
 
   Future<void> _pickImage() async {
     final f = await FilePicker.pickFile(type: FileType.image, dialogTitle: 'Choose a picture');
-    if (f == null) return;
+    if (f == null || !mounted) return;
     var path = f.path;
-    if (path == null || Platform.isAndroid) {
-      final dir = await ProjectStore.instance.createDir(project.id);
-      final dest = File(p.join(dir.path, 'cover${p.extension(f.name)}'));
-      final sink = dest.openWrite();
-      await sink.addStream(f.xFile.openRead());
-      await sink.close();
-      path = dest.path;
+    try {
+      if (path == null || Platform.isAndroid) {
+        final dir = await ProjectStore.instance.createDir(project.id);
+        // A new name each time, so the picture shown is never an old one
+        // from the image cache.
+        final dest = File(p.join(dir.path, 'cover_${newId()}${p.extension(f.name)}'));
+        final sink = dest.openWrite();
+        try {
+          await sink.addStream(f.xFile.openRead());
+        } finally {
+          await sink.close();
+        }
+        path = dest.path;
+      }
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not use that picture: $e')));
+      return;
     }
+    if (!mounted) return;
+    _forgetCover(s.imagePath, except: path);
     setState(() => s.imagePath = path);
   }
 
-  String _description() {
-    final b = StringBuffer();
-    if (project.sourceUrl != null) b.writeln('Source: ${project.sourceUrl}\n');
-    if (_keepOriginal) return b.toString();
-    if (_reverbOnly) {
-      b.writeln('Masjid reverb added with Quran Clipper.');
-      return b.toString();
+  /// Drops an earlier cover from the image cache and, if this project made a
+  /// copy of it, from the project folder.
+  void _forgetCover(String? old, {String? except}) {
+    if (old == null || old == except) return;
+    FileImage(File(old)).evict();
+    final name = p.basename(old);
+    if (ProjectStore.instance.ownsFile(project, old) && (name.startsWith('cover_') || name.startsWith('cover.'))) {
+      File(old).delete().catchError((_) => File(old));
     }
-    b.writeln('Parts:');
-    for (var i = 0; i < project.segments.length; i++) {
-      final seg = project.segments[i];
-      b.writeln('${i + 1}. ${seg.label.isEmpty ? '' : '${seg.label} '}(${formatTime(seg.start, decimals: 0)}–${formatTime(seg.end, decimals: 0)})');
-    }
-    b.writeln('\nStitched with Quran Clipper.');
-    return b.toString();
   }
 
   void _upload(String videoPath) => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
         showDragHandle: true,
-        builder: (_) => UploadSheet(videoPath: videoPath, title: project.title, description: _description()),
+        // An upload in progress mustn't be swiped away by accident.
+        isDismissible: false,
+        enableDrag: false,
+        builder: (_) => UploadSheet(
+          videoPath: videoPath,
+          title: project.title,
+          description: uploadDescription(project, _lastSettings ?? s),
+        ),
       );
+
+  /// "→ 10:09 long", or nothing to say when the length isn't known.
+  String _lengthText(double total) {
+    final what = _reverbOnly || _keepOriginal
+        ? 'Whole file'
+        : '${project.segments.length} part${project.segments.length == 1 ? '' : 's'}';
+    if (_keepOriginal && total <= 0) return 'Original recording';
+    return '$what → ${formatTime(total, decimals: 0)} long';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -200,10 +263,7 @@ class _ExportScreenState extends State<ExportScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(project.title, style: t.textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
-                            Text(
-                                '${_reverbOnly || _keepOriginal ? 'Whole file' : '${project.segments.length} part${project.segments.length == 1 ? '' : 's'}'}'
-                                ' → ${formatTime(total, decimals: 0)} long',
-                                style: t.textTheme.bodyMedium),
+                            Text(_lengthText(total), style: t.textTheme.bodyMedium),
                           ],
                         ),
                       ),
@@ -211,7 +271,10 @@ class _ExportScreenState extends State<ExportScreen> {
                   ),
                 ),
               ),
-              if (_running || _result != null || _error != null) ...[const SizedBox(height: 12), _statusCard(t)],
+              if (_running || _result != null || _error != null || _cancelled) ...[
+                const SizedBox(height: 12),
+                _statusCard(t),
+              ],
               if (_reverbOnly) ...[
                 _section(t, 'Reverb'),
                 Text(
@@ -232,7 +295,12 @@ class _ExportScreenState extends State<ExportScreen> {
                       ChoiceChip(
                         label: Text(f.label),
                         selected: s.format == f,
-                        onSelected: _running ? null : (_) => setState(() => s.format = f),
+                        onSelected: _running
+                            ? null
+                            : (_) => setState(() {
+                                  s.format = f;
+                                  _fitBitrate();
+                                }),
                       ),
                   ],
                 ),
@@ -246,7 +314,7 @@ class _ExportScreenState extends State<ExportScreen> {
                         value: s.bitrateKbps,
                         onChanged: _running ? null : (v) => setState(() => s.bitrateKbps = v!),
                         items: [
-                          for (final b in const [96, 128, 160, 192, 256, 320])
+                          for (final b in bitrateChoices(s.format))
                             DropdownMenuItem(value: b, child: Text('$b kbps${b == 192 ? ' (recommended)' : ''}')),
                         ],
                       ),
@@ -257,7 +325,7 @@ class _ExportScreenState extends State<ExportScreen> {
                   _section(t, 'Between parts'),
                   RadioGroup<JoinMode>(
                     groupValue: s.join,
-                    onChanged: (v) => _running ? null : setState(() => s.join = v!),
+                    onChanged: (v) => _running || v == null ? null : setState(() => _setJoin(v)),
                     child: Column(
                       children: [
                         for (final j in JoinMode.values)
@@ -356,7 +424,12 @@ class _ExportScreenState extends State<ExportScreen> {
                         OutlinedButton(onPressed: _running ? null : _pickImage, child: const Text('Choose picture')),
                         if (s.imagePath != null)
                           TextButton(
-                            onPressed: _running ? null : () => setState(() => s.imagePath = null),
+                            onPressed: _running
+                                ? null
+                                : () => setState(() {
+                                      _forgetCover(s.imagePath);
+                                      s.imagePath = null;
+                                    }),
                             child: const Text('Use title card'),
                           ),
                       ],
@@ -485,12 +558,45 @@ class _ExportScreenState extends State<ExportScreen> {
         ),
       );
     }
+    final partial = _partialAudio;
     if (_error != null) {
       return Card(
         color: t.colorScheme.errorContainer,
         child: Padding(
           padding: const EdgeInsets.all(16),
-          child: SelectableText('Export failed:\n$_error', style: TextStyle(color: t.colorScheme.onErrorContainer)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SelectableText(partial == null ? 'Export failed:\n$_error' : _error!,
+                  style: TextStyle(color: t.colorScheme.onErrorContainer)),
+              if (partial != null) ...[const SizedBox(height: 8), _FileRow(path: partial)],
+            ],
+          ),
+        ),
+      );
+    }
+    if (_cancelled) {
+      return Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.cancel_outlined, color: t.colorScheme.onSurfaceVariant),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      partial == null ? 'Export cancelled. Nothing was saved.' : 'Video cancelled. The audio was saved.',
+                      style: t.textTheme.titleSmall,
+                    ),
+                  ),
+                ],
+              ),
+              if (partial != null) ...[const SizedBox(height: 8), _FileRow(path: partial)],
+            ],
+          ),
         ),
       );
     }
@@ -508,7 +614,10 @@ class _ExportScreenState extends State<ExportScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Done: ${formatTime(r.duration, decimals: 0)} long · took ${formatLength(r.took.inMilliseconds / 1000)}',
+                    [
+                      if (r.duration > 0) 'Done: ${formatTime(r.duration, decimals: 0)} long' else 'Done',
+                      'took ${formatLength(r.took.inMilliseconds / 1000)}',
+                    ].join(' · '),
                     style: t.textTheme.titleSmall,
                   ),
                 ),
@@ -521,10 +630,10 @@ class _ExportScreenState extends State<ExportScreen> {
               const SizedBox(height: 8),
               if (!_keepOriginal || project.videoPath == project.audioPath)
                 FilledButton.icon(
-                onPressed: () => _upload(r.videoPath!),
-                icon: const Icon(Icons.smart_display_outlined),
-                label: const Text('Upload video to YouTube'),
-              ),
+                  onPressed: () => _upload(r.videoPath!),
+                  icon: const Icon(Icons.smart_display_outlined),
+                  label: const Text('Upload video to YouTube'),
+                ),
             ],
           ],
         ),
@@ -534,33 +643,46 @@ class _ExportScreenState extends State<ExportScreen> {
 }
 
 /// One exported file with open / share / save actions.
-class _FileRow extends StatelessWidget {
+class _FileRow extends StatefulWidget {
   const _FileRow({required this.path});
   final String path;
+
+  @override
+  State<_FileRow> createState() => _FileRowState();
+}
+
+class _FileRowState extends State<_FileRow> {
+  bool _saving = false;
+  String get path => widget.path;
 
   Future<void> _reveal() async {
     if (Platform.isMacOS) {
       await Process.run('open', ['-R', path]);
     } else if (Platform.isWindows) {
-      await Process.run('explorer', ['/select,', path]);
+      // explorer splits "/select," arguments at commas unless the path is
+      // quoted, which only happens when it contains a space; otherwise open
+      // the folder instead of selecting the file.
+      if (path.contains(',') && !path.contains(RegExp(r'\s'))) {
+        await launchUrl(Uri.file(p.dirname(path)));
+      } else {
+        await Process.run('explorer', ['/select,', path]);
+      }
     }
   }
 
-  Future<void> _saveAs(BuildContext context) async {
-    final bytes = await File(path).readAsBytes();
-    final ext = p.extension(path).replaceFirst('.', '');
-    final mime = const {
-          'mp3': 'audio/mpeg',
-          'm4a': 'audio/mp4',
-          'opus': 'audio/ogg',
-          'wav': 'audio/wav',
-          'flac': 'audio/flac',
-          'mp4': 'video/mp4',
-        }[ext] ??
-        'application/octet-stream';
-    final uri = await FilePicker.saveFile(fileName: p.basename(path), bytes: bytes, mimeType: mime);
-    if (uri != null && context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved')));
+  /// Streams the file to where the user chooses, without reading it into
+  /// memory (exports can be hundreds of megabytes).
+  Future<void> _saveAs() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final saved = await NativeFileSave().save(path);
+      if (saved) messenger.showSnackBar(const SnackBar(content: Text('Saved')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('Could not save: ${e is PlatformException ? e.message ?? e.code : e}')));
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -587,7 +709,12 @@ class _FileRow extends StatelessWidget {
               onPressed: _reveal,
             ),
           ] else ...[
-            IconButton(tooltip: 'Save to…', icon: const Icon(Icons.save_alt), onPressed: () => _saveAs(context)),
+            _saving
+                ? const Padding(
+                    padding: EdgeInsets.all(12),
+                    child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                  )
+                : IconButton(tooltip: 'Save to…', icon: const Icon(Icons.save_alt), onPressed: _saveAs),
           ],
           IconButton(
             tooltip: 'Share',

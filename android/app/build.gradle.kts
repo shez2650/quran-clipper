@@ -13,6 +13,15 @@ val keyProps = Properties().apply {
 }
 fun signingValue(name: String, env: String): String? = keyProps.getProperty(name) ?: System.getenv(env)
 
+// Optional: -PabiFilters=arm64-v8a packages only those ABIs' native libraries
+// (FFmpeg, Python, QuickJS), for a smaller release APK. Without it every ABI
+// is kept, so debug builds still run on x86_64 emulators.
+val abiFilterList: List<String> = (findProperty("abiFilters") as String?)
+    ?.split(',')
+    ?.map { it.trim() }
+    ?.filter { it.isNotEmpty() }
+    .orEmpty()
+
 android {
     namespace = "app.quranclipper.quran_clipper"
     compileSdk = flutter.compileSdkVersion
@@ -36,6 +45,13 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        if (abiFilterList.isNotEmpty()) {
+            ndk {
+                // The Flutter plugin has already added every Flutter ABI.
+                abiFilters.clear()
+                abiFilters.addAll(abiFilterList)
+            }
+        }
     }
 
     signingConfigs {
@@ -59,6 +75,9 @@ android {
 
     packaging {
         jniLibs {
+            // youtubedl-android runs Python and QuickJS as executables from the
+            // native library folder, so they must be extracted on install. This
+            // also sets android:extractNativeLibs="true" in the merged manifest.
             useLegacyPackaging = true
         }
     }

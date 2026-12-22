@@ -29,12 +29,24 @@ class StreamStalled implements Exception {
   String toString() => 'The download stopped arriving ($got of $total bytes).';
 }
 
+/// The server answered a ranged request with a different part of the file.
+class StreamRangeMismatch implements Exception {
+  StreamRangeMismatch(this.expected, this.actual);
+  final int expected;
+  final String actual;
+  @override
+  String toString() => 'YouTube sent the wrong part of the file (asked from byte $expected, got "$actual").';
+}
+
 /// Downloads [url] into [into] in ranged pieces, checking every answer.
 ///
 /// Unlike youtube_explode's own download, a refusal is reported straight away
 /// instead of being retried forever, and a connection that goes quiet for
 /// [stallAfter] is retried and then given up on. [cancel] is honoured at any
-/// point, including while waiting for a reply.
+/// point, including while waiting for a reply. When [total] is known, the
+/// result is exactly [total] bytes or the download fails: a reply that ends
+/// early throws [StreamStalled] and a reply for the wrong range is retried
+/// and then reported as [StreamRangeMismatch].
 Future<void> fetchInChunks({
   required Uri url,
   required int total,
@@ -65,6 +77,9 @@ Future<void> fetchInChunks({
           stallAfter: stallAfter,
           cancel: cancel,
           onData: (data) {
+            // Never more than the file is meant to have.
+            if (total > 0 && got + data.length > total) data = data.sublist(0, total - got);
+            if (data.isEmpty) return;
             sink.add(data);
             got += data.length;
             onBytes?.call(got);
@@ -81,6 +96,10 @@ Future<void> fetchInChunks({
         failures++;
         if (failures > retries) throw StreamStalled(got, total);
         await Future<void>.delayed(Duration(seconds: failures));
+      } on StreamRangeMismatch {
+        failures++;
+        if (failures > retries) rethrow;
+        await Future<void>.delayed(Duration(seconds: failures));
       } on SocketException {
         failures++;
         if (failures > retries) rethrow;
@@ -91,6 +110,8 @@ Future<void> fetchInChunks({
         await Future<void>.delayed(Duration(seconds: failures));
       }
     }
+    // The server said it was finished, but not everything arrived.
+    if (total > 0 && got < total) throw StreamStalled(got, total);
   } finally {
     await sink.close();
     if (client == null) http_.close();
@@ -144,6 +165,15 @@ Future<bool> _fetchRange(
     if (r.statusCode >= 400) return fail(StreamRefused(r.statusCode));
     // 200 means the whole file came back, not just the range asked for.
     final whole = r.statusCode == 200;
+    if (r.statusCode == 206) {
+      // "bytes 1000-1999/5000": it must start where this piece starts.
+      final range = r.headers['content-range'];
+      final start = range == null ? null : RegExp(r'^\s*bytes\s+(\d+)-').firstMatch(range)?.group(1);
+      if (range != null && (start == null || int.parse(start) != from)) {
+        r.stream.listen(null).cancel();
+        return fail(StreamRangeMismatch(from, range));
+      }
+    }
     var skip = whole ? from : 0;
     lastData = DateTime.now();
     sub = r.stream.listen(

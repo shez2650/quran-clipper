@@ -28,6 +28,16 @@ class Probe extends Fake implements FfmpegRunner {
 
 class Downloads extends YouTubeDownloader {
   bool fail = false;
+  bool videoFails = false;
+  @override
+  Future<String> downloadVideo(String id, Directory dir,
+      {int maxHeight = 1080, void Function(double)? onProgress, CancelHandle? cancel}) async {
+    if (videoFails) throw DownloadException('Requested format is not available');
+    final file = File(p.join(dir.path, 'video.mp4'));
+    await file.writeAsString('test video');
+    return file.path;
+  }
+
   @override
   Future<VideoMeta> fetchMeta(String id, {CancelHandle? cancel}) async =>
       VideoMeta(id: id, title: 'Recitation', author: '');
@@ -98,5 +108,42 @@ void main() {
     expect(find.text('Private video'), findsOneWidget);
     expect(ProjectStore.instance.projects, isEmpty);
     expect(await t.runAsync(() => ProjectStore.instance.root.list().toList()), isEmpty);
+  });
+
+  testWidgets('when the optional video fails, the audio is kept and the user is told', (t) async {
+    SettingsStore.instance.downloadVideoByDefault = true;
+    await t.pumpWidget(MaterialApp(home: ImportScreen(
+        link: 'https://youtu.be/BaW_jenozKc', editLink: true, downloader: Downloads()..videoFails = true)));
+    await t.tap(find.text('Import'));
+    for (var i = 0; i < 30 && ProjectStore.instance.projects.isEmpty; i++) {
+      await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await t.pump();
+    }
+    await t.pumpAndSettle();
+    expect(find.byType(ChooseScreen), findsOneWidget);
+    final project = ProjectStore.instance.projects.single;
+    expect(project.videoPath, isNull);
+    expect(File(project.audioPath).existsSync(), isTrue);
+    expect(find.textContaining('The audio was imported, but the video could not be downloaded'), findsOneWidget);
+    await t.pump(const Duration(seconds: 10));
+  });
+
+  testWidgets('a shared file is copied into its own project', (t) async {
+    final shared = File(p.join(dir.path, 'shared recording.m4a'));
+    final bytes = List<int>.generate(200000, (i) => i % 256);
+    shared.writeAsBytesSync(bytes); // Real file I/O can't be awaited in fake time.
+    await t.pumpWidget(MaterialApp(home: ImportScreen(filePath: shared.path)));
+    for (var i = 0; i < 300 && ProjectStore.instance.projects.isEmpty; i++) {
+      await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await t.pump(const Duration(milliseconds: 20));
+    }
+    await t.pump(const Duration(milliseconds: 500));
+    expect(find.byType(ChooseScreen), findsOneWidget);
+    final project = ProjectStore.instance.projects.single;
+    expect(project.title, 'shared recording');
+    expect(project.audioPath, isNot(shared.path));
+    expect(ProjectStore.instance.ownsFile(project, project.audioPath), isTrue);
+    expect(File(project.audioPath).readAsBytesSync(), bytes);
+    expect(shared.readAsBytesSync(), bytes, reason: 'the original is left alone');
   });
 }

@@ -23,6 +23,10 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
 
+  /// An import screen is open: something shared meanwhile mustn't start a
+  /// second one on top of it.
+  bool _importing = false;
+
   @override
   void initState() {
     super.initState();
@@ -47,20 +51,36 @@ class _HomeScreenState extends State<HomeScreen> {
     final f = files.first;
     if (f.type == SharedMediaType.text || f.type == SharedMediaType.url) {
       final text = '${f.path} ${f.message ?? ''}';
-      if (YouTubeDownloader.parseId(text) != null) _open(ImportScreen(link: text));
+      if (YouTubeDownloader.parseUrlId(text) != null) _openImport(ImportScreen(link: text));
     } else if (File(f.path).existsSync()) {
-      _open(ImportScreen(filePath: f.path));
+      _openImport(ImportScreen(filePath: f.path));
     }
   }
 
   Future<void> _open(Widget screen) =>
       Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => screen));
 
+  /// Opens one import at a time.
+  Future<void> _openImport(ImportScreen screen) async {
+    if (_importing) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Finish or cancel the current import first, then share it again.')));
+      return;
+    }
+    _importing = true;
+    try {
+      await _open(screen);
+    } finally {
+      _importing = false;
+    }
+  }
+
   Future<void> _newFromLink() async {
     final clip = await Clipboard.getData(Clipboard.kTextPlain);
     final text = clip?.text ?? '';
     if (!mounted) return;
-    await _open(ImportScreen(link: YouTubeDownloader.parseId(text) != null ? text.trim() : null, editLink: true));
+    // Only a real link is pasted in: not any 11-letter word on the clipboard.
+    await _openImport(ImportScreen(link: YouTubeDownloader.parseUrlId(text) != null ? text.trim() : null, editLink: true));
   }
 
   Future<void> _delete(Project p) async {
@@ -96,7 +116,7 @@ class _HomeScreenState extends State<HomeScreen> {
         listenable: ProjectStore.instance,
         builder: (context, _) {
           final projects = ProjectStore.instance.projects;
-          if (projects.isEmpty) return _Empty(onLink: _newFromLink, onFile: () => _open(const ImportScreen(pickFile: true)));
+          if (projects.isEmpty) return _Empty(onLink: _newFromLink, onFile: () => _openImport(const ImportScreen(pickFile: true)));
           return ListView.separated(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
             itemCount: projects.length,
@@ -117,7 +137,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   title: Text(p.title, maxLines: 2, overflow: TextOverflow.ellipsis),
                   subtitle: Text(
                     p.keepOriginal
-                        ? 'Original recording · ${formatLength(p.duration)} · ${_ago(p.updated)}'
+                        ? ['Original recording', if (p.duration > 0) formatLength(p.duration), _ago(p.updated)].join(' · ')
                         : p.reverbOnly
                         ? 'Masjid reverb · ${formatLength(p.duration)} · ${_ago(p.updated)}'
                         : '${p.segments.length} part${p.segments.length == 1 ? '' : 's'}'
@@ -139,7 +159,7 @@ class _HomeScreenState extends State<HomeScreen> {
         listenable: ProjectStore.instance,
         builder: (context, _) => ProjectStore.instance.projects.isEmpty
             ? const SizedBox.shrink()
-            : _NewButtons(onLink: _newFromLink, onFile: () => _open(const ImportScreen(pickFile: true))),
+            : _NewButtons(onLink: _newFromLink, onFile: () => _openImport(const ImportScreen(pickFile: true))),
       ),
     );
   }

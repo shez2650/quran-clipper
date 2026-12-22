@@ -44,10 +44,10 @@ class _HeldRunner extends FfmpegRunner {
   Future<MediaInfo> probe(String path) async => const MediaInfo(duration: 1, hasAudio: true, hasVideo: false);
 }
 
-Project sample({double duration = 600, List<Segment>? segments, bool reverbOnly = false}) => Project(
+Project sample({double duration = 600, List<Segment>? segments, bool reverbOnly = false, String? audioPath}) => Project(
       id: 'p',
       title: 'Surah Ar-Rahman',
-      audioPath: '/nowhere/source.mp3',
+      audioPath: audioPath ?? '/nowhere/source.mp3',
       duration: duration,
       segments: segments,
       reverbOnly: reverbOnly,
@@ -298,7 +298,9 @@ void main() {
       FfmpegRunner.instance = held;
       addTearDown(() => FfmpegRunner.instance = before);
 
-      await show(t, ExportScreen(project: sample(segments: [Segment(id: 'a', start: 1, end: 2)])));
+      // The export checks the recording is there before starting ffmpeg.
+      final source = File('${dir.path}/source.mp3')..writeAsStringSync('sound');
+      await show(t, ExportScreen(project: sample(segments: [Segment(id: 'a', start: 1, end: 2)], audioPath: source.path)));
       await t.tap(find.text('Export MP3'));
       await reachFfmpeg(t, held);
       expect(find.byType(StallHint), findsNothing);
@@ -314,6 +316,8 @@ void main() {
       held.finish.completeError(CancelledException());
       await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
       await t.pump(const Duration(seconds: 1));
+      // Cancelling is said plainly, instead of the card just disappearing.
+      expect(find.text('Export cancelled. Nothing was saved.'), findsOneWidget);
     });
 
     testWidgets('stays quiet when an export gets going straight away', (t) async {
@@ -322,7 +326,9 @@ void main() {
       FfmpegRunner.instance = held;
       addTearDown(() => FfmpegRunner.instance = before);
 
-      await show(t, ExportScreen(project: sample(segments: [Segment(id: 'a', start: 1, end: 2)])));
+      // The export checks the recording is there before starting ffmpeg.
+      final source = File('${dir.path}/source.mp3')..writeAsStringSync('sound');
+      await show(t, ExportScreen(project: sample(segments: [Segment(id: 'a', start: 1, end: 2)], audioPath: source.path)));
       await t.tap(find.text('Export MP3'));
       await reachFfmpeg(t, held);
       held.progress!(0.5);

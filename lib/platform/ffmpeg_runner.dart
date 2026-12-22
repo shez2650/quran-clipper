@@ -8,6 +8,7 @@ import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 
 import '../core/cancellation.dart';
+import '../core/render.dart' show filterScriptOptionClassic, filterScriptOptionModern;
 export '../core/cancellation.dart';
 
 class MediaInfo {
@@ -35,14 +36,27 @@ class FfmpegException implements Exception {
 /// How long a cancelled ffmpeg job gets to stop before it's given up on.
 const cancelGiveUpAfter = Duration(seconds: 3);
 
+/// A cancelled ffmpeg job that didn't stop in time and was given up on. It
+/// may still be running, and may still write its output until [stopped]
+/// completes. Whoever owns that output cleans it up then: the runner never
+/// deletes files, so a late finish can't remove a later export's file.
+class FfmpegAbandoned extends CancelledException {
+  FfmpegAbandoned(this.stopped);
+  final Future<void> stopped;
+}
+
 abstract class FfmpegRunner {
   /// Swapped for [ProcessFfmpegRunner] in tests.
   static FfmpegRunner instance = KitFfmpegRunner();
 
   /// Runs ffmpeg. [onProgress] gets seconds of output written so far.
+  /// Throws [CancelledException] (or [FfmpegAbandoned]) when [cancel] is used.
   Future<void> run(List<String> args, {void Function(double seconds)? onProgress, CancelHandle? cancel});
 
   Future<MediaInfo> probe(String path);
+
+  /// The option that reads a filter graph from a file on this ffmpeg.
+  String get filterScriptOption => filterScriptOptionClassic;
 }
 
 /// FFmpegKit plugin: the same ffmpeg build on Android, macOS and Windows.
@@ -62,40 +76,66 @@ class KitFfmpegRunner extends FfmpegRunner {
     await _configure();
     if (cancel?.cancelled ?? false) throw CancelledException();
     final done = Completer<void>();
+    final stopped = Completer<void>();
+    var abandoned = false;
+    void finish([Object? error]) {
+      if (done.isCompleted) return;
+      if (error == null) {
+        done.complete();
+      } else {
+        done.completeError(error);
+      }
+    }
+
     final session = await FFmpegKit.executeWithArgumentsAsync(
       args,
       (session) async {
-        if (done.isCompleted) {
-          // It was given up on, and has only now stopped. Don't leave its output.
-          try {
-            await File(args.last).delete();
-          } catch (_) {}
-          return;
-        }
-        final code = await session.getReturnCode();
-        if (ReturnCode.isSuccess(code)) {
-          done.complete();
-        } else if (ReturnCode.isCancel(code) || (cancel?.cancelled ?? false)) {
-          done.completeError(CancelledException());
-        } else {
-          final log = await session.getAllLogsAsString() ?? '';
-          done.completeError(FfmpegException('ffmpeg failed (code ${code?.getValue()})', log));
+        try {
+          // Given up on, and has only now stopped: nothing is waiting for it.
+          if (abandoned) return;
+          final code = await session.getReturnCode();
+          if (ReturnCode.isSuccess(code)) {
+            finish();
+          } else if (ReturnCode.isCancel(code) || (cancel?.cancelled ?? false)) {
+            finish(CancelledException());
+          } else {
+            final log = await session.getAllLogsAsString() ?? '';
+            finish(FfmpegException('ffmpeg failed (code ${code?.getValue()})', log));
+          }
+        } catch (e) {
+          finish(e);
+        } finally {
+          if (!stopped.isCompleted) stopped.complete();
         }
       },
       null,
-      onProgress == null ? null : (stats) => onProgress(stats.getTime() / 1000.0),
+      onProgress == null ? null : (stats) => done.isCompleted ? null : onProgress(stats.getTime() / 1000.0),
     );
-    if (cancel != null) {
-      cancel.onCancel = () {
-        FFmpegKit.cancel(session.getSessionId());
-        // FFmpeg can't stop while the system is holding up a file it's opening,
-        // for instance behind a macOS privacy prompt. Don't make the user wait.
-        Timer(cancelGiveUpAfter, () {
-          if (!done.isCompleted) done.completeError(CancelledException());
-        });
-      };
+    Timer? giveUp;
+    void stop() {
+      if (done.isCompleted) return;
+      FFmpegKit.cancel(session.getSessionId());
+      // FFmpeg can't stop while the system is holding up a file it's opening,
+      // for instance behind a macOS privacy prompt. Don't make the user wait.
+      giveUp ??= Timer(cancelGiveUpAfter, () {
+        if (done.isCompleted) return;
+        abandoned = true;
+        finish(FfmpegAbandoned(stopped.future));
+      });
     }
-    return done.future;
+
+    final FutureOr<void> Function() handler = stop;
+    if (cancel != null) {
+      cancel.onCancel = handler;
+      // Cancelled while the session was starting.
+      if (cancel.cancelled) stop();
+    }
+    try {
+      return await done.future;
+    } finally {
+      giveUp?.cancel();
+      if (cancel != null && identical(cancel.onCancel, handler)) cancel.onCancel = null;
+    }
   }
 
   @override
@@ -127,21 +167,57 @@ class ProcessFfmpegRunner extends FfmpegRunner {
   final String ffmpeg;
   final String ffprobe;
 
+  String? _scriptOption;
+
+  /// FFmpeg 8 removed `-filter_complex_script` in favour of `-/filter_complex`.
+  @override
+  String get filterScriptOption => _scriptOption ??= () {
+        try {
+          final out = Process.runSync(ffmpeg, ['-hide_banner', '-version']).stdout as String;
+          final major = int.tryParse(RegExp(r'version n?(\d+)').firstMatch(out)?.group(1) ?? '') ?? 0;
+          return major >= 8 ? filterScriptOptionModern : filterScriptOptionClassic;
+        } catch (_) {
+          return filterScriptOptionClassic;
+        }
+      }();
+
   @override
   Future<void> run(List<String> args, {void Function(double seconds)? onProgress, CancelHandle? cancel}) async {
+    if (cancel?.cancelled ?? false) throw CancelledException();
     final p = await Process.start(ffmpeg, ['-progress', 'pipe:1', '-nostats', ...args]);
-    if (cancel != null) cancel.onCancel = () => p.kill();
     final err = StringBuffer();
-    p.stderr.transform(utf8.decoder).listen(err.write);
-    p.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((line) {
+    final errDone = p.stderr.transform(const Utf8Decoder(allowMalformed: true)).forEach(err.write);
+    final outDone = p.stdout
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .forEach((line) {
       if (line.startsWith('out_time_us=') && onProgress != null) {
         final us = int.tryParse(line.substring(12));
         if (us != null) onProgress(us / 1e6);
       }
     });
-    final code = await p.exitCode;
-    if (cancel?.cancelled ?? false) throw CancelledException();
-    if (code != 0) throw FfmpegException('ffmpeg failed (code $code)', err.toString());
+    Timer? escalate;
+    void stop() {
+      p.kill();
+      // ffmpeg finishes writing on SIGTERM; if it's stuck, stop it outright.
+      if (!Platform.isWindows) escalate ??= Timer(const Duration(seconds: 2), () => p.kill(ProcessSignal.sigkill));
+    }
+
+    final FutureOr<void> Function() handler = stop;
+    if (cancel != null) {
+      cancel.onCancel = handler;
+      if (cancel.cancelled) stop();
+    }
+    try {
+      final code = await p.exitCode;
+      // Read the rest of the log, but don't wait on pipes held open elsewhere.
+      await Future.wait([outDone, errDone]).timeout(const Duration(seconds: 5), onTimeout: () => const []);
+      if (cancel?.cancelled ?? false) throw CancelledException();
+      if (code != 0) throw FfmpegException('ffmpeg failed (code $code)', err.toString());
+    } finally {
+      escalate?.cancel();
+      if (cancel != null && identical(cancel.onCancel, handler)) cancel.onCancel = null;
+    }
   }
 
   @override

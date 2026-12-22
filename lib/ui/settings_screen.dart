@@ -1,7 +1,9 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../services/diagnostics.dart';
 import '../services/storage.dart';
 import '../services/youtube_service.dart';
 
@@ -19,21 +21,52 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final _secret = TextEditingController(text: settings.googleClientSecret);
   bool _busy = false;
   String? _message;
+  bool _checking = false;
+  DiagnosticLines? _check;
+
+  @override
+  void dispose() {
+    _id.dispose();
+    _secret.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runCheck() async {
+    setState(() {
+      _checking = true;
+      _check = null;
+    });
+    final lines = await checkDownloader(projectsFolder: ProjectStore.instance.root.path);
+    if (!mounted) return;
+    setState(() {
+      _checking = false;
+      _check = lines;
+    });
+  }
+
+  Future<void> _copyDiagnostics() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final report = await diagnosticsReport(downloader: _check ?? await checkDownloader(
+        projectsFolder: ProjectStore.instance.root.path));
+    await Clipboard.setData(ClipboardData(text: report));
+    messenger.showSnackBar(const SnackBar(content: Text('Diagnostics copied. They contain no sign-in details.')));
+  }
 
   Future<void> _importJson() async {
     final f = await FilePicker.pickFile(
       dialogTitle: 'Choose the client_secret….json file',
       type: FileType.any,
     );
-    if (f == null) return;
+    if (f == null || !mounted) return;
     try {
       final text = await f.xFile.readAsString();
+      if (!mounted) return;
       final (id, secret) = YouTubeService.parseClientSecretJson(text);
       _id.text = id;
       _secret.text = secret;
       _saveClient();
     } catch (e) {
-      setState(() => _message = 'Could not read that file: $e');
+      if (mounted) setState(() => _message = 'Could not read that file: $e');
     }
   }
 
@@ -51,9 +84,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
     try {
       await yt.signIn();
-      setState(() => _message = 'Signed in${yt.channelTitle != null ? ' as ${yt.channelTitle}' : ''}.');
+      if (mounted) setState(() => _message = 'Signed in${yt.channelTitle != null ? ' as ${yt.channelTitle}' : ''}.');
     } catch (e) {
-      setState(() => _message = e.toString());
+      if (mounted) setState(() => _message = e.toString());
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -125,7 +158,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             OutlinedButton(
                               onPressed: () async {
                                 await yt.signOut();
-                                setState(() {});
+                                if (mounted) setState(() {});
                               },
                               child: const Text('Sign out'),
                             ),
@@ -201,6 +234,62 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ] else
                 Text('Exports: use Save or Share after exporting.', style: t.textTheme.bodySmall),
+              const Divider(height: 32),
+              Text('Diagnostics & downloader test', style: t.textTheme.titleMedium?.copyWith(color: t.colorScheme.primary)),
+              const SizedBox(height: 8),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Quran Clipper $appVersion · ${Theme.of(context).platform.name}', style: t.textTheme.bodyMedium),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Checks the YouTube downloader bundled with the app, without downloading anything.',
+                        style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+                      ),
+                      if (_checking) ...[const SizedBox(height: 12), const LinearProgressIndicator()],
+                      if (_check != null) ...[
+                        const SizedBox(height: 12),
+                        for (final (label, value) in _check!)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: SelectableText('$label: $value', style: t.textTheme.bodySmall),
+                          ),
+                      ],
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _checking ? null : _runCheck,
+                            icon: const Icon(Icons.health_and_safety_outlined),
+                            label: const Text('Test downloader'),
+                          ),
+                          TextButton.icon(
+                            onPressed: _checking ? null : _copyDiagnostics,
+                            icon: const Icon(Icons.copy),
+                            label: const Text('Copy diagnostics'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                onPressed: () => showLicensePage(
+                  context: context,
+                  applicationName: 'Quran Clipper',
+                  applicationVersion: appVersion,
+                  applicationLegalese: 'Free software under the GNU General Public License, version 3 or later.',
+                ),
+                icon: const Icon(Icons.description_outlined),
+                label: const Text('Open source licenses'),
+              ),
             ],
           ),
         ),
