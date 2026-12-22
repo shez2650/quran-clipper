@@ -21,6 +21,9 @@ class _FakeYouTube extends YouTubeService {
   String? sentPrivacy;
   bool? sentMadeForKids;
   final uploadDone = Completer<UploadResult>();
+  final addedVideos = <String>[];
+  String channel = 'My channel';
+  Object? channelError;
   Completer<void>? playlistStep;
   Object? playlistError;
 
@@ -31,7 +34,10 @@ class _FakeYouTube extends YouTubeService {
   bool get isSignedIn => signedIn;
 
   @override
-  Future<String?> loadChannel() async => channelTitle = 'My channel';
+  Future<String?> loadChannel() async {
+    if (channelError case final e?) throw e;
+    return channelTitle = channel;
+  }
 
   @override
   Future<List<PlaylistRef>> playlists() async => const [PlaylistRef('PL1', 'Recitations', 'private')];
@@ -57,6 +63,7 @@ class _FakeYouTube extends YouTubeService {
   @override
   Future<void> addToPlaylist(String videoId, String playlistId) async {
     playlistAdds++;
+    addedVideos.add(videoId);
     await playlistStep?.future;
     final e = playlistError;
     if (e != null) throw e;
@@ -69,7 +76,10 @@ class _FakeYouTube extends YouTubeService {
   }
 
   @override
-  Future<void> signOut() async => signedIn = false;
+  Future<void> signOut() async {
+    signedIn = false;
+    channelTitle = null;
+  }
 }
 
 void main() {
@@ -80,9 +90,9 @@ void main() {
     await SettingsStore.init(secrets: PrefsSecretStore(await SharedPreferences.getInstance()));
   });
 
-  Future<void> open(WidgetTester t) async {
+  Future<void> open(WidgetTester t, {Object? channelError}) async {
     // Made inside the test, so its futures complete in the test's own time.
-    yt = _FakeYouTube();
+    yt = _FakeYouTube()..channelError = channelError;
     t.view.physicalSize = const Size(900, 1800);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
@@ -167,6 +177,7 @@ void main() {
     expect(find.textContaining('could not be added to the playlist'), findsNothing);
     expect(yt.uploads, 1);
     expect(yt.playlistAdds, 1);
+    expect(yt.addedVideos, ['vid123']);
   });
 
   testWidgets('when the sign-in expired at the playlist step, signs in again and adds the same video', (t) async {
@@ -187,6 +198,7 @@ void main() {
     await t.pumpAndSettle();
     expect(yt.signIns, 1);
     expect(yt.playlistAdds, 1);
+    expect(yt.addedVideos, ['vid123']);
     expect(yt.uploads, 1, reason: 'never uploaded twice');
     expect(find.textContaining('could not be added to the playlist'), findsNothing);
     expect(find.text('Open on YouTube'), findsOneWidget);
@@ -264,6 +276,37 @@ void main() {
       await t.pump();
       expect(find.text(prompt), findsOneWidget);
       expect(yt.uploads, 0);
+    });
+
+    testWidgets('is not decided by changing channel', (t) async {
+      await open(t);
+      await t.tap(find.text('Sign out'));
+      await t.pumpAndSettle();
+      yt.channel = 'Another channel';
+      await t.tap(find.text('Sign in with Google'));
+      await t.pumpAndSettle();
+      expect(find.text('Another channel'), findsOneWidget);
+      await t.tap(find.text('Upload'));
+      await t.pump();
+      expect(find.text(prompt), findsOneWidget);
+      expect(yt.uploads, 0);
+    });
+
+    testWidgets('nothing is uploaded to a channel that is not shown', (t) async {
+      await open(t, channelError: Exception('offline'));
+      expect(find.text('Your channel could not be loaded'), findsOneWidget);
+      expect(find.textContaining('offline'), findsOneWidget);
+      await answerAndUpload(t);
+      await t.pump();
+      expect(yt.uploads, 0);
+      yt.channelError = null;
+      await t.tap(find.text('Retry'));
+      await t.pumpAndSettle();
+      expect(find.text('My channel'), findsOneWidget);
+      await t.tap(find.text('Upload'));
+      await t.pump();
+      expect(yt.uploads, 1);
+      expect(yt.sentMadeForKids, isFalse);
     });
 
     for (final madeForKids in [true, false]) {

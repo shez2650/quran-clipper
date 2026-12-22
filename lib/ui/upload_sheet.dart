@@ -319,7 +319,7 @@ class _UploadSheetState extends State<UploadSheet> {
         children: [
           Expanded(
             child: _playlists == null
-                ? const LinearProgressIndicator()
+                ? (_busy ? const LinearProgressIndicator() : const Text('Your playlists could not be loaded'))
                 : DropdownButtonFormField<String?>(
                     initialValue: _playlistId,
                     isExpanded: true,
@@ -338,16 +338,22 @@ class _UploadSheetState extends State<UploadSheet> {
       const SizedBox(height: 20),
       Text('Check before uploading', style: t.textTheme.titleMedium),
       const SizedBox(height: 4),
-      if (yt.channelTitle != null)
-        Row(children: [
-          const Icon(Icons.account_circle_outlined, size: 20),
-          const SizedBox(width: 6),
-          Expanded(child: Text(yt.channelTitle!, style: t.textTheme.bodyMedium)),
-          TextButton(
-            onPressed: _busy ? null : _signOut,
-            child: const Text('Sign out'),
+      Row(children: [
+        const Icon(Icons.account_circle_outlined, size: 20),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            yt.channelTitle ?? (_busy ? 'Loading your channel…' : 'Your channel could not be loaded'),
+            style: t.textTheme.bodyMedium,
           ),
-        ]),
+        ),
+        if (!_busy && (yt.channelTitle == null || _playlists == null))
+          TextButton(onPressed: _loadAccount, child: const Text('Retry')),
+        TextButton(
+          onPressed: _busy ? null : _signOut,
+          child: const Text('Sign out'),
+        ),
+      ]),
       const SizedBox(height: 12),
       DropdownButtonFormField<String>(
         initialValue: _privacy,
@@ -376,7 +382,7 @@ class _UploadSheetState extends State<UploadSheet> {
         LinearProgressIndicator(value: _progress, minHeight: 6, borderRadius: BorderRadius.circular(3)),
       ] else
         FilledButton.icon(
-          onPressed: _busy ? null : _upload,
+          onPressed: _busy || yt.channelTitle == null ? null : _upload,
           icon: const Icon(Icons.cloud_upload_outlined),
           label: const Text('Upload'),
           style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(50)),
