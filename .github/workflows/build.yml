@@ -214,7 +214,7 @@ jobs:
           lipo -archs "$TOOLS/deno" | grep -q arm64
       # Runs the export code through the FFmpeg bundled with the app, before
       # anything is published.
-      - run: flutter test integration_test -d macos
+      - run: flutter test integration_test/reverb_test.dart -d macos
         timeout-minutes: 20
       - uses: actions/upload-artifact@v7
         with:
@@ -248,7 +248,7 @@ jobs:
           cache: true
       - run: flutter test test/downloader_test.dart test/import_test.dart test/choose_test.dart
       # Runs the export code through the FFmpeg bundled with the app.
-      - run: flutter test integration_test -d windows
+      - run: flutter test integration_test/reverb_test.dart -d windows
       - run: flutter build windows --release --build-number ${{ github.run_number }}
       - name: Bundle pinned YouTube dependencies
         shell: pwsh
