@@ -9,7 +9,7 @@ import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../core/cancellation.dart';
-import '../core/render.dart' show filterScriptOptionClassic, filterScriptOptionModern;
+import '../core/render.dart' show filterScriptOptionClassic, filterScriptOptionModern, readsExactlyFromSeek;
 export '../core/cancellation.dart';
 
 class MediaInfo {
@@ -19,6 +19,7 @@ class MediaInfo {
     required this.hasVideo,
     this.videoDuration,
     this.videoHeight,
+    this.seeksExactly = false,
   });
   final double duration;
   final bool hasAudio;
@@ -27,6 +28,10 @@ class MediaInfo {
   /// Length and height of the picture (not cover art), when known.
   final double? videoDuration;
   final int? videoHeight;
+
+  /// Whether a part of the sound can be read from a seek point without
+  /// changing a sample (see [readsExactlyFromSeek]).
+  final bool seeksExactly;
 }
 
 /// Asks [cancel] to stop an FFmpegKit session without letting a failure to
@@ -177,12 +182,20 @@ class KitFfmpegRunner extends FfmpegRunner {
       final disposition = s.getProperty('disposition');
       return !(disposition is Map && disposition['attached_pic'] == 1);
     }).firstOrNull;
+    final sound = streams.where((s) => s.getType() == 'audio').firstOrNull;
     return MediaInfo(
       duration: double.tryParse(info.getDuration() ?? '') ?? 0,
-      hasAudio: streams.any((s) => s.getType() == 'audio'),
+      hasAudio: sound != null,
       hasVideo: picture != null,
       videoDuration: picture == null ? null : double.tryParse('${picture.getProperty('duration')}'),
       videoHeight: picture?.getHeight(),
+      seeksExactly: readsExactlyFromSeek(
+        format: info.getFormat(),
+        codec: sound?.getCodec(),
+        timeBase: sound?.getTimeBase(),
+        sampleRate: int.tryParse(sound?.getSampleRate() ?? ''),
+        hasPicture: picture != null,
+      ),
     );
   }
 }
@@ -250,7 +263,7 @@ class ProcessFfmpegRunner extends FfmpegRunner {
   Future<MediaInfo> probe(String path) async {
     final r = await Process.run(ffprobe, [
       '-v', 'error', '-show_entries',
-      'format=duration:stream=codec_type,duration,height:stream_disposition=attached_pic', '-of', 'json', path,
+      'format=duration,format_name:stream=codec_type,codec_name,time_base,sample_rate,duration,height:stream_disposition=attached_pic', '-of', 'json', path,
     ]);
     if (r.exitCode != 0) throw FfmpegException('Could not read this file.', r.stderr as String);
     final j = jsonDecode(r.stdout as String) as Map<String, dynamic>;
@@ -258,12 +271,20 @@ class ProcessFfmpegRunner extends FfmpegRunner {
     final picture = streams
         .where((s) => s['codec_type'] == 'video' && (s['disposition'] as Map?)?['attached_pic'] != 1)
         .firstOrNull;
+    final sound = streams.where((s) => s['codec_type'] == 'audio').firstOrNull;
     return MediaInfo(
       duration: double.tryParse(((j['format'] as Map?)?['duration'] ?? '').toString()) ?? 0,
-      hasAudio: streams.any((s) => s['codec_type'] == 'audio'),
+      hasAudio: sound != null,
       hasVideo: picture != null,
       videoDuration: picture == null ? null : double.tryParse('${picture['duration']}'),
       videoHeight: (picture?['height'] as num?)?.toInt(),
+      seeksExactly: readsExactlyFromSeek(
+        format: (j['format'] as Map?)?['format_name'] as String?,
+        codec: sound?['codec_name'] as String?,
+        timeBase: sound?['time_base'] as String?,
+        sampleRate: int.tryParse('${sound?['sample_rate']}'),
+        hasPicture: picture != null,
+      ),
     );
   }
 }

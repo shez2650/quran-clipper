@@ -634,6 +634,202 @@ void main() {
       expect(peak, greaterThan(-30));
     });
 
+    group('late cut', () {
+      // Two minutes of a rising tone, noise and a click every half second.
+      late String wav;
+      const rate = 48000;
+
+      Future<String> make(String name, List<String> args) async {
+        final out = '${dir.path}/$name';
+        await run(['-y', '-v', 'error', '-i', wav, ...args, out]);
+        return out;
+      }
+
+      setUpAll(() async {
+        wav = '${dir.path}/late.wav';
+        await run([
+          '-y', '-f', 'lavfi', '-i',
+          "aevalsrc='0.2*sin(2*PI*(200+t*3)*t)+0.02*(random(0)*2-1)+0.6*lt(mod(t,0.5),0.001)':s=44100:d=120",
+          '-c:a', 'pcm_s16le', wav,
+        ]);
+      });
+
+      /// The cut as stereo 16-bit samples, left channel only.
+      Future<List<int>> cut(String input, double start, double end, {bool? seek}) async {
+        final out = '${dir.path}/late_cut.wav';
+        final raw = '$out.raw';
+        await run(buildAudioArgs(
+            input: input, segments: segs([[start, end]]), settings: ExportSettings(format: AudioFormat.wav), output: out, seekEachPart: seek));
+        await run(['-y', '-i', out, '-f', 's16le', raw]);
+        final bytes = File(raw).readAsBytesSync();
+        final all = bytes.buffer.asInt16List(0, bytes.length ~/ 2);
+        return [for (var i = 0; i < all.length; i += 2) all[i]];
+      }
+
+      /// Where clicks are, in seconds from the start of the cut.
+      List<double> clicks(List<int> samples) {
+        final out = <double>[];
+        for (var i = 0; i < samples.length; i++) {
+          if (samples[i].abs() > 0.45 * 32768 && (out.isEmpty || i / rate - out.last > 0.1)) out.add(i / rate);
+        }
+        return out;
+      }
+
+      Future<void> same(String input, double start, double end) async {
+        expect(seeksToLateCut(input, segs([[start, end]])), isTrue);
+        final seeked = await cut(input, start, end);
+        final whole = await cut(input, start, end, seek: false);
+        expect(whole, isNotEmpty);
+        expect(seeked.length, whole.length, reason: 'length of $start-$end');
+        var worst = 0;
+        for (var i = 0; i < whole.length; i++) {
+          worst = max(worst, (seeked[i] - whole[i]).abs());
+        }
+        expect(worst, lessThanOrEqualTo(1), reason: 'samples of $start-$end');
+      }
+
+      // AAC decoders fill in noise at random (PNS), starting from a different
+      // point after a seek. Off here, so everything else can be compared
+      // sample for sample; the noise has a test of its own below.
+      const aac = ['-c:a', 'aac', '-b:a', '128k', '-aac_pns', '0'];
+      final sources = <String, List<String>>{
+        'aac.m4a': aac,
+        'he_rate.m4a': ['-ar', '22050', ...aac],
+        'opus.m4a': ['-c:a', 'libopus', '-f', 'mp4'],
+        'cbr.mp3': ['-c:a', 'libmp3lame', '-b:a', '128k'],
+        'vbr.mp3': ['-c:a', 'libmp3lame', '-q:a', '4'],
+        'no_index.mp3': ['-c:a', 'libmp3lame', '-q:a', '4', '-write_xing', '0'],
+        'pcm.wav': ['-c:a', 'pcm_s16le'],
+        'flac.flac': ['-c:a', 'flac'],
+        'fragmented.m4a': [...aac, '-movflags', '+frag_keyframe+empty_moov', '-frag_duration', '2000000'],
+        // Sound that starts 7.3 s into the file's own clock, and has a hole.
+        'offset.m4a': ['-af', 'asetpts=PTS+7.3/TB', ...aac, '-avoid_negative_ts', 'disabled'],
+        'gap.m4a': ['-af', "aselect='not(between(t,40,72))'", ...aac],
+      };
+      for (final MapEntry(key: name, value: args) in sources.entries) {
+        test('$name is the same as reading from the start', () async {
+          final f = await make(name, args);
+          expect((await ProcessFfmpegRunner().probe(f)).seeksExactly, isTrue);
+          // Edges just before clicks, off the millisecond, and past the end.
+          await same(f, 89.99, 92.51);
+          await same(f, 100.1234567, 103.7654321);
+          await same(f, 117.5, 120.4);
+          if (name == 'gap.m4a') await same(f, 60, 75);
+        });
+      }
+
+      test('cover art does not get in the way', () async {
+        final cover = '${dir.path}/cover.jpg';
+        await run(['-y', '-f', 'lavfi', '-i', 'color=red:s=320x320', '-frames:v', '1', cover]);
+        for (final name in ['aac.m4a', 'cbr.mp3']) {
+          final f = '${dir.path}/cover_$name';
+          await run(['-y', '-i', wav, '-i', cover, '-map', '0', '-map', '1', '-c:v', 'copy',
+              '-disposition:v', 'attached_pic', ...sources[name]!, f]);
+          expect((await ProcessFfmpegRunner().probe(f)).seeksExactly, isTrue, reason: name);
+          await same(f, 100.1234567, 103.7654321);
+        }
+      });
+
+      test('AAC noise differs, but nothing moves', () async {
+        final f = await make('noise.m4a', ['-c:a', 'aac', '-b:a', '128k', '-aac_pns', '1']);
+        final seeked = await cut(f, 100.1234567, 103.7654321);
+        final whole = await cut(f, 100.1234567, 103.7654321, seek: false);
+        expect(seeked.length, whole.length);
+        double apart(int lag) {
+          var sum = 0.0;
+          for (var i = 4; i < whole.length - 4; i++) {
+            sum += pow(seeked[i + lag] - whole[i], 2);
+          }
+          return sqrt(sum / whole.length);
+        }
+
+        expect(apart(0), lessThan(100));
+        for (final lag in [-2, -1, 1, 2]) {
+          expect(apart(lag), greaterThan(5 * apart(0)), reason: 'moved by $lag');
+        }
+      });
+
+      test('known clicks land where they should', () async {
+        for (final name in ['aac.m4a', 'cbr.mp3', 'pcm.wav', 'opus.m4a']) {
+          final f = await make('clicks_$name', sources[name]!);
+          Future<void> check(double start, double end, {required double first, required int count, double? length}) async {
+            final samples = await cut(f, start, end);
+            expect(samples.length / rate, closeTo(length ?? end - start, 0.0001), reason: '$name $start-$end');
+            final at = clicks(samples);
+            expect(at, hasLength(count), reason: '$name $start-$end');
+            for (var i = 0; i < count; i++) {
+              expect(at[i], closeTo(first + i * 0.5, 0.001), reason: '$name $start-$end');
+            }
+          }
+
+          // Clicks 20 ms inside both edges are kept (de-click fades cover the
+          // first and last 10 ms); 20 ms outside, they are left out.
+          await check(89.98, 92.52, first: 0.02, count: 6);
+          await check(90.02, 92.48, first: 0.48, count: 4);
+          // Up to the very end of the file. Opus pads its last packet.
+          if (name != 'opus.m4a') await check(117.48, 120, first: 0.02, count: 6 - 1);
+        }
+        // offset.m4a has a non-zero start time and a 1024-sample AAC priming
+        // shift on both paths; verify seeked clicks match reading from start.
+        final offset = await make('clicks_offset.m4a', sources['offset.m4a']!);
+        for (final (start, end) in [(89.98, 92.52), (90.02, 92.48), (117.48, 120.0)]) {
+          final seeked = await cut(offset, start, end);
+          final linear = await cut(offset, start, end, seek: false);
+          expect(seeked.length, linear.length, reason: 'offset.m4a $start-$end');
+          final at = clicks(seeked);
+          final expected = clicks(linear);
+          expect(at, hasLength(expected.length), reason: 'offset.m4a $start-$end');
+          for (var i = 0; i < expected.length; i++) {
+            expect(at[i], closeTo(expected[i], 0.001), reason: 'offset.m4a $start-$end');
+          }
+        }
+      });
+
+      test('other sources are read from the start', () async {
+        final late = segs([[100, 104]]);
+        String joined(String input, List<Segment> p, {int? fps}) =>
+            buildAudioArgs(input: input, segments: p, settings: ExportSettings(), output: 'o.mp3', fps: fps).join(' ');
+        expect(joined('a.M4A', late), contains('-ss 99.000000 -t 5.500 -i a.M4A'));
+        for (final f in [
+          'a.webm', 'a.mkv', 'a.opus', 'a.ogg', 'a.ts', 'a.mp4', 'a.mov', 'a.aac',
+          'noext', 'm4a', '/tmp/a.m4a/bar', '/tmp/dir.wav/m4a',
+        ]) {
+          expect(joined(f, late), isNot(contains('-ss')), reason: f);
+        }
+        expect(joined('a.m4a', segs([[29.9, 40]])), isNot(contains('-ss')), reason: 'early');
+        expect(joined('a.m4a', segs([[100, 104], [110, 114]])), isNot(contains('-ss')), reason: 'several parts');
+        expect(joined('a.m4a', late, fps: videoFrameRate), isNot(contains('-ss')), reason: 'footage');
+      });
+
+      test('files that only look right are turned away by the probe', () async {
+        final probe = ProcessFfmpegRunner().probe;
+        // Real contents under a name that would be trusted.
+        final webm = await make('really_webm.m4a', ['-c:a', 'libopus', '-f', 'webm']);
+        expect((await probe(webm)).seeksExactly, isFalse);
+        final adts = await make('really_adts.m4a', ['-c:a', 'aac', '-f', 'adts']);
+        expect((await probe(adts)).seeksExactly, isFalse);
+        final adpcm = await make('adpcm.wav', ['-c:a', 'adpcm_ima_wav']);
+        expect((await probe(adpcm)).seeksExactly, isFalse);
+        final video = '${dir.path}/video.m4a';
+        await run(['-y', '-i', wav, '-f', 'lavfi', '-i', 'testsrc=s=64x64:r=5:d=5', '-c:a', 'aac',
+            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-f', 'mp4', video]);
+        expect((await probe(video)).seeksExactly, isFalse);
+      });
+
+      test('only clocks that count samples are exact', () {
+        bool exact(String? timeBase, [int? rate = 44100]) => readsExactlyFromSeek(
+            format: 'mov,mp4,m4a,3gp,3g2,mj2', codec: 'aac', timeBase: timeBase, sampleRate: rate, hasPicture: false);
+        expect(exact('1/44100'), isTrue);
+        expect(exact('1/22050'), isTrue, reason: 'HE-AAC');
+        expect(exact('1/1000'), isFalse);
+        expect(exact('1/1000', 48000), isFalse);
+        expect(exact('1/90000'), isFalse);
+        expect(exact(null), isFalse);
+        expect(exact('0/0'), isFalse);
+        expect(exact('1/44100', null), isFalse);
+      });
+    });
+
     final parts = segs([[1, 4], [10, 12], [20, 25]]);
 
     for (final join in JoinMode.values) {
