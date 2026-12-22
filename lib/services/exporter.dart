@@ -284,6 +284,39 @@ class Exporter {
     }
   }
 
+  /// Cuts and joins the sound into [output], [total] seconds long. A late cut
+  /// is read from a seek point where that's exact; when that turns out not to
+  /// work for this file, it's read from the start like any other.
+  Future<void> _renderAudio(Project project, List<Segment> segs, ExportSettings s, String output, Directory workDir,
+      {required double total, ReverbRig? reverb, int? fps, void Function(double)? onProgress}) async {
+    Future<void> render({required bool seek}) => _ffmpeg(
+          buildAudioArgs(input: project.audioPath, segments: segs, settings: s, output: output,
+              reverb: reverb, fps: fps, seekEachPart: seek ? null : false),
+          output,
+          workDir,
+          onProgress: onProgress,
+        );
+    if (!seeksToLateCut(project.audioPath, segs, fps: fps)) {
+      // Other cuts choose for themselves: parts out of order are read apart.
+      return render(seek: true);
+    }
+    var exact = false;
+    try {
+      exact = (await FfmpegRunner.instance.probe(project.audioPath)).seeksExactly;
+    } catch (_) {}
+    cancel.throwIfCancelled();
+    if (exact) {
+      try {
+        await render(seek: true);
+        // A damaged file can seek to the wrong place, and find less there.
+        if ((await FfmpegRunner.instance.probe(output)).duration >= total - 0.1) return;
+      } on FfmpegException catch (_) {}
+      cancel.throwIfCancelled();
+      await _discard([output]);
+    }
+    await render(seek: false);
+  }
+
   /// Height of the footage on disk, read once and then remembered.
   Future<int?> _footageHeight(Project project) async {
     final known = project.videoHeight;
@@ -497,13 +530,8 @@ class Exporter {
         ? _scratch(workDir, 'master', 'flac')
         : _scratch(outDir, 'staging', s.format.extension);
     final renderSettings = master ? (s.copy()..format = AudioFormat.flac) : s;
-    await _ffmpeg(
-      buildAudioArgs(input: project.audioPath, segments: segs, settings: renderSettings, output: rendered,
-          reverb: reverb, fps: fps),
-      rendered,
-      workDir,
-      onProgress: (sec) => step(wAudio, total > 0 ? sec / total : 0),
-    );
+    await _renderAudio(project, segs, renderSettings, rendered, workDir,
+        total: total, reverb: reverb, fps: fps, onProgress: (sec) => step(wAudio, total > 0 ? sec / total : 0));
     done += wAudio;
 
     String audioOut;

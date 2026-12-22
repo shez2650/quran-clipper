@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
@@ -16,10 +17,11 @@ import '../services/storage.dart';
 import '../services/waveform.dart';
 import 'export_screen.dart';
 import 'part_playback.dart';
+import 'project_saver.dart';
 import 'waveform_view.dart';
 
 class MarkScreen extends StatefulWidget {
-  const MarkScreen({super.key, required this.project, this.playback = true, this.waveform});
+  const MarkScreen({super.key, required this.project, this.playback = true, this.waveform, this.save});
   final Project project;
 
   /// Tests turn this off: playback needs the native media player.
@@ -29,6 +31,10 @@ class MarkScreen extends StatefulWidget {
   /// Used instead of reading the waveform from the recording (for tests).
   @visibleForTesting
   final Waveform? waveform;
+
+  /// Used instead of the project store (for tests).
+  @visibleForTesting
+  final Future<void> Function(Project project)? save;
 
   @override
   State<MarkScreen> createState() => _MarkScreenState();
@@ -85,8 +91,13 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   final _undo = <List<Segment>>[];
   final _redo = <List<Segment>>[];
-  Timer? _saveTimer;
-  bool _dirty = false;
+
+  late final _saver = ProjectSaver(() => (widget.save ?? ProjectStore.instance.save)(project));
+  late final AppLifecycleListener _lifecycle;
+
+  /// Waiting for the latest edits to be saved before leaving or exporting.
+  bool _leaving = false;
+  bool _askingToQuit = false;
 
   double get _duration => project.duration > 0 ? project.duration : 1;
 
@@ -96,6 +107,14 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     // Only ticks while playing: nothing wakes up 60+ times a second when paused.
     _ticker = createTicker(_onTick);
     HardwareKeyboard.instance.addHandler(_onKey);
+    _saver.addListener(_onSaver);
+    _lifecycle = AppLifecycleListener(
+      // The system may close an app that isn't in front without warning.
+      onStateChange: (state) {
+        if (state != AppLifecycleState.resumed) unawaited(_saver.flush());
+      },
+      onExitRequested: _onExitRequested,
+    );
     if (widget.playback) _initPlayer();
     final given = widget.waveform;
     if (given != null) {
@@ -190,10 +209,12 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   @override
   void dispose() {
-    _saveTimer?.cancel();
+    _lifecycle.dispose();
+    _saver.removeListener(_onSaver);
+    // Not disposed: it may still be saving.
+    unawaited(_saver.flush());
     _waveCancel.cancel();
     HardwareKeyboard.instance.removeHandler(_onKey);
-    if (_dirty) ProjectStore.instance.save(project);
     for (final s in _subs) {
       s.cancel();
     }
@@ -260,12 +281,53 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   void _changed() {
     if (mounted) setState(() {});
-    _dirty = true;
-    _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 600), () {
-      _dirty = false;
-      ProjectStore.instance.save(project);
-    });
+    _saver.changed();
+  }
+
+  void _onSaver() {
+    if (mounted) setState(() {});
+  }
+
+  /// Saves the latest edits before leaving this screen. False, with the
+  /// reason in view, when they couldn't be saved, or when something else was
+  /// opened on top meanwhile.
+  Future<bool> _saveToLeave() async {
+    if (_leaving) return false;
+    setState(() => _leaving = true);
+    final saved = await _saver.flush();
+    if (!mounted) return false;
+    setState(() => _leaving = false);
+    if (!saved) _toast('Still here, because your latest edits are not saved.');
+    return saved && ModalRoute.of(context)?.isCurrent == true;
+  }
+
+  Future<void> _leave() async {
+    if (await _saveToLeave() && mounted) Navigator.of(context).pop();
+  }
+
+  /// Quitting on a computer waits for the save. If that fails, only the user
+  /// can decide to lose the edits.
+  Future<AppExitResponse> _onExitRequested() async {
+    if (_askingToQuit) return AppExitResponse.cancel;
+    if (await _saver.flush() || !mounted) return AppExitResponse.exit;
+    if (_askingToQuit) return AppExitResponse.cancel;
+    _askingToQuit = true;
+    try {
+      final quit = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('Quit without saving?'),
+          content: Text('Your latest edits to "${project.title}" could not be saved and will be lost.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Quit without saving')),
+            FilledButton(onPressed: () => Navigator.pop(c, false), child: const Text('Keep open')),
+          ],
+        ),
+      );
+      return quit == true ? AppExitResponse.exit : AppExitResponse.cancel;
+    } finally {
+      _askingToQuit = false;
+    }
   }
 
   void _undoLast() {
@@ -345,12 +407,11 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   }
 
   Future<void> _editTime(Segment s, {required bool start}) async {
-    final ctrl = TextEditingController(text: formatTime(start ? s.start : s.end, decimals: 2));
-    final double? result;
-    try {
-      result = await showDialog<double>(
-        context: context,
-        builder: (c) => AlertDialog(
+    final result = await showDialog<double>(
+      context: context,
+      builder: (_) => _TextDialog(
+        text: formatTime(start ? s.start : s.end, decimals: 2),
+        builder: (c, ctrl) => AlertDialog(
           title: Text(start ? 'Start time' : 'End time'),
           content: TextField(
             controller: ctrl,
@@ -365,10 +426,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
             FilledButton(onPressed: () => Navigator.pop(c, parseTime(ctrl.text)), child: const Text('Set')),
           ],
         ),
-      );
-    } finally {
-      ctrl.dispose();
-    }
+      ),
+    );
     if (result == null || !mounted || !project.segments.contains(s)) return;
     _remember();
     if (start) {
@@ -380,12 +439,11 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   }
 
   Future<void> _rename(Segment s) async {
-    final ctrl = TextEditingController(text: s.label);
-    final String? v;
-    try {
-      v = await showDialog<String>(
-        context: context,
-        builder: (c) => AlertDialog(
+    final v = await showDialog<String>(
+      context: context,
+      builder: (_) => _TextDialog(
+        text: s.label,
+        builder: (c, ctrl) => AlertDialog(
           title: const Text('Name this part'),
           content: TextField(
             controller: ctrl,
@@ -398,10 +456,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
             FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Save')),
           ],
         ),
-      );
-    } finally {
-      ctrl.dispose();
-    }
+      ),
+    );
     if (v == null || !mounted || v.trim() == s.label) return;
     final i = project.segments.indexWhere((e) => e.id == s.id);
     if (i < 0) return;
@@ -412,12 +468,11 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   }
 
   Future<void> _renameProject() async {
-    final ctrl = TextEditingController(text: project.title);
-    final String? v;
-    try {
-      v = await showDialog<String>(
-        context: context,
-        builder: (c) => AlertDialog(
+    final v = await showDialog<String>(
+      context: context,
+      builder: (_) => _TextDialog(
+        text: project.title,
+        builder: (c, ctrl) => AlertDialog(
           title: const Text('Title'),
           content: TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
           actions: [
@@ -425,10 +480,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
             FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Save')),
           ],
         ),
-      );
-    } finally {
-      ctrl.dispose();
-    }
+      ),
+    );
     if (v == null || v.trim().isEmpty || !mounted) return;
     project.title = v.trim();
     _changed();
@@ -451,11 +504,42 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       return;
     }
     _playerInstance?.pause();
-    _saveTimer?.cancel();
-    _dirty = false;
-    await ProjectStore.instance.save(project);
+    if (!await _saveToLeave() || !mounted) return;
+    // Parts may have been deleted while that was saving.
+    if (project.segments.isEmpty) return _toast('Mark at least one part first.');
+    final pending = _pendingStart;
+    if (pending != null && !await _exportWithoutPending(pending)) return;
     if (!mounted) return;
     await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ExportScreen(project: project)));
+  }
+
+  /// Says which parts will be exported when one has a start but no end yet.
+  Future<bool> _exportWithoutPending(double pending) async {
+    final parts = project.segments;
+    final count = parts.length == 1 ? '1 part' : '${parts.length} parts';
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        scrollable: true,
+        title: const Text('One part is not finished'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('The part started at ${formatTime(pending)} has no end, so it will not be exported. '
+                'Only $count will be:'),
+            const SizedBox(height: 8),
+            for (final (i, s) in parts.indexed)
+              Text('${i + 1}. ${s.label.isEmpty ? '' : '${s.label}, '}${formatTime(s.start)} – ${formatTime(s.end)}'),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, true), child: Text('Export $count')),
+          FilledButton(onPressed: () => Navigator.pop(c, false), child: const Text('Go back and finish')),
+        ],
+      ),
+    );
+    return go == true;
   }
 
   void _help() => showModalBottomSheet<void>(
@@ -526,46 +610,89 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   Widget build(BuildContext context) {
     final t = Theme.of(context);
     final wide = MediaQuery.sizeOf(context).width >= 900;
-    return Focus(
-      focusNode: _focus,
-      autofocus: true,
-      child: Scaffold(
-        appBar: AppBar(
-          title: GestureDetector(
-            onTap: _renameProject,
-            child: Text(project.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+    return PopScope<Object?>(
+      canPop: !_saver.unsaved && !_saver.saving,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_leave());
+      },
+      child: Focus(
+        focusNode: _focus,
+        autofocus: true,
+        child: Scaffold(
+          appBar: AppBar(
+            title: GestureDetector(
+              onTap: _renameProject,
+              child: Text(_leaving ? 'Saving…' : project.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+            actions: [
+              IconButton(tooltip: 'How to use', icon: const Icon(Icons.help_outline), onPressed: _help),
+              IconButton(tooltip: 'Undo', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoLast),
+              IconButton(tooltip: 'Redo', icon: const Icon(Icons.redo), onPressed: _redo.isEmpty ? null : _redoLast),
+              Padding(
+                padding: const EdgeInsets.only(right: 8, left: 4),
+                child: FilledButton.icon(
+                  onPressed: project.segments.isEmpty ? null : _export,
+                  icon: const Icon(Icons.ios_share, size: 18),
+                  label: const Text('Export'),
+                ),
+              ),
+            ],
           ),
-          actions: [
-            IconButton(tooltip: 'How to use', icon: const Icon(Icons.help_outline), onPressed: _help),
-            IconButton(tooltip: 'Undo', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoLast),
-            IconButton(tooltip: 'Redo', icon: const Icon(Icons.redo), onPressed: _redo.isEmpty ? null : _redoLast),
-            Padding(
-              padding: const EdgeInsets.only(right: 8, left: 4),
-              child: FilledButton.icon(
-                onPressed: project.segments.isEmpty ? null : _export,
-                icon: const Icon(Icons.ios_share, size: 18),
-                label: const Text('Export'),
+          body: SafeArea(
+            child: wide
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(child: _editor(t, wide)),
+                      VerticalDivider(width: 1, color: t.colorScheme.outlineVariant),
+                      SizedBox(width: 400, child: _partsPanel(t)),
+                    ],
+                  )
+                : Column(
+                    children: [
+                      _editor(t, wide),
+                      Divider(height: 1, color: t.colorScheme.outlineVariant),
+                      Expanded(child: _partsPanel(t)),
+                    ],
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Shown until the latest edits are saved, once saving them has failed.
+  Widget _saveProblem(ThemeData t, Object error) {
+    final on = t.colorScheme.onErrorContainer;
+    final reason = error is FileSystemException ? error.osError?.message ?? error.message : '$error';
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+        decoration: BoxDecoration(color: t.colorScheme.errorContainer, borderRadius: BorderRadius.circular(12)),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Your latest edits are not saved', style: t.textTheme.titleSmall?.copyWith(color: on)),
+                  Text(
+                    'Check there is free space, then retry. ($reason)',
+                    maxLines: MediaQuery.sizeOf(context).height < 600 ? 1 : 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: t.textTheme.bodySmall?.copyWith(color: on),
+                  ),
+                ],
               ),
             ),
+            TextButton(
+              onPressed: _saver.saving ? null : () => unawaited(_saver.flush()),
+              child: Text(_saver.saving ? 'Saving…' : 'Retry'),
+            ),
           ],
-        ),
-        body: SafeArea(
-          child: wide
-              ? Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(child: _editor(t, wide)),
-                    VerticalDivider(width: 1, color: t.colorScheme.outlineVariant),
-                    SizedBox(width: 400, child: _partsPanel(t)),
-                  ],
-                )
-              : Column(
-                  children: [
-                    _editor(t, wide),
-                    Divider(height: 1, color: t.colorScheme.outlineVariant),
-                    Expanded(child: _partsPanel(t)),
-                  ],
-                ),
         ),
       ),
     );
@@ -587,10 +714,19 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
           )
         : null;
 
-    final waveHeight = wide ? max(160.0, screenH * 0.28) : (hasVideo && _showVideo ? 120.0 : 170.0);
+    final saveError = _saver.unsaved ? _saver.error : null;
+    // On a phone the save problem takes its room from the waveform.
+    final waveHeight = wide
+        ? max(160.0, screenH * 0.28)
+        : saveError != null
+        ? 90.0
+        : hasVideo && _showVideo
+        ? 120.0
+        : 170.0;
     final column = Column(
       mainAxisSize: wide ? MainAxisSize.max : MainAxisSize.min,
       children: [
+        if (saveError != null) _saveProblem(t, saveError),
         if (videoBox != null) ...[Center(child: videoBox), const SizedBox(height: 10)],
         if ((_playerError ?? _playerNotice) != null)
           Padding(
@@ -766,6 +902,9 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                       Expanded(
                         child: Text(
                           'Started at ${formatTime(pending)} — play on and press Mark end when the recitation stops.',
+                          // Leaves room for the parts on the smallest phones.
+                          maxLines: MediaQuery.sizeOf(context).height < 600 ? 2 : 4,
+                          overflow: TextOverflow.ellipsis,
                           style: t.textTheme.bodySmall,
                         ),
                       ),
@@ -870,6 +1009,30 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       ],
     );
   }
+}
+
+/// Owns the text being edited in a dialog, for as long as the dialog is shown:
+/// it is still on screen, closing, after it has given its answer.
+class _TextDialog extends StatefulWidget {
+  const _TextDialog({required this.text, required this.builder});
+  final String text;
+  final Widget Function(BuildContext context, TextEditingController text) builder;
+
+  @override
+  State<_TextDialog> createState() => _TextDialogState();
+}
+
+class _TextDialogState extends State<_TextDialog> {
+  late final _text = TextEditingController(text: widget.text);
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _text);
 }
 
 class _PartTile extends StatelessWidget {

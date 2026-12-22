@@ -244,6 +244,24 @@ void main() {
       expect(ProjectStore.instance.projects.where((e) => e.id == 'order'), hasLength(1));
     });
 
+    test('a failed save leaves the last good one usable, and the next one works', () async {
+      final project = _project('full', title: 'Good');
+      await ProjectStore.instance.save(project);
+      final folder = ProjectStore.instance.dirFor('full').path;
+      await Process.run('chmod', ['555', folder]);
+      try {
+        await expectLater(ProjectStore.instance.save(project..title = 'Refused'), throwsA(isA<FileSystemException>()));
+      } finally {
+        await Process.run('chmod', ['755', folder]);
+      }
+      await ProjectStore.instance.load();
+      expect(ProjectStore.instance.projects.single.title, 'Good');
+      await ProjectStore.instance.save(project..title = 'Latest');
+      await ProjectStore.instance.load();
+      expect(ProjectStore.instance.projects.single.title, 'Latest');
+      expect(Directory(folder).listSync().where((e) => e.path.endsWith('.tmp')), isEmpty);
+    }, skip: Platform.isWindows ? 'needs chmod' : null);
+
     test('a save still in flight when the project is deleted cannot bring it back', () async {
       final project = _project('racing');
       await ProjectStore.instance.save(project);
@@ -401,7 +419,7 @@ void main() {
 
   group('home screen', () {
     Future<void> show(WidgetTester t) async {
-      await t.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await t.pumpWidget(MaterialApp(home: HomeScreen()));
       await t.pump();
     }
 

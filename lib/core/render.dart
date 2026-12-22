@@ -26,6 +26,11 @@ const int renderSampleRate = 48000;
 /// Seconds read before a seek point when each part is read separately.
 const double seekPreRollSeconds = 1;
 
+/// A single part starting at least this many seconds in is read from just
+/// before it, where that is exact (see [seeksToLateCut]). Earlier than this
+/// there is too little to skip to be worth it.
+const double lateCutSeconds = 30;
+
 /// Filter graphs longer than this many characters are passed in a file, so
 /// long projects can't run into a command-line length limit (32,767
 /// characters on Windows).
@@ -638,13 +643,69 @@ const int maxOpusKbps = 256;
 List<int> bitrateChoices(AudioFormat f) =>
     [for (final b in const [96, 128, 160, 192, 256, 320]) if (f != AudioFormat.opus || b <= maxOpusKbps) b];
 
+/// File types a late cut may be read from a seek point in, going by the name.
+/// Every other type is read from the start: see [readsExactlyFromSeek].
+const _seekableTypes = {'m4a', 'mp3', 'wav', 'flac'};
+
+String _extension(String path) {
+  final dot = path.lastIndexOf('.');
+  final sep = max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return dot <= sep ? '' : path.substring(dot + 1).toLowerCase();
+}
+
+/// Whether [buildAudioArgs] on its own reads this cut from a seek point: one
+/// part, starting late, without footage, from a file type where that can be
+/// exact. A name says little about what's inside, so the exporter also checks
+/// [readsExactlyFromSeek] and reads from the start when it says no.
+bool seeksToLateCut(String input, List<Segment> segments, {int? fps}) =>
+    fps == null &&
+    segments.length == 1 &&
+    segments.single.start >= lateCutSeconds &&
+    _seekableTypes.contains(_extension(input));
+
+/// Whether reading a file's sound from a seek point gives the same samples at
+/// the same times as reading it from the start, going by what ffprobe says of
+/// it. Checked by the "late cut" tests in render_test.dart. Left out on
+/// purpose:
+///
+/// - WebM/MKV (YouTube's Opus), and any clock that doesn't count samples:
+///   times are rounded, for instance to whole milliseconds, so sound after a
+///   seek lands slightly away from where it should.
+/// - Ogg/Opus and MPEG-TS: a jump in the timestamps is closed up when read
+///   from the start but not after a seek, and seeking in joined Ogg files
+///   finds nothing.
+/// - Files with a moving picture: the seek follows the picture, which may
+///   start after the wanted sound and lose it.
+/// - ADPCM and other rare codecs, which may not start cleanly mid-file.
+bool readsExactlyFromSeek({
+  required String? format,
+  required String? codec,
+  required String? timeBase,
+  required int? sampleRate,
+  required bool hasPicture,
+}) {
+  if (hasPicture || format == null || codec == null || sampleRate == null || sampleRate <= 0) return false;
+  final known = switch (format) {
+    'mp3' => codec == 'mp3',
+    'flac' => codec == 'flac',
+    'wav' => codec.startsWith('pcm_'),
+    _ => format.split(',').contains('m4a') && const {'aac', 'alac', 'mp3', 'opus'}.contains(codec),
+  };
+  final clock = RegExp(r'^1/(\d+)$').firstMatch(timeBase ?? '');
+  final ticks = clock == null ? 0 : int.parse(clock.group(1)!);
+  // HE-AAC may count in pairs of samples.
+  return known && ticks > 0 && (ticks % sampleRate == 0 || ticks * 2 == sampleRate);
+}
+
 /// Cut + join the audio into [output].
 ///
-/// When the parts are not in time order (or [seekEachPart] is set), each part
-/// is read separately from just before where it starts, instead of decoding
-/// the whole source once and holding everything between parts in memory. The
-/// reverb preview uses that to skip straight to the stretch it plays. Pass
-/// [fps] for the sound of an export with footage (see [audioGraph]).
+/// When the parts are not in time order, or for one late part where seeking
+/// is exact ([seeksToLateCut]), each part is read separately from just before
+/// where it starts, instead of decoding the whole source once and holding
+/// everything between parts in memory. [seekEachPart] overrides the choice:
+/// the reverb preview sets it to skip straight to the stretch it plays, and
+/// false always reads from the start. Pass [fps] for the sound of an export
+/// with footage (see [audioGraph]).
 List<String> buildAudioArgs({
   required String input,
   required List<Segment> segments,
@@ -654,8 +715,16 @@ List<String> buildAudioArgs({
   bool? seekEachPart,
   int? fps,
 }) {
-  final separate = seekEachPart ?? !playsInSourceOrder(segments);
-  final offsets = separate ? [for (final s in segments) max(0.0, s.start - seekPreRollSeconds)] : null;
+  final late = seekEachPart == null && seeksToLateCut(input, segments, fps: fps);
+  final separate = seekEachPart ?? (late || !playsInSourceOrder(segments));
+  // A late cut seeks to a whole second. That is a whole number of samples at
+  // any sample rate, so the cut falls on the same sample as when reading from
+  // the start; a seek point between two samples can move it by one.
+  final offsets = !separate
+      ? null
+      : late
+          ? [(segments.single.start - seekPreRollSeconds).floorToDouble()]
+          : [for (final s in segments) max(0.0, s.start - seekPreRollSeconds)];
   return [
     '-y', '-hide_banner',
     if (offsets == null)

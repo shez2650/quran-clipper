@@ -43,6 +43,11 @@ class _UploadSheetState extends State<UploadSheet> {
   late final _desc = TextEditingController(text: widget.description);
   String _privacy = SettingsStore.instance.youtubePrivacy;
   String _category = SettingsStore.instance.youtubeCategory;
+
+  /// Made for kids or not, as YouTube requires the uploader to say. Never
+  /// guessed or remembered from another video: null until answered.
+  bool? _madeForKids;
+  bool _askAudience = false;
   List<PlaylistRef>? _playlists;
   String? _playlistId = SettingsStore.instance.lastPlaylistId;
   bool _busy = false;
@@ -104,54 +109,55 @@ class _UploadSheetState extends State<UploadSheet> {
     if (yt.isSignedIn) {
       await _loadAccount();
     } else {
-      setState(() => _playlists = null);
+      setState(() {
+        _playlists = null;
+        _playlistId = null;
+      });
     }
   }
 
   Future<void> _newPlaylist() async {
-    final ctrl = TextEditingController(text: 'Quran recitations');
-    try {
-      final name = await showDialog<String>(
-        context: context,
-        builder: (c) => AlertDialog(
-          title: const Text('New private playlist'),
-          content: TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-            FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Create')),
-          ],
-        ),
-      );
-      if (name == null || name.trim().isEmpty || !mounted) return;
-      await _guard(() async {
-        final p = await yt.createPlaylist(name.trim());
-        if (!mounted) return;
-        setState(() {
-          _playlists = [...?_playlists, p];
-          _playlistId = p.id;
-        });
+    final name = await showDialog<String>(context: context, builder: (_) => const _NewPlaylistDialog());
+    if (name == null || name.trim().isEmpty || !mounted) return;
+    await _guard(() async {
+      final p = await yt.createPlaylist(name.trim());
+      if (!mounted) return;
+      setState(() {
+        _playlists = [...?_playlists, p];
+        _playlistId = p.id;
       });
-    } finally {
-      ctrl.dispose();
-    }
+    });
   }
 
-  Future<void> _upload() => _guard(() async {
-        SettingsStore.instance.youtubePrivacy = _privacy;
-        SettingsStore.instance.lastPlaylistId = _playlistId;
-        SettingsStore.instance.youtubeCategory = _category;
-        setState(() => _progress = 0);
+  Future<void> _upload() async {
+    final madeForKids = _madeForKids;
+    if (madeForKids == null) {
+      setState(() => _askAudience = true);
+      return;
+    }
+    await _guard(() async {
+      final playlistId = _playlists == null ? null : _playlistId;
+      SettingsStore.instance.youtubePrivacy = _privacy;
+      if (_playlists != null) SettingsStore.instance.lastPlaylistId = playlistId;
+      SettingsStore.instance.youtubeCategory = _category;
+      setState(() => _progress = 0);
+      try {
         final result = await yt.upload(
           file: File(widget.videoPath),
           title: youtubeTitle(_title.text, fallback: youtubeTitle(widget.title)),
           description: _desc.text,
+          madeForKids: madeForKids,
           privacy: _privacy,
           categoryId: _category,
-          playlistId: _playlistId,
+          playlistId: playlistId,
           onProgress: (f) => mounted ? setState(() => _progress = f) : null,
         );
         if (mounted) setState(() => _uploaded = result);
-      });
+      } finally {
+        if (mounted) setState(() => _progress = null);
+      }
+    });
+  }
 
   /// Adds the video that's already on YouTube to the playlist, without
   /// uploading it again. With [signInFirst] (the sign-in expired meanwhile)
@@ -174,7 +180,12 @@ class _UploadSheetState extends State<UploadSheet> {
     } catch (e) {
       if (mounted) setState(() => _error = 'Signed out, but the saved sign-in could not be removed from this device: $e');
     }
-    if (mounted) setState(() => _playlists = null);
+    if (mounted) {
+      setState(() {
+        _playlists = null;
+        _playlistId = null;
+      });
+    }
   }
 
   @override
@@ -283,17 +294,6 @@ class _UploadSheetState extends State<UploadSheet> {
     }
     final uploading = _busy && _progress != null;
     return [
-      if (yt.channelTitle != null)
-        Row(children: [
-          const Icon(Icons.account_circle_outlined, size: 20),
-          const SizedBox(width: 6),
-          Expanded(child: Text(yt.channelTitle!, style: t.textTheme.bodyMedium)),
-          TextButton(
-            onPressed: _busy ? null : _signOut,
-            child: const Text('Sign out'),
-          ),
-        ]),
-      const SizedBox(height: 8),
       TextField(controller: _title, enabled: !uploading, decoration: const InputDecoration(labelText: 'Title'), maxLength: 100),
       const SizedBox(height: 4),
       TextField(
@@ -303,6 +303,55 @@ class _UploadSheetState extends State<UploadSheet> {
         minLines: 2,
         maxLines: 5,
       ),
+      const SizedBox(height: 12),
+      DropdownButtonFormField<String>(
+        initialValue: _category,
+        decoration: const InputDecoration(labelText: 'Category'),
+        items: [
+          for (final e in youtubeCategories.entries) DropdownMenuItem(value: e.key, child: Text(e.value)),
+        ],
+        onChanged: uploading ? null : (v) => setState(() => _category = v!),
+      ),
+      const SizedBox(height: 12),
+      Row(
+        children: [
+          Expanded(
+            child: _playlists == null
+                ? (_busy ? const LinearProgressIndicator() : const Text('Your playlists could not be loaded'))
+                : DropdownButtonFormField<String?>(
+                    initialValue: _playlistId,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: 'Add to playlist'),
+                    items: [
+                      const DropdownMenuItem<String?>(value: null, child: Text('None')),
+                      for (final p in _playlists!)
+                        DropdownMenuItem<String?>(value: p.id, child: Text(p.title, overflow: TextOverflow.ellipsis)),
+                    ],
+                    onChanged: uploading ? null : (v) => setState(() => _playlistId = v),
+                  ),
+          ),
+          IconButton(tooltip: 'New playlist', onPressed: _busy ? null : _newPlaylist, icon: const Icon(Icons.playlist_add)),
+        ],
+      ),
+      const SizedBox(height: 20),
+      Text('Check before uploading', style: t.textTheme.titleMedium),
+      const SizedBox(height: 4),
+      Row(children: [
+        const Icon(Icons.account_circle_outlined, size: 20),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            yt.channelTitle ?? (_busy ? 'Loading your channel…' : 'Your channel could not be loaded'),
+            style: t.textTheme.bodyMedium,
+          ),
+        ),
+        if (!_busy && (yt.channelTitle == null || _playlists == null))
+          TextButton(onPressed: _loadAccount, child: const Text('Retry')),
+        TextButton(
+          onPressed: _busy ? null : _signOut,
+          child: const Text('Sign out'),
+        ),
+      ]),
       const SizedBox(height: 12),
       DropdownButtonFormField<String>(
         initialValue: _privacy,
@@ -322,36 +371,8 @@ class _UploadSheetState extends State<UploadSheet> {
             style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
           ),
         ),
-      const SizedBox(height: 12),
-      DropdownButtonFormField<String>(
-        initialValue: _category,
-        decoration: const InputDecoration(labelText: 'Category'),
-        items: [
-          for (final e in youtubeCategories.entries) DropdownMenuItem(value: e.key, child: Text(e.value)),
-        ],
-        onChanged: uploading ? null : (v) => setState(() => _category = v!),
-      ),
-      const SizedBox(height: 12),
-      Row(
-        children: [
-          Expanded(
-            child: _playlists == null
-                ? const LinearProgressIndicator()
-                : DropdownButtonFormField<String?>(
-                    initialValue: _playlistId,
-                    isExpanded: true,
-                    decoration: const InputDecoration(labelText: 'Add to playlist'),
-                    items: [
-                      const DropdownMenuItem<String?>(value: null, child: Text('None')),
-                      for (final p in _playlists!)
-                        DropdownMenuItem<String?>(value: p.id, child: Text(p.title, overflow: TextOverflow.ellipsis)),
-                    ],
-                    onChanged: uploading ? null : (v) => setState(() => _playlistId = v),
-                  ),
-          ),
-          IconButton(tooltip: 'New playlist', onPressed: _busy ? null : _newPlaylist, icon: const Icon(Icons.playlist_add)),
-        ],
-      ),
+      const SizedBox(height: 16),
+      ..._audience(t, enabled: !uploading),
       const SizedBox(height: 20),
       if (uploading) ...[
         Text('Uploading… ${((_progress ?? 0) * 100).toStringAsFixed(0)}%'),
@@ -359,11 +380,89 @@ class _UploadSheetState extends State<UploadSheet> {
         LinearProgressIndicator(value: _progress, minHeight: 6, borderRadius: BorderRadius.circular(3)),
       ] else
         FilledButton.icon(
-          onPressed: _busy ? null : _upload,
+          onPressed: _busy || yt.channelTitle == null ? null : _upload,
           icon: const Icon(Icons.cloud_upload_outlined),
           label: const Text('Upload'),
           style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(50)),
         ),
     ];
   }
+
+  /// YouTube's audience question. Nothing is chosen until the uploader does.
+  List<Widget> _audience(ThemeData t, {required bool enabled}) => [
+        Text('Is this video made for kids?', style: t.textTheme.titleSmall),
+        const SizedBox(height: 4),
+        Text(
+          'YouTube needs your answer for every video, wherever you live. Comments, personalised ads and some '
+          'other features are turned off on videos made for kids.',
+          style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+        ),
+        RadioGroup<bool>(
+          groupValue: _madeForKids,
+          onChanged: (v) => setState(() {
+            _madeForKids = v;
+            _askAudience = false;
+          }),
+          child: Column(children: [
+            RadioListTile(
+              value: true,
+              enabled: enabled,
+              contentPadding: EdgeInsets.zero,
+              title: const Text("Yes, it's made for kids"),
+            ),
+            RadioListTile(
+              value: false,
+              enabled: enabled,
+              contentPadding: EdgeInsets.zero,
+              title: const Text("No, it's not made for kids"),
+            ),
+          ]),
+        ),
+        if (_askAudience)
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              'Choose whether this video is made for kids before uploading.',
+              style: TextStyle(color: t.colorScheme.error),
+            ),
+          ),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: TextButton.icon(
+            onPressed: () => launchUrl(Uri.parse('https://support.google.com/youtube/answer/9527654?hl=en'),
+                mode: LaunchMode.externalApplication),
+            icon: const Icon(Icons.open_in_new, size: 16),
+            label: const Text('How to decide'),
+          ),
+        ),
+      ];
+}
+
+/// Dialog that owns its [TextEditingController] so it stays alive while the
+/// closing animation finishes.
+class _NewPlaylistDialog extends StatefulWidget {
+  const _NewPlaylistDialog();
+
+  @override
+  State<_NewPlaylistDialog> createState() => _NewPlaylistDialogState();
+}
+
+class _NewPlaylistDialogState extends State<_NewPlaylistDialog> {
+  final _ctrl = TextEditingController(text: 'Quran recitations');
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('New private playlist'),
+        content: TextField(controller: _ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(context, v)),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, _ctrl.text), child: const Text('Create')),
+        ],
+      );
 }

@@ -3,10 +3,10 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
 import '../core/models.dart';
 import '../core/time_format.dart';
+import '../platform/share_inbox.dart';
 import '../services/downloader.dart';
 import '../services/storage.dart';
 import 'choose_screen.dart';
@@ -14,65 +14,89 @@ import 'import_screen.dart';
 import 'settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  HomeScreen({super.key, bool? receiveShares, this.downloader}) : receiveShares = receiveShares ?? Platform.isAndroid;
+
+  /// Whether other apps can share to this one. Only on Android.
+  final bool receiveShares;
+
+  /// The real one by default; a stand-in for tests.
+  final YouTubeDownloader? downloader;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  StreamSubscription<List<SharedMediaFile>>? _shareSub;
-
-  /// An import screen is open: something shared meanwhile mustn't start a
-  /// second one on top of it.
-  bool _importing = false;
+  /// The import screen that's open, if any, and whether it's importing.
+  ({Route<void> route, ValueNotifier<bool> working})? _import;
 
   @override
   void initState() {
     super.initState();
-    if (Platform.isAndroid) {
-      _shareSub = ReceiveSharingIntent.instance.getMediaStream().listen(_onShared, onError: (_) {});
-      ReceiveSharingIntent.instance.getInitialMedia().then((files) {
-        _onShared(files);
-        ReceiveSharingIntent.instance.reset();
-      });
+    if (widget.receiveShares) {
+      ShareInbox.instance.onShared = _takeShare;
+      // The one that started the app, if any.
+      unawaited(_takeShare());
     }
   }
 
   @override
   void dispose() {
-    _shareSub?.cancel();
+    if (widget.receiveShares && ShareInbox.instance.onShared == _takeShare) ShareInbox.instance.onShared = null;
     super.dispose();
   }
 
   /// Something was shared to the app from another Android app.
-  void _onShared(List<SharedMediaFile> files) {
-    if (files.isEmpty || !mounted) return;
-    final f = files.first;
-    if (f.type == SharedMediaType.text || f.type == SharedMediaType.url) {
-      final text = '${f.path} ${f.message ?? ''}';
-      if (YouTubeDownloader.parseUrlId(text) != null) _openImport(ImportScreen(link: text));
-    } else if (File(f.path).existsSync()) {
-      _openImport(ImportScreen(filePath: f.path));
+  Future<void> _takeShare() async {
+    final IncomingShare? share;
+    try {
+      share = await ShareInbox.instance.take();
+    } catch (e) {
+      debugPrint('Could not receive what was shared: $e');
+      return;
+    }
+    if (share == null || !mounted) return;
+    final text = share.text ?? '';
+    if (share.uri != null) {
+      await _openImport(sharedUri: share.uri);
+    } else if (YouTubeDownloader.parseUrlId(text) != null) {
+      await _openImport(link: text);
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Only YouTube links, recordings and videos can be shared to Quran Clipper.')));
     }
   }
 
   Future<void> _open(Widget screen) =>
       Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => screen));
 
-  /// Opens one import at a time.
-  Future<void> _openImport(ImportScreen screen) async {
-    if (_importing) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Finish or cancel the current import first, then share it again.')));
-      return;
+  /// Opens one import at a time. One that's running is left to finish; one
+  /// that isn't (it failed, or nothing was chosen yet) makes way.
+  Future<void> _openImport({String? link, bool editLink = false, String? sharedUri, bool pickFile = false}) async {
+    final open = _import;
+    if (open != null) {
+      if (open.working.value) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Finish or cancel the current import first, then share it again.')));
+        return;
+      }
+      if (open.route.isActive) Navigator.of(context).removeRoute(open.route);
     }
-    _importing = true;
-    try {
-      await _open(screen);
-    } finally {
-      _importing = false;
-    }
+    // Shares and shared links start by themselves.
+    final working = ValueNotifier(sharedUri != null || (link != null && !editLink));
+    final route = MaterialPageRoute<void>(
+      builder: (_) => ImportScreen(
+        link: link,
+        editLink: editLink,
+        sharedUri: sharedUri,
+        pickFile: pickFile,
+        downloader: widget.downloader,
+        working: working,
+      ),
+    );
+    final mine = _import = (route: route, working: working);
+    await Navigator.of(context).push(route);
+    if (_import == mine) _import = null;
   }
 
   Future<void> _newFromLink() async {
@@ -80,7 +104,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final text = clip?.text ?? '';
     if (!mounted) return;
     // Only a real link is pasted in: not any 11-letter word on the clipboard.
-    await _openImport(ImportScreen(link: YouTubeDownloader.parseUrlId(text) != null ? text.trim() : null, editLink: true));
+    await _openImport(link: YouTubeDownloader.parseUrlId(text) != null ? text.trim() : null, editLink: true);
   }
 
   Future<void> _delete(Project p) async {
@@ -125,7 +149,7 @@ class _HomeScreenState extends State<HomeScreen> {
           final store = ProjectStore.instance;
           final projects = store.projects;
           final list = projects.isEmpty
-              ? _Empty(onLink: _newFromLink, onFile: () => _openImport(const ImportScreen(pickFile: true)))
+              ? _Empty(onLink: _newFromLink, onFile: () => _openImport(pickFile: true))
               : _list(theme, projects);
           if (!store.temporary) return list;
           return Column(children: [const TemporaryStorageWarning(), Expanded(child: list)]);
@@ -135,7 +159,7 @@ class _HomeScreenState extends State<HomeScreen> {
         listenable: ProjectStore.instance,
         builder: (context, _) => ProjectStore.instance.projects.isEmpty
             ? const SizedBox.shrink()
-            : _NewButtons(onLink: _newFromLink, onFile: () => _openImport(const ImportScreen(pickFile: true))),
+            : _NewButtons(onLink: _newFromLink, onFile: () => _openImport(pickFile: true)),
       ),
     );
   }

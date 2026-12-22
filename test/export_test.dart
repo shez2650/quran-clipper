@@ -272,6 +272,54 @@ void main() {
     });
   });
 
+  group('a single late part', () {
+    final late = [Segment(id: 'a', start: 40, end: 44)];
+    MediaInfo sound(double duration, {bool exact = false}) =>
+        MediaInfo(duration: duration, hasAudio: true, hasVideo: false, seeksExactly: exact);
+
+    /// Exports and tells, for each render, whether it used a seek point.
+    Future<List<bool>> seeks() async {
+      ffmpeg.runs.clear();
+      await exporter().run(project(parts: late), ExportSettings());
+      expect(leftovers(), isEmpty);
+      return [for (final r in ffmpeg.runs) r.contains('-ss')];
+    }
+
+    test('is read from a seek point only when the file allows it', () async {
+      ffmpeg.onProbe = (path) => path == audio ? sound(60, exact: true) : sound(4);
+      expect(await seeks(), [true]);
+      ffmpeg.onProbe = (path) => path == audio ? sound(60) : sound(4);
+      expect(await seeks(), [false]);
+      ffmpeg.onProbe = (_) => throw FfmpegException('unreadable');
+      expect(await seeks(), [false], reason: 'could not be checked');
+    });
+
+    test('is read from the start after all when seeking fails or finds too little', () async {
+      ffmpeg.onProbe = (path) => path == audio ? sound(60, exact: true) : sound(1.5);
+      expect(await seeks(), [true, false]);
+      ffmpeg.onProbe = (path) => path == audio ? sound(60, exact: true) : sound(4);
+      ffmpeg.onRun = (args) async {
+        if (args.contains('-ss')) throw FfmpegException('seek failed');
+      };
+      expect(await seeks(), [true, false]);
+    });
+
+    test('is not tried again when cancelled', () async {
+      ffmpeg.onProbe = (path) => path == audio ? sound(60, exact: true) : sound(4);
+      ffmpeg.onRun = (_) async => throw CancelledException();
+      await expectLater(exporter().run(project(parts: late), ExportSettings()), throwsA(isA<CancelledException>()));
+      expect(ffmpeg.runs, hasLength(1));
+      expect(leftovers(), isEmpty);
+    });
+
+    test('parts out of order are still read apart, without a probe', () async {
+      ffmpeg.onProbe = (_) => fail('nothing to check');
+      await exporter().run(
+          project(parts: [Segment(id: 'b', start: 50, end: 52), Segment(id: 'a', start: 40, end: 44)]), ExportSettings());
+      expect(ffmpeg.runs.single.where((a) => a == '-ss'), hasLength(2));
+    });
+  });
+
   group('exports that must not go quietly wrong', () {
     test('exports with the same title finishing together each get their own file', () async {
       const jobs = 4;

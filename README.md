@@ -92,7 +92,7 @@ Keep a backup of the key. Without it, future APKs can't install over an existing
 
 | Piece | Package |
 |---|---|
-| Cutting, joining, encoding | `ffmpeg_kit_flutter_new` (FFmpeg 8, same build on all platforms). Graphs are built in [lib/core/render.dart](lib/core/render.dart): the sound is rendered once, and footage is cut per part from its own seek point on a 30 fps frame grid so picture and sound stay in sync. Long footage exports are made in batches of a few parts and joined without encoding again, so memory use stays bounded |
+| Cutting, joining, encoding | `ffmpeg_kit_flutter_new` (FFmpeg 8, same build on all platforms). Graphs are built in [lib/core/render.dart](lib/core/render.dart): the sound is rendered once, and footage is cut per part from its own seek point on a 30 fps frame grid so picture and sound stay in sync. Long footage exports are made in batches of a few parts and joined without encoding again, so memory use stays bounded. A single part that starts 30 s or more in, without footage, is read from a whole second just before it instead of from the start. That is done only for M4A, MP3, WAV (PCM) and FLAC files with no moving picture and a clock that counts samples, where the cut falls on the same sample; if it fails or comes out short, the file is read from the start. Other sources (WebM, Ogg/Opus, MP4, TS), several parts and footage are read as before |
 | Playback | `media_kit` (mpv) |
 | YouTube download | Bundled yt-dlp + Deno on Windows/macOS; packaged yt-dlp/Python/QuickJS on Android |
 | Google sign-in | Loopback OAuth (`googleapis_auth`), the same flow on every device |
