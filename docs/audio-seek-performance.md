@@ -1,6 +1,6 @@
 # Audio Seek Performance (`#17`)
 
-Single-segment audio exports that start at or after `lateCutSeconds` (30 s) on verified audio-only `.m4a`, `.mp3`, `.wav`, and `.flac` files now seek to `start - 1 s` (`seekPreRollSeconds`) before decoding instead of decoding linearly from `0 s`.
+Single-segment audio exports that start at or after `lateCutSeconds` (30 s) on verified audio-only `.m4a`, `.mp3`, `.wav`, and `.flac` files now seek to `floor(start - 1 s)` (a whole second 1–2 s before the cut, using `seekPreRollSeconds = 1 s`) before decoding instead of decoding linearly from `0 s`.
 
 This document records the measured timing, peak memory, sample accuracy, scope, and reproducible benchmark commands for both macOS host FFmpeg and Android bundled FFmpegKit.
 
