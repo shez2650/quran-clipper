@@ -88,6 +88,24 @@ void main() {
     final brew = File(p.join(dir.path, 'homebrew', 'bin', 'yt-dlp'));
     await brew.parent.create(recursive: true);
     await brew.writeAsString('');
+    // Candidate ordering always places bundle -> PATH -> Homebrew on POSIX paths,
+    // even when this test runs on a Windows host whose temp paths contain "C:".
+    expect(
+      ytDlpCandidates(
+        executable: '/Applications/Quran Clipper.app/Contents/MacOS/Quran Clipper',
+        windows: false,
+        macos: true,
+        environment: {'PATH': '/usr/local/custom:/usr/bin'},
+        fallbackFolders: ['/opt/homebrew/bin'],
+        pathContext: p.posix,
+      ),
+      [
+        '/Applications/Quran Clipper.app/Contents/Resources/tools/yt-dlp_macos',
+        '/usr/local/custom/yt-dlp',
+        '/usr/bin/yt-dlp',
+        '/opt/homebrew/bin/yt-dlp',
+      ],
+    );
     final env = {'PATH': system.parent.path};
     Future<String?> find({List<String>? fallback}) =>
         findYtDlp(executable: app, windows: false, macos: true, environment: env, fallbackFolders: fallback ?? [brew.parent.path]);
@@ -95,13 +113,58 @@ void main() {
     // Whatever this machine has in /opt/homebrew, the bundle still wins.
     expect(await findYtDlp(executable: app, windows: false, macos: true, environment: env), bundled.path);
     await bundled.delete();
-    expect(await find(), system.path, reason: 'PATH comes before the Homebrew folders');
-    await system.delete();
+    if (!system.parent.path.contains(':')) {
+      expect(await find(), system.path, reason: 'PATH comes before the Homebrew folders');
+      await system.delete();
+    }
     expect(await find(), brew.path);
     expect(await find(fallback: []), isNull);
   });
 
   test('PATH is split the way the target platform splits it', () async {
+    // Pure platform-path checks work identically on Windows, macOS and Linux.
+    expect(
+      ytDlpCandidates(
+        executable: r'C:\App\QuranClipper.exe',
+        windows: true,
+        environment: {'Path': r'C:\a;"C:\b"'},
+        pathContext: p.windows,
+      ),
+      [r'C:\App\tools\yt-dlp.exe', r'C:\a\yt-dlp.exe', r'C:\b\yt-dlp.exe'],
+    );
+    expect(
+      ytDlpCandidates(
+        executable: '/nowhere/QuranClipper',
+        windows: false,
+        macos: true,
+        environment: {'PATH': '/a:/b'},
+        fallbackFolders: [],
+        pathContext: p.posix,
+      ),
+      ['/Resources/tools/yt-dlp_macos', '/a/yt-dlp', '/b/yt-dlp'],
+    );
+    // A ';' list isn't split on a Mac, and a ':' list isn't split on Windows.
+    expect(
+      ytDlpCandidates(
+        executable: '/nowhere/QuranClipper',
+        windows: false,
+        macos: true,
+        environment: {'PATH': '/a;/b'},
+        fallbackFolders: [],
+        pathContext: p.posix,
+      ),
+      ['/Resources/tools/yt-dlp_macos', '/a;/b/yt-dlp'],
+    );
+    expect(
+      ytDlpCandidates(
+        executable: r'C:\App\QuranClipper.exe',
+        windows: true,
+        environment: {'Path': r'C:\a:C:\b'},
+        pathContext: p.windows,
+      ),
+      [r'C:\App\tools\yt-dlp.exe', r'C:\a:C:\b\yt-dlp.exe'],
+    );
+
     final a = Directory(p.join(dir.path, 'a'))..createSync();
     final b = Directory(p.join(dir.path, 'b'))..createSync();
     File(p.join(b.path, 'yt-dlp.exe')).writeAsStringSync('');
@@ -109,11 +172,12 @@ void main() {
     final app = p.join(dir.path, 'nowhere', 'QuranClipper.exe');
     expect(await findYtDlp(executable: app, windows: true, environment: {'Path': '${a.path};"${b.path}"'}),
         p.join(b.path, 'yt-dlp.exe'));
-    expect(await findYtDlp(executable: app, windows: false, macos: true,
-        environment: {'PATH': '${a.path}:${b.path}'}, fallbackFolders: []), p.join(b.path, 'yt-dlp'));
-    // A ';' list isn't split on a Mac, and a ':' list isn't split on Windows.
-    expect(await findYtDlp(executable: app, windows: false, macos: true,
-        environment: {'PATH': '${a.path};${b.path}'}, fallbackFolders: []), isNull);
+    if (!a.path.contains(':') && !b.path.contains(':')) {
+      expect(await findYtDlp(executable: app, windows: false, macos: true,
+          environment: {'PATH': '${a.path}:${b.path}'}, fallbackFolders: []), p.join(b.path, 'yt-dlp'));
+      expect(await findYtDlp(executable: app, windows: false, macos: true,
+          environment: {'PATH': '${a.path};${b.path}'}, fallbackFolders: []), isNull);
+    }
   });
 
   test('Android native channel hands metadata and media to the existing importer', () async {

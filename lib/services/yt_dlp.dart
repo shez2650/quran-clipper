@@ -16,26 +16,41 @@ String bundledMacYtDlpPath(String executable) => p.normalize(p.join(
 /// Folders checked after PATH on macOS and Linux (Homebrew).
 const defaultUnixFallbackFolders = ['/opt/homebrew/bin', '/usr/local/bin'];
 
+/// Candidate yt-dlp paths in priority order: bundled copy first, then (on
+/// Windows) the WinGet link, then PATH, then [fallbackFolders].
+List<String> ytDlpCandidates({String? executable, bool? windows, bool? macos,
+    Map<String, String>? environment, List<String>? fallbackFolders, p.Context? pathContext}) {
+  final win = windows ?? Platform.isWindows;
+  final mac = macos ?? (!win && Platform.isMacOS);
+  if (!win && !mac && !Platform.isLinux) return const [];
+  final ctx = pathContext ?? p.context;
+  final env = environment ?? Platform.environment;
+  final name = win ? 'yt-dlp.exe' : 'yt-dlp';
+  final exe = executable ?? Platform.resolvedExecutable;
+  return <String>[
+    if (win) ctx.join(ctx.dirname(exe), 'tools', 'yt-dlp.exe'),
+    if (mac) ctx.normalize(ctx.join(ctx.dirname(exe), '..', 'Resources', 'tools', 'yt-dlp_macos')),
+    if (win && env['LOCALAPPDATA'] != null)
+      ctx.join(env['LOCALAPPDATA']!, 'Microsoft', 'WinGet', 'Links', 'yt-dlp.exe'),
+    for (final folder in (env['PATH'] ?? env['Path'] ?? '').split(win ? ';' : ':'))
+      if (folder.trim().isNotEmpty) ctx.join(folder.replaceAll('"', ''), name),
+    if (!win)
+      for (final folder in fallbackFolders ?? defaultUnixFallbackFolders) ctx.join(folder, name),
+  ];
+}
+
 /// Finds yt-dlp: the copy bundled with the app first, then (on Windows) the
 /// WinGet link, then PATH, then [fallbackFolders]. The bundled copy always
 /// wins, whatever else is installed.
 Future<String?> findYtDlp({String? executable, bool? windows, bool? macos,
     Map<String, String>? environment, List<String>? fallbackFolders}) async {
-  final win = windows ?? Platform.isWindows;
-  final mac = macos ?? Platform.isMacOS;
-  if (!win && !mac && !Platform.isLinux) return null;
-  final env = environment ?? Platform.environment;
-  final name = win ? 'yt-dlp.exe' : 'yt-dlp';
-  final candidates = <String>[
-    if (win) bundledYtDlpPath(executable ?? Platform.resolvedExecutable),
-    if (mac) bundledMacYtDlpPath(executable ?? Platform.resolvedExecutable),
-    if (win && env['LOCALAPPDATA'] != null)
-      p.join(env['LOCALAPPDATA']!, 'Microsoft', 'WinGet', 'Links', 'yt-dlp.exe'),
-    for (final folder in (env['PATH'] ?? env['Path'] ?? '').split(win ? ';' : ':'))
-      if (folder.trim().isNotEmpty) p.join(folder.replaceAll('"', ''), name),
-    if (!win)
-      for (final folder in fallbackFolders ?? defaultUnixFallbackFolders) p.join(folder, name),
-  ];
+  final candidates = ytDlpCandidates(
+    executable: executable,
+    windows: windows,
+    macos: macos,
+    environment: environment,
+    fallbackFolders: fallbackFolders,
+  );
   for (final candidate in candidates) {
     if (await File(candidate).exists()) return p.absolute(candidate);
   }
