@@ -68,6 +68,11 @@ jobs:
       - run: >-
           flutter build apk --release --target-platform android-arm64
           --android-project-arg=abiFilters=arm64-v8a --build-number ${{ github.run_number }}
+      # Debug integration tests don't run R8. Without this reflective
+      # constructor, Commons Compress fails before Python can start.
+      - name: Verify R8 kept the downloader's ZIP constructor
+        run: |
+          grep -Fx 'org.apache.commons.compress.archivers.zip.AsiExtraField: AsiExtraField()' build/app/outputs/mapping/release/seeds.txt
       - run: mv build/app/outputs/flutter-apk/app-release.apk ci-debug-signed-android.apk
       - uses: actions/upload-artifact@v7
         with:
@@ -117,6 +122,9 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: Verify R8 kept the downloader's ZIP constructor
+        run: |
+          grep -Fx 'org.apache.commons.compress.archivers.zip.AsiExtraField: AsiExtraField()' build/app/outputs/mapping/release/seeds.txt
       # Only a build signed with the release key goes into a release, so it can
       # install over earlier versions. Without the secrets it's just a check.
       - name: Name APK

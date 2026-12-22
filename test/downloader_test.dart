@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:quran_clipper/core/cancellation.dart';
 import 'package:quran_clipper/services/downloader.dart';
@@ -158,6 +160,12 @@ void main() {
       expect(await dir.list().toList(), isEmpty);
     } finally {
       messenger.setMockMethodCallHandler(channel, null);
+    }
+  });
+
+  test('short links pass only the video ID to the downloader, regardless of share parameters', () {
+    for (final query in ['', '?is=1', '?is=some-share_value', '?si=some-share_value']) {
+      expect(YouTubeDownloader.parseUrlId('https://youtu.be/FW8F6w8_Sj4$query'), 'FW8F6w8_Sj4');
     }
   });
 
@@ -542,6 +550,44 @@ void main() {
           .having((e) => e.message, 'message', allOf(contains('packaged Android downloader could not start'),
               contains('CANNOT LINK EXECUTABLE'), contains('fallback downloader also failed')))
           .having((e) => e.detail, 'detail', allOf(contains('libpython.so'), contains('Fallback:')))));
+    });
+
+    // Exercise youtube_explode's actual manifest parser and HEAD probe.
+    Future<String> fallbackAudio(List<Map<String, Object>> formats) {
+      messenger.setMockMethodCallHandler(channel, (call) async =>
+          throw PlatformException(code: 'youtube_runtime', message: 'Python failed to start'));
+      final dl = YouTubeDownloader(android: true, androidDownloader: AndroidYouTube(channel: channel));
+      return http.runWithClient(() => dl.downloadAudio('FW8F6w8_Sj4', dir), () => MockClient((request) async {
+        if (request.method == 'POST') {
+          return http.Response(jsonEncode({
+            'playabilityStatus': {'status': 'OK'},
+            'streamingData': {'adaptiveFormats': formats},
+          }), 200, request: request);
+        }
+        if (request.url.host.isEmpty) throw ArgumentError('No host specified in URI ${request.url}');
+        expect(request.url.host, 'media.example');
+        return http.Response(request.method == 'HEAD' ? '' : 'data', 200, request: request);
+      }));
+    }
+
+    const missingUrl = {
+      'itag': 140, 'mimeType': 'audio/mp4; codecs="mp4a.40.2"', 'bitrate': 128000, 'contentLength': '4',
+    };
+
+    test('a missing URL during the manifest probe stays in diagnostics', () async {
+      await expectLater(fallbackAudio([missingUrl]), throwsA(isA<AndroidRuntimeException>()
+          .having((e) => e.message, 'message', allOf(contains('Python failed to start'),
+              contains('unusable stream information'), isNot(contains('Invalid argument'))))
+          .having((e) => e.detail, 'detail', contains('No host specified in URI'))));
+      expect(await dir.list().toList(), isEmpty);
+    });
+
+    test('the fallback skips higher bitrate audio with no stream URL', () async {
+      final path = await fallbackAudio([
+        {...missingUrl, 'itag': 139, 'bitrate': 64000, 'url': 'https://media.example/audio'},
+        missingUrl,
+      ]);
+      expect(await File(path).readAsString(), 'data');
     });
 
     test('YouTube refusals keep the native detail', () async {

@@ -106,6 +106,7 @@ void main() {
       await t.pump();
     }
     expect(find.text('Private video'), findsOneWidget);
+    expect(find.text('Copy diagnostics'), findsOneWidget);
     expect(ProjectStore.instance.projects, isEmpty);
     expect(await t.runAsync(() => ProjectStore.instance.root.list().toList()), isEmpty);
   });

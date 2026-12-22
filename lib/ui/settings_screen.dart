@@ -27,6 +27,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _message;
   bool _checking = false;
   DiagnosticLines? _check;
+  String? _appVersion;
+
+  @override
+  void initState() {
+    super.initState();
+    installedAppVersion().then((version) {
+      if (mounted) setState(() => _appVersion = version);
+    });
+  }
 
   @override
   void dispose() {
@@ -268,7 +277,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('Quran Clipper $appVersion · ${Theme.of(context).platform.name}', style: t.textTheme.bodyMedium),
+                      Text('Quran Clipper ${_appVersion ?? '…'} · ${Theme.of(context).platform.name}', style: t.textTheme.bodyMedium),
                       const SizedBox(height: 4),
                       Text(
                         'Checks the YouTube downloader bundled with the app, without downloading anything.',
@@ -309,7 +318,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onPressed: () => showLicensePage(
                   context: context,
                   applicationName: 'Quran Clipper',
-                  applicationVersion: appVersion,
+                  applicationVersion: _appVersion,
                   applicationLegalese: 'Free software under the GNU General Public License, version 3 or later.',
                 ),
                 icon: const Icon(Icons.description_outlined),

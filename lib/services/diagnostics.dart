@@ -1,14 +1,24 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 
 import 'android_youtube.dart';
 import 'yt_dlp.dart';
 
-/// The app's version, kept in step with `version:` in pubspec.yaml (a test
-/// checks they match).
-const appVersion = '1.2.2';
+/// CI overrides the build number, so report the installed package's version.
+Future<String> installedAppVersion() async {
+  try {
+    final info = await PackageInfo.fromPlatform();
+    if (info.version.isNotEmpty) {
+      return info.buildNumber.isEmpty ? info.version : '${info.version} (build ${info.buildNumber})';
+    }
+  } catch (_) {
+    // A package lookup failure must not prevent copying the original error.
+  }
+  return 'version unavailable';
+}
 
 /// What the downloader check found, as label: value lines.
 typedef DiagnosticLines = List<(String, String)>;
@@ -74,7 +84,7 @@ String sanitizeDiagnostics(String text, {String? home}) {
 /// tokens or the Google client secret.
 Future<String> diagnosticsReport({Object? error, String? context, DiagnosticLines? downloader}) async {
   final b = StringBuffer()
-    ..writeln('Quran Clipper $appVersion')
+    ..writeln('Quran Clipper ${await installedAppVersion()}')
     ..writeln('System: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}')
     ..writeln('Dart: ${Platform.version.split(' ').first}');
   if (context != null) b.writeln('While: $context');

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
@@ -384,10 +385,17 @@ void main() {
       expect(clean, contains('~/Music'));
     });
 
-    test('app version matches pubspec.yaml', () {
+    test('reports the installed version and CI build number', () async {
+      PackageInfo.setMockInitialValues(
+        appName: 'Quran Clipper', packageName: 'test', version: '2.0.1', buildNumber: '177', buildSignature: '',
+      );
+      expect(await diagnosticsReport(), startsWith('Quran Clipper 2.0.1 (build 177)\n'));
+    });
+
+    test('the local Android build upgrades the published v1.2.2 APK', () {
       final pubspec = File('pubspec.yaml').readAsStringSync();
-      final version = RegExp(r'^version:\s*([^+\s]+)', multiLine: true).firstMatch(pubspec)!.group(1);
-      expect(appVersion, version);
+      final build = RegExp(r'^version:\s*[^+\s]+\+(\d+)$', multiLine: true).firstMatch(pubspec)!.group(1)!;
+      expect(int.parse(build), greaterThan(41));
     });
   });
 

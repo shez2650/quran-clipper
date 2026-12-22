@@ -44,8 +44,8 @@ const _youtubeHosts = {
 /// Punctuation a sentence may put straight after a link.
 final _trailingPunctuation = RegExp('[.,;:!?)\\]"\']+\$');
 
-/// Downloads YouTube audio/video with youtube_explode (pure Dart, all
-/// platforms). Windows and macOS use bundled yt-dlp first.
+/// Uses bundled yt-dlp on Android, Windows and macOS. Android falls back
+/// to youtube_explode only if the packaged runtime couldn't start.
 class YouTubeDownloader {
   YouTubeDownloader({this.ytDlp, this.androidDownloader, bool? windows, bool? macos, bool? android})
       : windows = windows ?? Platform.isWindows, macos = macos ?? Platform.isMacOS,
@@ -343,20 +343,29 @@ class YouTubeDownloader {
       throw DownloadException(unplayableMessage, detail: detail, problem: DownloadProblem.unavailable);
     }
     if (lastProblem is StreamRefused) throw DownloadException(refusedMessage, detail: detail);
+    // youtube_explode itself can probe a missing stream URL with HEAD
+    // before returning the manifest. Keep the Dart error in diagnostics.
+    if (lastProblem is ArgumentError || lastProblem is FormatException) {
+      throw DownloadException('YouTube returned unusable stream information. Try again later or open a local file.',
+          detail: detail);
+    }
     throw DownloadException("YouTube wouldn't let the app download this ${video ? 'video' : 'audio'}"
         "${lastProblem == null ? '' : ' ($lastProblem)'}. Try again later, or save it another way and open the file.",
         detail: detail);
   }
 
+  static bool _hasStreamUrl(StreamInfo stream) =>
+      stream.url.host.isNotEmpty && (stream.url.isScheme('https') || stream.url.isScheme('http'));
+
   static StreamInfo? _pickAudio(StreamManifest manifest) {
-    final audio = manifest.audioOnly.toList();
+    final audio = manifest.audioOnly.where(_hasStreamUrl).toList();
     if (audio.isEmpty) return null;
     final mp4 = audio.where((s) => s.container == StreamContainer.mp4).toList();
     return (mp4.isNotEmpty ? mp4 : audio).withHighestBitrate();
   }
 
   static StreamInfo? _pickVideo(StreamManifest manifest, int maxHeight) {
-    final candidates = manifest.videoOnly.where((s) => s.videoResolution.height <= maxHeight).toList();
+    final candidates = manifest.videoOnly.where((s) => _hasStreamUrl(s) && s.videoResolution.height <= maxHeight).toList();
     if (candidates.isEmpty) return null;
     // Prefer H.264 (every device decodes it), then VP9, then AV1; tallest first.
     int codecRank(VideoOnlyStreamInfo s) {
