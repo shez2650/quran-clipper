@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 
+import '../platform/share_inbox.dart';
 import 'android_youtube.dart';
 import 'yt_dlp.dart';
 
@@ -94,6 +95,7 @@ Future<String> diagnosticsReport({Object? error, String? context, DiagnosticLine
     if (error is DownloadException && error.detail != null && error.detail!.trim().isNotEmpty) {
       b.writeln('\nDetails:\n${error.detail!.trim()}');
     }
+    if (error is ShareException && error.details.isNotEmpty) b.writeln('\nDetails:\n${error.details}');
   }
   if (downloader != null) {
     b.writeln('\nDownloader:');

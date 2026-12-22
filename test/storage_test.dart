@@ -401,7 +401,7 @@ void main() {
 
   group('home screen', () {
     Future<void> show(WidgetTester t) async {
-      await t.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await t.pumpWidget(MaterialApp(home: HomeScreen()));
       await t.pump();
     }
 

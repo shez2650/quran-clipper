@@ -57,6 +57,6 @@ class QuranClipperApp extends StatelessWidget {
         debugShowCheckedModeBanner: false,
         theme: _theme(Brightness.light),
         darkTheme: _theme(Brightness.dark),
-        home: const HomeScreen(),
+        home: HomeScreen(),
       );
 }
