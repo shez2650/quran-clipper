@@ -15,15 +15,28 @@ import 'stall_hint.dart';
 
 const _previewSeconds = 20.0;
 
+typedef PreviewRenderer = Future<String> Function({
+  required Project project,
+  required ExportSettings settings,
+  required bool withReverb,
+  required Directory dir,
+  double seconds,
+  CancelHandle? cancel,
+});
+
 /// Renders a short stretch with the current settings, so they can be judged
 /// by ear without a full export. Switches between "with reverb" and "original"
 /// at the same moment, to compare them.
 class ReverbPreview extends StatefulWidget {
-  const ReverbPreview({super.key, required this.project, required this.settings, required this.enabled});
+  const ReverbPreview({super.key, required this.project, required this.settings, required this.enabled, this.render});
 
   final Project project;
   final ExportSettings settings;
   final bool enabled;
+
+  /// Makes the preview file. [renderPreview] by default; a stand-in for tests.
+  @visibleForTesting
+  final PreviewRenderer? render;
 
   @override
   State<ReverbPreview> createState() => _ReverbPreviewState();
@@ -79,7 +92,24 @@ class _ReverbPreviewState extends State<ReverbPreview> {
   @override
   void didUpdateWidget(ReverbPreview old) {
     super.didUpdateWidget(old);
-    if (!widget.enabled && old.enabled) _player?.pause();
+    if (!widget.enabled && old.enabled) {
+      // An export is starting: stop playing, and make sure a preview still
+      // being made can't start playing over it once it's ready.
+      _player?.pause();
+      _request++;
+      _cancel?.cancel();
+      _stallTimer?.cancel();
+      if (_busy || _stalled) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            setState(() {
+              _busy = false;
+              _stalled = false;
+            });
+          }
+        });
+      }
+    }
     // Trying Light against Strong should just keep playing.
     final s = widget.settings;
     if (s.reverbAmount != _amount || s.reverbSparkle != _sparkle) {
@@ -156,7 +186,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
     try {
       var path = _files[key];
       if (path == null || !File(path).existsSync()) {
-        path = await renderPreview(
+        path = await (widget.render ?? renderPreview)(
           project: widget.project,
           settings: widget.settings,
           withReverb: withReverb,
@@ -166,7 +196,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
         );
         _files[key] = path;
       }
-      if (!mounted || cancel.cancelled || request != _request) return;
+      if (!mounted || cancel.cancelled || request != _request || !widget.enabled) return;
       // Carry on from where playback has got to by now.
       var at = _loaded == null ? Duration.zero : _position;
       if (!withReverb) {

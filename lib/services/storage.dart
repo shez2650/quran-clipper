@@ -56,76 +56,99 @@ class AndroidKeystoreSecretStore implements SecretStore {
 
 /// App-wide preferences: export defaults and Google credentials.
 class SettingsStore extends ChangeNotifier {
-  SettingsStore._(this._prefs, this._secretStore);
+  SettingsStore._(this._prefs, this._secretStore, String keyPrefix)
+      : _clientSecretKey = '${keyPrefix}googleClientSecret',
+        _credentialsKey = '${keyPrefix}googleCredentials';
   static late SettingsStore instance;
 
-  static const _clientSecretKey = 'googleClientSecret';
-  static const _credentialsKey = 'googleCredentials';
-  static const _secretKeys = [_clientSecretKey, _credentialsKey];
+  final String _clientSecretKey;
+  final String _credentialsKey;
+  List<String> get _secretKeys => [_clientSecretKey, _credentialsKey];
 
-  static Future<void> init({SecretStore? secrets}) async {
+  /// [keyPrefix] keeps a test's secrets apart from the real ones on the
+  /// device it runs on.
+  static Future<void> init({SecretStore? secrets, @visibleForTesting String keyPrefix = ''}) async {
     final prefs = await SharedPreferences.getInstance();
-    final store = SettingsStore._(prefs, secrets ?? (Platform.isAndroid ? AndroidKeystoreSecretStore() : PrefsSecretStore(prefs)));
+    final store = SettingsStore._(
+        prefs, secrets ?? (Platform.isAndroid ? AndroidKeystoreSecretStore() : PrefsSecretStore(prefs)), keyPrefix);
     await store._loadSecrets();
     instance = store;
   }
 
   final SharedPreferences _prefs;
-  SecretStore _secretStore;
+  final SecretStore _secretStore;
   final _secrets = <String, String>{};
   Future<void> _writes = Future.value();
 
+  bool get _plain => _secretStore is PrefsSecretStore;
+
   /// Reads the secrets once, moving any left in plain preferences by an older
-  /// version into the secret store. If the secret store can't be used, the
-  /// plain preferences stay in use, so nobody is signed out by an upgrade.
+  /// version into the secret store.
+  ///
+  /// Every plain value is written to the secret store and read back before
+  /// any plain copy is removed, so a failure part-way loses nothing: the
+  /// plain copies stay in use for now and the move is tried again on the
+  /// next start. Values the secret store already had are kept either way,
+  /// and new values still only ever go to the secret store.
   Future<void> _loadSecrets() async {
     final store = _secretStore;
-    if (store is PrefsSecretStore) {
-      for (final key in _secretKeys) {
-        final v = _prefs.getString(key);
-        if (v != null) _secrets[key] = v;
-      }
+    final legacy = <String, String>{
+      for (final key in _secretKeys) key: ?_prefs.getString(key),
+    };
+    if (_plain) {
+      _secrets.addAll(legacy);
       return;
     }
+    final stored = <String, String>{};
+    for (final key in _secretKeys) {
+      try {
+        final v = await store.read(key);
+        if (v != null) stored[key] = v;
+      } catch (e) {
+        debugPrint('Could not read $key from secure storage: $e');
+      }
+    }
+    // A plain copy next to a stored one is stale: it was left behind when
+    // removing it failed after a newer value was stored.
+    _secrets
+      ..addAll(legacy)
+      ..addAll(stored);
+    if (legacy.isEmpty) return;
     try {
-      for (final key in _secretKeys) {
-        final plain = _prefs.getString(key);
-        if (plain != null) {
-          // Only forget the plain copy once the secret store has it.
-          await store.write(key, plain);
-          if (await store.read(key) != plain) throw StateError('Secure storage did not keep $key');
-          await _prefs.remove(key);
-          _secrets[key] = plain;
-        } else {
-          final v = await store.read(key);
-          if (v != null) _secrets[key] = v;
-        }
+      for (final e in legacy.entries) {
+        if (stored.containsKey(e.key)) continue;
+        await store.write(e.key, e.value);
+        if (await store.read(e.key) != e.value) throw StateError('Secure storage did not keep ${e.key}');
+      }
+      for (final key in legacy.keys) {
+        await _prefs.remove(key);
       }
     } catch (e) {
-      debugPrint('Secure storage unavailable, keeping preferences: $e');
-      _secretStore = PrefsSecretStore(_prefs);
-      _secrets.clear();
-      for (final key in _secretKeys) {
-        final v = _prefs.getString(key);
-        if (v != null) _secrets[key] = v;
-      }
+      debugPrint('Could not move saved sign-in details into secure storage yet: $e');
     }
   }
 
-  void _setSecret(String key, String? value) {
+  /// Uses [value] at once and stores it (or removes it, for null), in order
+  /// with every other change, so an older value can never land last. The
+  /// result fails if it couldn't be stored, so callers can say so.
+  Future<void> _setSecret(String key, String? value) {
     if (value == null) {
       _secrets.remove(key);
     } else {
       _secrets[key] = value;
     }
-    // One at a time, in order, so an older value can never land last.
     final store = _secretStore;
-    _writes = _writes.then((_) => store.write(key, value)).catchError((Object e) {
-      debugPrint('Could not save $key: $e');
+    final write = _writes.then((_) async {
+      await store.write(key, value);
+      // A plain copy an older version left must not come back on the next
+      // start, now that the secret store has the latest.
+      if (!_plain && _prefs.containsKey(key)) await _prefs.remove(key);
     });
+    _writes = write.then<void>((_) {}, onError: (Object e) => debugPrint('Could not save $key: $e'));
+    return write;
   }
 
-  /// Completes when every secret change so far has been written.
+  /// Completes when every secret change so far has been tried.
   Future<void> flushSecrets() => _writes;
 
   ExportSettings get exportDefaults {
@@ -152,18 +175,26 @@ class SettingsStore extends ChangeNotifier {
 
   String get googleClientId => _prefs.getString('googleClientId') ?? '';
   String get googleClientSecret => _secrets[_clientSecretKey] ?? '';
-  void setGoogleClient(String id, String secret) {
-    _prefs.setString('googleClientId', id.trim());
+
+  /// Takes effect at once; completes when the secret is stored, or fails if
+  /// it couldn't be.
+  Future<void> setGoogleClient(String id, String secret) async {
     final s = secret.trim();
-    _setSecret(_clientSecretKey, s.isEmpty ? null : s);
+    final stored = _setSecret(_clientSecretKey, s.isEmpty ? null : s);
     notifyListeners();
+    await _prefs.setString('googleClientId', id.trim());
+    await stored;
   }
 
   /// Saved OAuth credentials JSON (access + refresh token).
   String? get googleCredentials => _secrets[_credentialsKey];
-  set googleCredentials(String? v) {
-    _setSecret(_credentialsKey, v);
+
+  /// Takes effect at once; completes when they are stored (or removed, for
+  /// null), or fails if that couldn't be done.
+  Future<void> setGoogleCredentials(String? v) {
+    final stored = _setSecret(_credentialsKey, v);
     notifyListeners();
+    return stored;
   }
 
   String? get lastPlaylistId => _prefs.getString('lastPlaylistId');
@@ -180,7 +211,7 @@ class SettingsStore extends ChangeNotifier {
 /// Projects live in `<app documents>/Quran Clipper/projects/<id>/project.json`
 /// alongside any downloaded media and exports.
 class ProjectStore extends ChangeNotifier {
-  ProjectStore._(this.root);
+  ProjectStore._(this.root, {this.temporary = false});
   static late ProjectStore instance;
 
   /// Project ids double as folder names, so only these characters are used.
@@ -202,40 +233,89 @@ class ProjectStore extends ChangeNotifier {
     }
   }
 
-  /// Uses [root] directly. For tests and as a last resort.
-  static Future<void> initAt(Directory root) => _open(root);
+  /// Uses [root] directly. For tests and as a last resort, when [temporary]
+  /// says the system may clear it.
+  static Future<void> initAt(Directory root, {bool temporary = false}) => _open(root, temporary: temporary);
 
-  static Future<void> _open(Directory root) async {
+  static Future<void> _open(Directory root, {bool temporary = false}) async {
     await root.create(recursive: true);
-    final store = ProjectStore._(root);
+    final store = ProjectStore._(root, temporary: temporary);
     await store.load();
     instance = store;
   }
 
   final Directory root;
+
+  /// Projects are in a temporary folder the system may clear, because no
+  /// lasting one could be used. The home screen says so.
+  final bool temporary;
+
   final List<Project> projects = [];
-  final _saving = <String, Future<void>>{};
+
+  /// Each project's saves and deletion, one at a time and in order.
+  final _queue = <String, Future<void>>{};
+
+  /// Being deleted right now: no new working folders meanwhile.
+  final _deleting = <String>{};
+
+  /// Deleted for good: later saves are dropped instead of bringing it back.
   final _deleted = <String>{};
 
   static void _checkId(String id) {
     if (!isValidId(id)) throw ArgumentError.value(id, 'id', 'Not a valid project id');
   }
 
+  static FileSystemException _linked(String path) =>
+      FileSystemException('Refusing to use a project folder that links elsewhere', path);
+
+  /// The folder of project [id], directly inside [root]. Throws if a link
+  /// (to somewhere else) has been put in its place.
   Directory dirFor(String id) {
     _checkId(id);
-    return Directory(p.join(root.path, id));
+    final dir = Directory(p.join(root.path, id));
+    if (FileSystemEntity.typeSync(dir.path, followLinks: false) == FileSystemEntityType.link) throw _linked(dir.path);
+    return dir;
   }
 
-  /// Reads every project. A folder is only trusted when the project inside
+  /// [dir] really is the folder of [id] directly inside [root]: not a link,
+  /// and not anywhere else once every link on the way is followed.
+  Future<void> _checkContained(Directory dir, String id) async {
+    final type = await FileSystemEntity.type(dir.path, followLinks: false);
+    if (type == FileSystemEntityType.link) throw _linked(dir.path);
+    if (type != FileSystemEntityType.directory) return;
+    final real = await dir.resolveSymbolicLinks();
+    final rootReal = await root.resolveSymbolicLinks();
+    if (!p.equals(real, p.join(rootReal, id))) throw _linked(dir.path);
+  }
+
+  /// The folder of [id], created if needed, after checking it is the
+  /// project's own (see [_checkContained]).
+  Future<Directory> _ownDir(String id) async {
+    final dir = dirFor(id);
+    await root.create(recursive: true);
+    await _checkContained(dir, id);
+    await dir.create();
+    await _checkContained(dir, id);
+    return dir;
+  }
+
+  /// Reads every project. A folder is only trusted when it really is a
+  /// folder in [root] (not a link to one elsewhere) and the project inside
   /// names it as its own: anything else is skipped and left untouched.
   Future<void> load() async {
     final found = <Project>[];
-    await for (final e in root.list()) {
-      if (e is! Directory) continue;
+    final rootReal = await root.resolveSymbolicLinks();
+    await for (final e in root.list(followLinks: false)) {
       final name = p.basename(e.path);
+      if (e is Link) {
+        debugPrint('Skipping $name: it links somewhere else');
+        continue;
+      }
+      if (e is! Directory || !isValidId(name)) continue;
       final f = File(p.join(e.path, 'project.json'));
-      if (!isValidId(name) || !await f.exists()) continue;
       try {
+        if (!p.equals(await e.resolveSymbolicLinks(), p.join(rootReal, name))) continue;
+        if (await FileSystemEntity.type(f.path, followLinks: false) != FileSystemEntityType.file) continue;
         final project = Project.fromJson(jsonDecode(await f.readAsString()) as Map<String, dynamic>);
         if (project.id != name) {
           debugPrint('Skipping ${e.path}: it says it is project "${project.id}"');
@@ -253,14 +333,28 @@ class ProjectStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The project's folder, for its downloads and exports.
   Future<Directory> createDir(String id) {
-    if (_deleted.contains(id)) throw StateError('Project $id was deleted');
-    return dirFor(id).create(recursive: true);
+    _checkId(id);
+    if (_deleted.contains(id) || _deleting.contains(id)) throw StateError('Project $id was deleted');
+    return _ownDir(id);
+  }
+
+  /// Runs [fn] after everything already queued for project [id].
+  Future<void> _enqueue(String id, Future<void> Function() fn) {
+    final next = (_queue[id] ?? Future<void>.value()).catchError((Object _) {}).then((_) => fn());
+    _queue[id] = next;
+    unawaited(next.then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
+      if (identical(_queue[id], next)) _queue.remove(id);
+    }));
+    return next;
   }
 
   /// Saves [project]. Saves of one project happen one at a time, in order,
-  /// each through its own temporary file, and a save that arrives after the
-  /// project was deleted is dropped instead of bringing it back.
+  /// each through its own temporary file. A save that arrives while the
+  /// project is being deleted waits to see how that goes: it is dropped if
+  /// the project was deleted, instead of bringing it back, and saved if the
+  /// deletion failed.
   Future<void> save(Project project) {
     final id = project.id;
     _checkId(id);
@@ -268,21 +362,18 @@ class ProjectStore extends ChangeNotifier {
     project.updated = DateTime.now();
     // What the project is now, not when this save gets its turn.
     final json = const JsonEncoder.withIndent('  ').convert(project.toJson());
-    final next = (_saving[id] ?? Future<void>.value()).catchError((Object _) {}).then((_) => _write(project, json));
-    _saving[id] = next;
-    unawaited(next.then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
-      if (identical(_saving[id], next)) _saving.remove(id);
-    }));
-    return next;
+    return _enqueue(id, () => _write(project, json));
   }
 
   Future<void> _write(Project project, String json) async {
     if (_deleted.contains(project.id)) return;
-    final dir = await dirFor(project.id).create(recursive: true);
+    final dir = await _ownDir(project.id);
     final f = File(p.join(dir.path, 'project.json'));
     final tmp = File(p.join(dir.path, 'project.${newId()}.tmp'));
     try {
       await tmp.writeAsString(json, flush: true);
+      // Replaces project.json itself, even if it was a link: never what a
+      // link points to.
       await tmp.rename(f.path);
     } catch (_) {
       try {
@@ -300,28 +391,24 @@ class ProjectStore extends ChangeNotifier {
   /// that live outside the folder (picked local files) are left alone.
   Future<void> delete(Project project) => deleteById(project.id);
 
-  Future<void> deleteById(String id) async {
+  /// Deletes project [id], after any save already on its way. If deleting
+  /// fails the project stays, still listed and still saved as it changes,
+  /// and the error is passed on to be shown.
+  Future<void> deleteById(String id) {
     _checkId(id);
-    _deleted.add(id);
-    // Let a save that's already writing finish, so it can't recreate the
-    // folder after it's gone.
-    final pending = _saving[id];
-    if (pending != null) {
+    _deleting.add(id);
+    return _enqueue(id, () async {
       try {
-        await pending;
-      } catch (_) {}
-    }
-    final dir = dirFor(id);
-    if (await dir.exists()) {
-      final rootPath = await root.resolveSymbolicLinks();
-      final real = await dir.resolveSymbolicLinks();
-      if (!p.equals(p.dirname(real), rootPath) || p.basename(real) != id) {
-        throw FileSystemException('Refusing to delete a folder outside the projects folder', real);
+        final dir = Directory(p.join(root.path, id));
+        await _checkContained(dir, id);
+        if (await dir.exists()) await dir.delete(recursive: true);
+        _deleted.add(id);
+      } finally {
+        _deleting.remove(id);
       }
-      await Directory(real).delete(recursive: true);
-    }
-    projects.removeWhere((e) => e.id == id);
-    notifyListeners();
+      projects.removeWhere((e) => e.id == id);
+      notifyListeners();
+    });
   }
 
   bool ownsFile(Project project, String path) => p.isWithin(dirFor(project.id).path, path);

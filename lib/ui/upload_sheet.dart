@@ -7,19 +7,38 @@ import '../services/storage.dart';
 import '../services/youtube_service.dart';
 import 'settings_screen.dart';
 
+/// Opens [UploadSheet] for [videoPath]. It can only be closed with its own
+/// buttons or Back, and neither works while an upload or playlist step is
+/// running, so a video that's on YouTube is never forgotten and uploaded
+/// twice. There is no drag handle: Flutter lets a handle drag the sheet away
+/// even when dragging is turned off.
+Future<void> showUploadSheet(BuildContext context,
+        {required String videoPath, required String title, required String description, YouTubeService? service}) =>
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: false,
+      isDismissible: false,
+      enableDrag: false,
+      builder: (_) => UploadSheet(videoPath: videoPath, title: title, description: description, service: service),
+    );
+
 /// Sign in, choose title / playlist, and upload one video.
 class UploadSheet extends StatefulWidget {
-  const UploadSheet({super.key, required this.videoPath, required this.title, required this.description});
+  const UploadSheet({super.key, required this.videoPath, required this.title, required this.description, this.service});
   final String videoPath;
   final String title;
   final String description;
+
+  /// The real service by default; a stand-in for tests.
+  final YouTubeService? service;
 
   @override
   State<UploadSheet> createState() => _UploadSheetState();
 }
 
 class _UploadSheetState extends State<UploadSheet> {
-  final yt = YouTubeService.instance;
+  late final YouTubeService yt = widget.service ?? YouTubeService.instance;
   late final _title = TextEditingController(text: widget.title);
   late final _desc = TextEditingController(text: widget.description);
   String _privacy = SettingsStore.instance.youtubePrivacy;
@@ -134,11 +153,29 @@ class _UploadSheetState extends State<UploadSheet> {
         if (mounted) setState(() => _uploaded = result);
       });
 
-  Future<void> _retryPlaylist() => _guard(() async {
+  /// Adds the video that's already on YouTube to the playlist, without
+  /// uploading it again. With [signInFirst] (the sign-in expired meanwhile)
+  /// signs in again first.
+  Future<void> _retryPlaylist({bool signInFirst = false}) => _guard(() async {
         final done = _uploaded!;
-        await yt.addToPlaylist(done.videoId, done.playlistId!);
+        try {
+          if (signInFirst) await yt.signIn();
+          await yt.addToPlaylist(done.videoId, done.playlistId!);
+        } catch (e) {
+          if (mounted) setState(() => _uploaded = UploadResult(videoId: done.videoId, playlistId: done.playlistId, playlistError: e));
+          rethrow;
+        }
         if (mounted) setState(() => _uploaded = UploadResult(videoId: done.videoId, playlistId: done.playlistId));
       });
+
+  Future<void> _signOut() async {
+    try {
+      await yt.signOut();
+    } catch (e) {
+      if (mounted) setState(() => _error = 'Signed out, but the saved sign-in could not be removed from this device: $e');
+    }
+    if (mounted) setState(() => _playlists = null);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -150,7 +187,7 @@ class _UploadSheetState extends State<UploadSheet> {
         padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
         child: SafeArea(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -200,11 +237,20 @@ class _UploadSheetState extends State<UploadSheet> {
             style: TextStyle(color: t.colorScheme.error),
           ),
           const SizedBox(height: 8),
-          OutlinedButton.icon(
-            onPressed: _busy ? null : _retryPlaylist,
-            icon: const Icon(Icons.playlist_add),
-            label: const Text('Retry adding to playlist'),
-          ),
+          // The sign-in may have expired since: then sign in again here,
+          // keeping the uploaded video, and only add it to the playlist.
+          if (yt.isSignedIn)
+            OutlinedButton.icon(
+              onPressed: _busy ? null : _retryPlaylist,
+              icon: const Icon(Icons.playlist_add),
+              label: const Text('Retry adding to playlist'),
+            )
+          else
+            OutlinedButton.icon(
+              onPressed: _busy ? null : () => _retryPlaylist(signInFirst: true),
+              icon: const Icon(Icons.login),
+              label: const Text('Sign in & retry adding to playlist'),
+            ),
         ],
         const SizedBox(height: 16),
         FilledButton.icon(
@@ -243,12 +289,7 @@ class _UploadSheetState extends State<UploadSheet> {
           const SizedBox(width: 6),
           Expanded(child: Text(yt.channelTitle!, style: t.textTheme.bodyMedium)),
           TextButton(
-            onPressed: _busy
-                ? null
-                : () async {
-                    await yt.signOut();
-                    if (mounted) setState(() => _playlists = null);
-                  },
+            onPressed: _busy ? null : _signOut,
             child: const Text('Sign out'),
           ),
         ]),

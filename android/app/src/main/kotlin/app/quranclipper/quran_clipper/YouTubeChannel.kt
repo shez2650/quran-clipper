@@ -1,6 +1,7 @@
 package app.quranclipper.quran_clipper
 
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import com.yausername.youtubedl_android.YoutubeDL
@@ -65,7 +66,9 @@ object YouTubeChannel {
 
     private fun handle(app: Context, channel: MethodChannel, call: MethodCall, reply: Reply) {
         when (call.method) {
-            "runtimeCheck" -> submit(reply, null) { runtimeCheck(app, call.argument<String>("projectDir")) }
+            "runtimeCheck" -> submit(reply, null) {
+                runtimeCheck(app, call.argument<String>("projectDir"), call.argument<Boolean>("legacyProcessWait") ?: false)
+            }
             "validateDownloadFolder" ->
                 reply.success(validateDownloadFolder(app, call.argument<String>("directory")) != null)
             "cancel" -> cancel(call.argument<String>("requestId"), reply)
@@ -282,38 +285,10 @@ object YouTubeChannel {
     }
 
     /**
-     * App-private storage: files, the Flutter documents folder
-     * (`app_flutter`, where projects live), cache and no-backup files.
+     * [path] made canonical if it lies strictly inside app-private storage
+     * (see [AppStorage.inside]), else null.
      */
-    private fun storageRoots(app: Context): List<File> = listOf(
-        app.filesDir,
-        app.getDir("flutter", Context.MODE_PRIVATE),
-        app.cacheDir,
-        app.noBackupFilesDir,
-    )
-
-    /**
-     * [path] made canonical if it lies strictly inside app-private storage,
-     * else null. Symbolic links and `..` are resolved first, so neither can
-     * lead outside.
-     */
-    fun validateDownloadFolder(app: Context, path: String?): File? {
-        if (path.isNullOrBlank() || path.indexOf('\u0000') >= 0) return null
-        val folder = try {
-            File(path).canonicalFile
-        } catch (e: IOException) {
-            return null
-        }
-        for (root in storageRoots(app)) {
-            val prefix = try {
-                root.canonicalPath + File.separator
-            } catch (e: IOException) {
-                continue
-            }
-            if (folder.path.startsWith(prefix)) return folder
-        }
-        return null
-    }
+    fun validateDownloadFolder(app: Context, path: String?): File? = AppStorage.inside(app, path)
 
     private fun sha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -402,8 +377,32 @@ object YouTubeChannel {
         }
     }
 
+    /**
+     * Waits up to [seconds] for [process] to finish. `waitFor` with a timeout
+     * only exists from Android 8 (API 26); before that (or with [legacy], to
+     * test that path on a newer device) its exit value is polled instead.
+     */
+    private fun waitFor(process: Process, seconds: Long, legacy: Boolean): Boolean {
+        if (!legacy && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) return process.waitFor(seconds, TimeUnit.SECONDS)
+        val deadline = SystemClock.elapsedRealtime() + seconds * 1000
+        while (true) {
+            try {
+                process.exitValue()
+                return true
+            } catch (_: IllegalThreadStateException) {
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) return false
+            Thread.sleep(25)
+        }
+    }
+
+    /** Ends [process]; `destroyForcibly` only exists from Android 8 (API 26). */
+    private fun kill(process: Process, legacy: Boolean) {
+        if (!legacy && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) process.destroyForcibly() else process.destroy()
+    }
+
     /** Runs a short check command and returns its trimmed output. */
-    private fun runCheck(command: List<String>, seconds: Long): Pair<Int, String> {
+    private fun runCheck(command: List<String>, seconds: Long, legacy: Boolean = false): Pair<Int, String> {
         val process = ProcessBuilder(command).redirectErrorStream(true).start()
         val output = StringBuilder()
         val reader = Thread {
@@ -415,8 +414,8 @@ object YouTubeChannel {
             isDaemon = true
             start()
         }
-        if (!process.waitFor(seconds, TimeUnit.SECONDS)) {
-            process.destroyForcibly()
+        if (!waitFor(process, seconds, legacy)) {
+            kill(process, legacy)
             throw IOException("${command.first()} did not respond")
         }
         reader.join(2000)
@@ -428,12 +427,13 @@ object YouTubeChannel {
      * integration test: the pinned yt-dlp's version; whether QuickJS runs;
      * whether Python can import the yt-dlp-ejs challenge solver (from yt-dlp's
      * own verbose report, which lists the optional libraries it imported); and
-     * whether [projectDir] would be accepted as a download folder.
+     * whether [projectDir] would be accepted as a download folder. [legacyWait]
+     * runs the QuickJS check the way Android 7 (API 24-25) has to.
      */
-    private fun runtimeCheck(app: Context, projectDir: String?): Map<String, Any?> {
+    private fun runtimeCheck(app: Context, projectDir: String?, legacyWait: Boolean): Map<String, Any?> {
         prepare(app)
         val qjs = File(app.applicationInfo.nativeLibraryDir, "libqjs.so")
-        val (jsExit, jsOutput) = runCheck(listOf(qjs.path, "-e", "print('QURAN_CLIPPER_JS_OK')"), 10)
+        val (jsExit, jsOutput) = runCheck(listOf(qjs.path, "-e", "print('QURAN_CLIPPER_JS_OK')"), 10, legacyWait)
         val version = YoutubeDL.execute(YoutubeDLRequest("--version")).out.trim()
         // The official file is a zip behind a "#!/usr/bin/env python3" line,
         // which Android 14+'s ZipFile refuses, so look for the entry's name.
@@ -458,6 +458,7 @@ object YouTubeChannel {
             "jsRuntimes" to jsRuntimes,
             "projectDir" to projectDir,
             "projectDirAccepted" to (projectDir != null && validateDownloadFolder(app, projectDir) != null),
+            "legacyProcessWait" to legacyWait,
             "abis" to android.os.Build.SUPPORTED_ABIS.joinToString(","),
         )
     }

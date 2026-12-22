@@ -80,7 +80,7 @@ flutter run           # macOS / Windows / connected Android phone
 flutter build apk --release --target-platform android-arm64 --android-project-arg=abiFilters=arm64-v8a
 ```
 
-Every push to `main` and every pull request runs the tests, a debug-signed Android build and the packaged Android downloader on an emulator in GitHub Actions. Pushing a tag such as `v1.0.5` also builds macOS and Windows and attaches all three to a GitHub release.
+Every push to `main` and every pull request runs the tests, a debug-signed Android build and the packaged Android downloader on an emulator in GitHub Actions. Pushing a tag such as `v1.0.5` also builds macOS and Windows and attaches all three to a GitHub release; the signed APK is only built and attached once the emulator checks have passed too.
 
 The Android release signing key is *not* in the repo:
 - Locally, `android/key.properties` points to it.
@@ -92,7 +92,7 @@ Keep a backup of the key. Without it, future APKs can't install over an existing
 
 | Piece | Package |
 |---|---|
-| Cutting, joining, encoding | `ffmpeg_kit_flutter_new` (FFmpeg 8, same build on all platforms). Graphs are built in [lib/core/render.dart](lib/core/render.dart): the sound is rendered once, and footage is cut per part from its own seek point on a 30 fps frame grid so picture and sound stay in sync |
+| Cutting, joining, encoding | `ffmpeg_kit_flutter_new` (FFmpeg 8, same build on all platforms). Graphs are built in [lib/core/render.dart](lib/core/render.dart): the sound is rendered once, and footage is cut per part from its own seek point on a 30 fps frame grid so picture and sound stay in sync. Long footage exports are made in batches of a few parts and joined without encoding again, so memory use stays bounded |
 | Playback | `media_kit` (mpv) |
 | YouTube download | Bundled yt-dlp + Deno on Windows/macOS; packaged yt-dlp/Python/QuickJS on Android |
 | Google sign-in | Loopback OAuth (`googleapis_auth`), the same flow on every device |

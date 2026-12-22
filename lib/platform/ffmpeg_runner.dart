@@ -6,16 +6,39 @@ import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit_config.dart';
 import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../core/cancellation.dart';
 import '../core/render.dart' show filterScriptOptionClassic, filterScriptOptionModern;
 export '../core/cancellation.dart';
 
 class MediaInfo {
-  const MediaInfo({required this.duration, required this.hasAudio, required this.hasVideo});
+  const MediaInfo({
+    required this.duration,
+    required this.hasAudio,
+    required this.hasVideo,
+    this.videoDuration,
+    this.videoHeight,
+  });
   final double duration;
   final bool hasAudio;
   final bool hasVideo;
+
+  /// Length and height of the picture (not cover art), when known.
+  final double? videoDuration;
+  final int? videoHeight;
+}
+
+/// Asks [cancel] to stop an FFmpegKit session without letting a failure to
+/// do so (thrown at once or later) go unhandled: [onError] hears about it,
+/// and the caller's give-up timer still ends the wait.
+void cancelQuietly(Future<void> Function() cancel, {void Function(Object error)? onError}) {
+  void report(Object e) => onError != null ? onError(e) : debugPrint('Could not cancel ffmpeg: $e');
+  try {
+    unawaited(cancel().then<void>((_) {}, onError: (Object e) => report(e)));
+  } catch (e) {
+    report(e);
+  }
 }
 
 class FfmpegException implements Exception {
@@ -114,7 +137,7 @@ class KitFfmpegRunner extends FfmpegRunner {
     Timer? giveUp;
     void stop() {
       if (done.isCompleted) return;
-      FFmpegKit.cancel(session.getSessionId());
+      cancelQuietly(() => FFmpegKit.cancel(session.getSessionId()));
       // FFmpeg can't stop while the system is holding up a file it's opening,
       // for instance behind a macOS privacy prompt. Don't make the user wait.
       giveUp ??= Timer(cancelGiveUpAfter, () {
@@ -148,15 +171,18 @@ class KitFfmpegRunner extends FfmpegRunner {
       throw FfmpegException('Could not read this file. Is it an audio or video file?', log);
     }
     final streams = info.getStreams();
+    // Cover art in MP3/M4A shows up as a one-frame video stream.
+    final picture = streams.where((s) {
+      if (s.getType() != 'video') return false;
+      final disposition = s.getProperty('disposition');
+      return !(disposition is Map && disposition['attached_pic'] == 1);
+    }).firstOrNull;
     return MediaInfo(
       duration: double.tryParse(info.getDuration() ?? '') ?? 0,
       hasAudio: streams.any((s) => s.getType() == 'audio'),
-      hasVideo: streams.any((s) {
-        if (s.getType() != 'video') return false;
-        // Cover art in MP3/M4A shows up as a one-frame video stream.
-        final disposition = s.getProperty('disposition');
-        return !(disposition is Map && disposition['attached_pic'] == 1);
-      }),
+      hasVideo: picture != null,
+      videoDuration: picture == null ? null : double.tryParse('${picture.getProperty('duration')}'),
+      videoHeight: picture?.getHeight(),
     );
   }
 }
@@ -223,15 +249,21 @@ class ProcessFfmpegRunner extends FfmpegRunner {
   @override
   Future<MediaInfo> probe(String path) async {
     final r = await Process.run(ffprobe, [
-      '-v', 'error', '-show_entries', 'format=duration:stream=codec_type:stream_disposition=attached_pic', '-of', 'json', path,
+      '-v', 'error', '-show_entries',
+      'format=duration:stream=codec_type,duration,height:stream_disposition=attached_pic', '-of', 'json', path,
     ]);
     if (r.exitCode != 0) throw FfmpegException('Could not read this file.', r.stderr as String);
     final j = jsonDecode(r.stdout as String) as Map<String, dynamic>;
     final streams = ((j['streams'] as List?) ?? []).cast<Map>();
+    final picture = streams
+        .where((s) => s['codec_type'] == 'video' && (s['disposition'] as Map?)?['attached_pic'] != 1)
+        .firstOrNull;
     return MediaInfo(
       duration: double.tryParse(((j['format'] as Map?)?['duration'] ?? '').toString()) ?? 0,
       hasAudio: streams.any((s) => s['codec_type'] == 'audio'),
-      hasVideo: streams.any((s) => s['codec_type'] == 'video' && (s['disposition'] as Map?)?['attached_pic'] != 1),
+      hasVideo: picture != null,
+      videoDuration: picture == null ? null : double.tryParse('${picture['duration']}'),
+      videoHeight: (picture?['height'] as num?)?.toInt(),
     );
   }
 }

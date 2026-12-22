@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 /// Keeps the app running in the background on Android while [work] runs, by
@@ -9,6 +10,13 @@ import 'package:flutter/services.dart';
 class StayAwake {
   static const _channel = MethodChannel('quran_clipper/keep_alive');
   static int _active = 0;
+
+  /// Whether the service is running and holding its wake lock, for tests.
+  @visibleForTesting
+  static Future<({bool running, bool locks})> status() async {
+    final r = await _channel.invokeMapMethod<String, bool>('status') ?? const {};
+    return (running: r['running'] ?? false, locks: r['locks'] ?? false);
+  }
 
   static Future<T> during<T>(String text, Future<T> Function() work) async {
     if (!Platform.isAndroid) return work();

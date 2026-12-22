@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -9,6 +11,8 @@ import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:quran_clipper/core/models.dart';
 import 'package:quran_clipper/services/diagnostics.dart';
 import 'package:quran_clipper/services/storage.dart';
+import 'package:quran_clipper/services/youtube_service.dart';
+import 'package:quran_clipper/ui/home_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Paths extends Fake with MockPlatformInterfaceMixin implements PathProviderPlatform {
@@ -35,6 +39,24 @@ class _SlowSecrets implements SecretStore {
   Future<void> write(String key, String? value) async {
     await Future<void>.delayed(Duration(milliseconds: value == 'first' ? 30 : 1));
     writes.add('$key=$value');
+    if (value == null) {
+      values.remove(key);
+    } else {
+      values[key] = value;
+    }
+  }
+}
+
+/// A secret store that refuses to write or delete the keys in [failing].
+class _FlakySecrets implements SecretStore {
+  _FlakySecrets({Set<String>? failing}) : failing = failing ?? {};
+  final Set<String> failing;
+  final values = <String, String>{};
+  @override
+  Future<String?> read(String key) async => values[key];
+  @override
+  Future<void> write(String key, String? value) async {
+    if (failing.contains(key)) throw PlatformException(code: 'secure_store', message: 'Keystore is busy');
     if (value == null) {
       values.remove(key);
     } else {
@@ -161,6 +183,51 @@ void main() {
       expect(File(p.join(target.path, 'keep.txt')).readAsStringSync(), 'keep');
     }, skip: Platform.isWindows ? 'symbolic links need extra rights on Windows' : null);
 
+    test('a project folder that links elsewhere is neither loaded nor saved through', () async {
+      final root = ProjectStore.instance.root.path;
+      final elsewhere = await Directory(p.join(dir.path, 'elsewhere')).create();
+      final json = File(p.join(elsewhere.path, 'project.json'))
+        ..writeAsStringSync(jsonEncode(_project('linked', title: 'Outside').toJson()));
+      await Link(p.join(root, 'linked')).create(elsewhere.path);
+      // A real folder whose project.json links to a file elsewhere.
+      final real = await Directory(p.join(root, 'jsonlink')).create();
+      final outsideJson = File(p.join(dir.path, 'outside.json'))
+        ..writeAsStringSync(jsonEncode(_project('jsonlink', title: 'Outside too').toJson()));
+      await Link(p.join(real.path, 'project.json')).create(outsideJson.path);
+
+      await ProjectStore.instance.load();
+      expect(ProjectStore.instance.projects.map((e) => e.id), isNot(anyOf(contains('linked'), contains('jsonlink'))));
+      await expectLater(ProjectStore.instance.save(_project('linked', title: 'Overwritten')), throwsA(isA<FileSystemException>()));
+      expect((jsonDecode(json.readAsStringSync()) as Map)['title'], 'Outside');
+      expect(() => ProjectStore.instance.dirFor('linked'), throwsA(isA<FileSystemException>()));
+      await expectLater(ProjectStore.instance.createDir('linked'), throwsA(isA<FileSystemException>()));
+      // Saving into the real folder replaces the link, never what it points to.
+      await ProjectStore.instance.save(_project('jsonlink', title: 'Saved here'));
+      expect((jsonDecode(outsideJson.readAsStringSync()) as Map)['title'], 'Outside too');
+      expect(FileSystemEntity.isLinkSync(p.join(real.path, 'project.json')), isFalse);
+    }, skip: Platform.isWindows ? 'symbolic links need extra rights on Windows' : null);
+
+    test('a deletion that fails leaves the project listed and still saving', () async {
+      final project = _project('survivor');
+      await ProjectStore.instance.save(project);
+      final folder = ProjectStore.instance.dirFor('survivor');
+      final moved = await folder.rename(p.join(dir.path, 'moved away'));
+      await Link(folder.path).create(moved.path);
+      await expectLater(ProjectStore.instance.delete(project), throwsA(isA<FileSystemException>()));
+      expect(ProjectStore.instance.projects.map((e) => e.id), contains('survivor'));
+      // Put the real folder back, then carry on editing.
+      await Link(folder.path).delete();
+      await moved.rename(folder.path);
+      await ProjectStore.instance.save(project..title = 'Edited afterwards');
+      final saved = jsonDecode(File(p.join(folder.path, 'project.json')).readAsStringSync()) as Map;
+      expect(saved['title'], 'Edited afterwards');
+      expect(await ProjectStore.instance.createDir('survivor'), isA<Directory>());
+      // And it can still be deleted for real.
+      await ProjectStore.instance.delete(project);
+      expect(folder.existsSync(), isFalse);
+      expect(ProjectStore.instance.projects.map((e) => e.id), isNot(contains('survivor')));
+    }, skip: Platform.isWindows ? 'symbolic links need extra rights on Windows' : null);
+
     test('saves of one project land in order, each through its own temporary file', () async {
       final project = _project('order');
       final saves = <Future<void>>[];
@@ -223,20 +290,86 @@ void main() {
     test('writes land in the order they were made', () async {
       final secrets = _SlowSecrets();
       await SettingsStore.init(secrets: secrets);
-      SettingsStore.instance.googleCredentials = 'first';
-      SettingsStore.instance.googleCredentials = 'second';
+      unawaited(SettingsStore.instance.setGoogleCredentials('first'));
+      unawaited(SettingsStore.instance.setGoogleCredentials('second'));
       expect(SettingsStore.instance.googleCredentials, 'second');
       await SettingsStore.instance.flushSecrets();
       expect(secrets.writes, ['googleCredentials=first', 'googleCredentials=second']);
       expect(secrets.values['googleCredentials'], 'second');
     });
 
-    test('a broken secret store keeps the plain preferences instead of signing out', () async {
+    test('a broken secret store keeps the plain sign-in, and never writes anything new in plain text', () async {
       SharedPreferences.setMockInitialValues({'googleCredentials': '{"kept":true}'});
       await SettingsStore.init(secrets: _BrokenSecrets());
       expect(SettingsStore.instance.googleCredentials, '{"kept":true}');
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getString('googleCredentials'), '{"kept":true}');
+      await expectLater(SettingsStore.instance.setGoogleCredentials('{"new":true}'), throwsA(isA<PlatformException>()));
+      expect(prefs.getString('googleCredentials'), '{"kept":true}', reason: 'the new sign-in is not saved in plain text');
+    });
+
+    test('a move that fails part-way loses nothing, and never falls back to plain text', () async {
+      SharedPreferences.setMockInitialValues({'googleClientSecret': 's3cret', 'googleCredentials': '{"a":1}', 'googleClientId': 'id'});
+      final secrets = _FlakySecrets(failing: {'googleCredentials'});
+      await SettingsStore.init(secrets: secrets);
+      final prefs = await SharedPreferences.getInstance();
+      // The client secret was copied in, the sign-in wasn't: both still work...
+      expect(secrets.values['googleClientSecret'], 's3cret');
+      expect(SettingsStore.instance.googleClientSecret, 's3cret');
+      expect(SettingsStore.instance.googleCredentials, '{"a":1}');
+      // ...and no plain copy is removed until all of them are safely moved.
+      expect(prefs.getString('googleClientSecret'), 's3cret');
+      expect(prefs.getString('googleCredentials'), '{"a":1}');
+
+      // A failed save is reported, and nothing new goes into plain text.
+      await expectLater(SettingsStore.instance.setGoogleCredentials('{"b":2}'), throwsA(isA<PlatformException>()));
+      expect(prefs.getString('googleCredentials'), '{"a":1}');
+
+      // Once the store works, a new sign-in goes there and the stale plain
+      // copy goes.
+      secrets.failing.clear();
+      await SettingsStore.instance.setGoogleCredentials('{"c":3}');
+      expect(secrets.values['googleCredentials'], '{"c":3}');
+      expect(prefs.getString('googleCredentials'), isNull);
+
+      // The next start finishes the move.
+      await SettingsStore.init(secrets: secrets);
+      expect(prefs.getString('googleClientSecret'), isNull);
+      expect(SettingsStore.instance.googleClientSecret, 's3cret');
+      expect(SettingsStore.instance.googleCredentials, '{"c":3}');
+    });
+
+    test('a stale plain copy never hides a newer stored sign-in', () async {
+      SharedPreferences.setMockInitialValues({'googleCredentials': '{"old":1}'});
+      final secrets = _FlakySecrets()..values['googleCredentials'] = '{"new":2}';
+      await SettingsStore.init(secrets: secrets);
+      expect(SettingsStore.instance.googleCredentials, '{"new":2}');
+      expect(secrets.values['googleCredentials'], '{"new":2}');
+      expect((await SharedPreferences.getInstance()).getString('googleCredentials'), isNull);
+    });
+
+    test('signing out says so when the saved sign-in could not be removed', () async {
+      final secrets = _FlakySecrets()..values['googleCredentials'] = '{"token":1}';
+      await SettingsStore.init(secrets: secrets);
+      expect(YouTubeService.instance.isSignedIn, isTrue);
+      secrets.failing.add('googleCredentials');
+      await expectLater(YouTubeService.instance.signOut(), throwsA(isA<PlatformException>()));
+      expect(YouTubeService.instance.isSignedIn, isFalse, reason: 'signed out for now');
+      expect(secrets.values['googleCredentials'], '{"token":1}', reason: 'still saved, which the user is told');
+      secrets.failing.clear();
+      await YouTubeService.instance.signOut();
+      expect(secrets.values, isEmpty);
+    });
+
+    test('a test can keep its secrets apart from the real ones', () async {
+      SharedPreferences.setMockInitialValues({'googleCredentials': 'real', 'qcTest_googleCredentials': 'test'});
+      final secrets = _FlakySecrets();
+      await SettingsStore.init(secrets: secrets, keyPrefix: 'qcTest_');
+      expect(SettingsStore.instance.googleCredentials, 'test');
+      await SettingsStore.instance.setGoogleCredentials(null);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('googleCredentials'), 'real');
+      expect(secrets.values.keys, isEmpty);
     });
   });
 
@@ -256,5 +389,44 @@ void main() {
       final version = RegExp(r'^version:\s*([^+\s]+)', multiLine: true).firstMatch(pubspec)!.group(1);
       expect(appVersion, version);
     });
+  });
+
+  group('home screen', () {
+    Future<void> show(WidgetTester t) async {
+      await t.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await t.pump();
+    }
+
+    testWidgets('says nothing about storage when projects are in their usual folder', (t) async {
+      await show(t);
+      expect(find.byType(TemporaryStorageWarning), findsNothing);
+    });
+
+    testWidgets('says when projects are in a temporary folder', (t) async {
+      await t.runAsync(() => ProjectStore.initAt(Directory(p.join(dir.path, 'Temporary')), temporary: true));
+      await show(t);
+      expect(find.byType(TemporaryStorageWarning), findsOneWidget);
+      expect(find.textContaining('may clear it'), findsOneWidget);
+    });
+
+    testWidgets('a deletion that fails is reported, and the project stays', (t) async {
+      final project = _project('stuck', title: 'Stuck project');
+      await t.runAsync(() async {
+        await ProjectStore.instance.save(project);
+        final folder = ProjectStore.instance.dirFor('stuck');
+        final moved = await folder.rename(p.join(dir.path, 'stuck moved'));
+        await Link(folder.path).create(moved.path);
+      });
+      await show(t);
+      await t.tap(find.byType(PopupMenuButton<String>));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Delete').last);
+      await t.pumpAndSettle();
+      await t.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 200)));
+      await t.pumpAndSettle();
+      expect(find.textContaining('Could not delete "Stuck project"'), findsOneWidget);
+      expect(find.text('Stuck project'), findsOneWidget);
+    }, skip: Platform.isWindows);
   });
 }

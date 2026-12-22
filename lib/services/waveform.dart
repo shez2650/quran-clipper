@@ -25,23 +25,39 @@ class Waveform {
 
   double get duration => peaks.length / peaksPerSecond;
 
-  /// The loudest peak from [t0] to [t1] seconds, reading at most a few dozen
-  /// values whatever the span.
+  /// The loudest peak from [t0] to [t1] seconds, reading at most a few
+  /// dozen values per level whatever the span.
+  ///
+  /// Coarse values are only used where the whole stretch they stand for is
+  /// inside the span; the ragged ends are read from finer levels, down to
+  /// single peaks, so a loud moment just outside the span never shows in it.
   double maxBetween(double t0, double t1) {
     final from = t0 * peaksPerSecond, to = t1 * peaksPerSecond;
     if (to <= 0 || from >= peaks.length) return 0;
-    // The coarsest level that still has a few values in this span.
-    var level = 0, factor = 1;
-    while (level + 1 < levels.length && (to - from) / (factor * levelFactor) >= 4) {
-      level++;
-      factor *= levelFactor;
-    }
-    final values = levels[level];
-    final i0 = max(0, (from / factor).floor());
-    final i1 = min(values.length, max(i0 + 1, (to / factor).ceil()));
+    var lo = max(0, from.floor());
+    var hi = min(peaks.length, max(lo + 1, to.ceil()));
     var m = 0.0;
-    for (var i = i0; i < i1; i++) {
-      if (values[i] > m) m = values[i];
+    for (var level = 0; lo < hi; level++) {
+      final values = levels[level];
+      if (level + 1 == levels.length) {
+        for (var i = lo; i < hi; i++) {
+          if (values[i] > m) m = values[i];
+        }
+        break;
+      }
+      // Values at this level up to where the next level's stretches line up.
+      while (lo < hi && lo % levelFactor != 0) {
+        if (values[lo] > m) m = values[lo];
+        lo++;
+      }
+      // At the very end the next level's last value may stand for fewer.
+      while (lo < hi && hi % levelFactor != 0 && hi != values.length) {
+        hi--;
+        if (values[hi] > m) m = values[hi];
+      }
+      if (lo >= hi) break;
+      lo ~/= levelFactor;
+      hi = (hi + levelFactor - 1) ~/ levelFactor;
     }
     return m;
   }

@@ -28,6 +28,16 @@ void main() {
     expect(status['projectDirAccepted'], true);
   });
 
+  testWidgets('the runtime check also works the way Android 7 waits for a process', (tester) async {
+    if (!Platform.isAndroid) return;
+    // Android 7 (API 24-25) has no Process.waitFor(timeout) or
+    // destroyForcibly(): the check polls the exit value there instead.
+    final status = await AndroidYouTube().runtimeCheck(legacyProcessWait: true);
+    expect(status['legacyProcessWait'], true);
+    expect(status['quickjs'], true);
+    expect(status['version'], '2026.10.26');
+  });
+
   testWidgets('downloads are only allowed inside app-private storage', (tester) async {
     if (!Platform.isAndroid) return;
     await ProjectStore.init();

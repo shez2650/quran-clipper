@@ -23,6 +23,11 @@ import android.util.Log
  * It enters the foreground as soon as it's created, so a start followed at
  * once by a stop can never miss Android's deadline for doing so, and it holds
  * a partial wake lock and a Wi-Fi lock while it runs.
+ *
+ * Starts and stops arrive as intents, in order. A stop only takes effect if
+ * no start has been sent since ([stopSelfResult]): when one job ends just as
+ * the next begins, the first job's stop can't end the second one's
+ * protection.
  */
 class KeepAliveService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
@@ -37,9 +42,16 @@ class KeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            shutDown()
-        } else {
-            promote(intent?.getStringExtra(EXTRA_TEXT) ?: DEFAULT_TEXT)
+            // False when a newer start has been sent since this stop: that
+            // job is still running, so keep everything as it is.
+            if (stopSelfResult(startId)) {
+                releaseLocks()
+                running = false
+            } else {
+                Log.i(TAG, "Ignoring a stop sent before a newer start")
+            }
+        } else if (promote(intent?.getStringExtra(EXTRA_TEXT) ?: DEFAULT_TEXT)) {
+            acquireLocks()
         }
         return START_NOT_STICKY
     }
@@ -47,8 +59,13 @@ class KeepAliveService : Service() {
     /** Android 15+ ends long dataSync work after its daily allowance. */
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "Background time allowance used up; stopping")
-        shutDown()
-        stopSelf(startId)
+        releaseLocks()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not leave the foreground", e)
+        }
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -77,17 +94,10 @@ class KeepAliveService : Service() {
         }
     }
 
-    private fun shutDown() {
-        releaseLocks()
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not leave the foreground", e)
-        }
-        stopSelf()
-    }
-
+    /** Takes the locks, unless they are already held. */
     private fun acquireLocks() {
+        if (wakeLock?.isHeld == true && wifiLock?.isHeld == true) return
+        releaseLocks()
         try {
             val power = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "QuranClipper:work").apply {
@@ -112,6 +122,7 @@ class KeepAliveService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "No Wi-Fi lock", e)
         }
+        locksHeld = wakeLock?.isHeld == true
     }
 
     private fun releaseLocks() {
@@ -127,6 +138,7 @@ class KeepAliveService : Service() {
             Log.w(TAG, "Could not release the Wi-Fi lock", e)
         }
         wifiLock = null
+        locksHeld = false
     }
 
     private fun buildNotification(text: String): Notification {
@@ -166,6 +178,12 @@ class KeepAliveService : Service() {
 
         @Volatile
         private var running = false
+
+        @Volatile
+        private var locksHeld = false
+
+        /** Whether the service is in the foreground and holds its wake lock. */
+        fun status(): Map<String, Boolean> = mapOf("running" to running, "locks" to locksHeld)
 
         /** Whether a start was asked for that no stop has followed yet. */
         @Volatile

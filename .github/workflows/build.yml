@@ -74,10 +74,12 @@ jobs:
           name: android
           path: ci-debug-signed-android.apk
 
-  # Tags only: the signed APK that installs over earlier versions.
+  # Tags only: the signed APK that installs over earlier versions. It is only
+  # built and attached once the packaged downloader, native code and FFmpegKit
+  # exports have passed on the emulator too.
   android-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, android-runtime]
     permissions:
       contents: write
     runs-on: ubuntu-latest

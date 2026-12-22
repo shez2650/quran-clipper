@@ -25,6 +25,7 @@ class MainActivity : FlutterActivity() {
                     KeepAliveService.stop(app)
                     result.success(null)
                 }
+                "status" -> result.success(KeepAliveService.status())
                 else -> result.notImplemented()
             }
         }

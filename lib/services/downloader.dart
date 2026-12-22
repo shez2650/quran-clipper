@@ -73,23 +73,37 @@ class YouTubeDownloader {
     if (allowBareId && _idPattern.hasMatch(raw)) return raw;
     final links = RegExp(r'https?://[^\s<>]+').allMatches(raw);
     for (final match in links) {
-      final uri = Uri.tryParse(match.group(0)!.replaceFirst(_trailingPunctuation, ''));
-      if (uri == null || uri.userInfo.isNotEmpty) continue;
+      final id = _idFromLink(match.group(0)!.replaceFirst(_trailingPunctuation, ''));
+      if (id != null) return id;
+    }
+    return null;
+  }
+
+  /// The video id in one link, or null. Anything else on the clipboard can be
+  /// in the text too, so a link that is broken (say, "%FF", which isn't
+  /// UTF-8) is skipped rather than allowed to stop the search.
+  static String? _idFromLink(String link) {
+    try {
+      final uri = Uri.tryParse(link);
+      if (uri == null || uri.userInfo.isNotEmpty) return null;
+      // Only YouTube's own links are looked into any further.
       final host = uri.host.toLowerCase();
+      if (host != 'youtu.be' && !_youtubeHosts.contains(host)) return null;
       final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
       String? id;
       if (host == 'youtu.be') {
         id = segments.firstOrNull;
-      } else if (_youtubeHosts.contains(host)) {
-        if (segments.length == 1 && segments.first == 'watch') {
-          id = uri.queryParameters['v'];
-        } else if (segments.length == 2 && const ['shorts', 'live', 'embed', 'v'].contains(segments.first)) {
-          id = segments[1];
-        }
+      } else if (segments.length == 1 && segments.first == 'watch') {
+        id = uri.queryParameters['v'];
+      } else if (segments.length == 2 && const ['shorts', 'live', 'embed', 'v'].contains(segments.first)) {
+        id = segments[1];
       }
-      if (id != null && _idPattern.hasMatch(id)) return id;
+      return id != null && _idPattern.hasMatch(id) ? id : null;
+    } on FormatException {
+      return null;
+    } on ArgumentError {
+      return null;
     }
-    return null;
   }
 
   /// Like [parseId], but only from a link: an ordinary 11-letter word such as

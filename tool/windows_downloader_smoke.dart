@@ -4,26 +4,6 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:quran_clipper/services/yt_dlp.dart';
 
-/// Whether [e] is YouTube refusing the request (bot check, rate limit, an
-/// unavailable video, or another error from YouTube itself) rather than the
-/// packaged downloader failing to run.
-bool isYouTubeRefusal(Object e) {
-  if (e is! DownloadException) return false;
-  switch (e.problem) {
-    case DownloadProblem.signIn:
-    case DownloadProblem.rateLimited:
-    case DownloadProblem.unavailable:
-      return true;
-    case DownloadProblem.runtime:
-      return false;
-    case DownloadProblem.other:
-      // YouTube's own errors, or a connection that timed out or went quiet.
-      return RegExp(r'ERROR: \[youtube\]|HTTP Error \d{3}', caseSensitive: false).hasMatch(e.detail ?? '') ||
-          e.message.contains('did not respond in time') ||
-          e.message.contains('stopped arriving');
-  }
-}
-
 Future<void> main(List<String> args) async {
   final exe = await findYtDlp();
   final expected = bundledYtDlpPath(Platform.resolvedExecutable);

@@ -29,7 +29,8 @@ class StreamStalled implements Exception {
   String toString() => 'The download stopped arriving ($got of $total bytes).';
 }
 
-/// The server answered a ranged request with a different part of the file.
+/// The server answered a ranged request with a different part of the file,
+/// or without saying which part (or how much of it) it sent.
 class StreamRangeMismatch implements Exception {
   StreamRangeMismatch(this.expected, this.actual);
   final int expected;
@@ -38,15 +39,38 @@ class StreamRangeMismatch implements Exception {
   String toString() => 'YouTube sent the wrong part of the file (asked from byte $expected, got "$actual").';
 }
 
+/// The server never said how big the file is, so there's no telling whether
+/// all of it arrived.
+class StreamLengthUnknown implements Exception {
+  @override
+  String toString() => 'YouTube did not say how big the file is, so the download could not be checked.';
+}
+
+/// A `Content-Range: bytes <start>-<end>/<total or *>` header, read without
+/// ever throwing: null when it isn't one.
+({int start, int end, int? total})? parseContentRange(String? header) {
+  if (header == null) return null;
+  final m = RegExp(r'^\s*bytes\s+(\d{1,18})-(\d{1,18})/(\d{1,18}|\*)\s*$').firstMatch(header);
+  if (m == null) return null;
+  final start = int.tryParse(m.group(1)!), end = int.tryParse(m.group(2)!);
+  final total = m.group(3) == '*' ? null : int.tryParse(m.group(3)!);
+  if (start == null || end == null || end < start || (m.group(3) != '*' && (total == null || end >= total))) return null;
+  return (start: start, end: end, total: total);
+}
+
 /// Downloads [url] into [into] in ranged pieces, checking every answer.
 ///
 /// Unlike youtube_explode's own download, a refusal is reported straight away
 /// instead of being retried forever, and a connection that goes quiet for
 /// [stallAfter] is retried and then given up on. [cancel] is honoured at any
-/// point, including while waiting for a reply. When [total] is known, the
-/// result is exactly [total] bytes or the download fails: a reply that ends
-/// early throws [StreamStalled] and a reply for the wrong range is retried
-/// and then reported as [StreamRangeMismatch].
+/// point, including while waiting for a reply.
+///
+/// Every partial (206) reply must say which bytes it carries, starting where
+/// the file has got to, and carry no more than that; one that doesn't is
+/// retried and then reported as [StreamRangeMismatch]. The result is exactly
+/// the file's size, as given by [total] or, when that's 0 (unknown), by the
+/// first reply: a download that can't get all of it throws [StreamStalled],
+/// and one whose size is never stated throws [StreamLengthUnknown].
 Future<void> fetchInChunks({
   required Uri url,
   required int total,
@@ -62,13 +86,14 @@ Future<void> fetchInChunks({
   final http_ = client ?? http.Client();
   final sink = into.openWrite();
   var got = 0;
+  var size = total;
   try {
     var failures = 0;
-    while (total <= 0 || got < total) {
-      final to = total > 0 ? (got + chunkSize > total ? total : got + chunkSize) - 1 : null;
+    while (size <= 0 || got < size) {
+      final to = size > 0 ? (got + chunkSize > size ? size : got + chunkSize) - 1 : null;
       final before = got;
       try {
-        final finished = await _fetchRange(
+        final whole = await _fetchRange(
           http_,
           url,
           headers,
@@ -76,9 +101,16 @@ Future<void> fetchInChunks({
           to: to,
           stallAfter: stallAfter,
           cancel: cancel,
+          onSize: (n, {whole = false}) {
+            if (size <= 0) {
+              size = n;
+            } else if (n != size && !whole) {
+              throw StreamRangeMismatch(got, 'a file of $n bytes, not $size');
+            }
+          },
           onData: (data) {
             // Never more than the file is meant to have.
-            if (total > 0 && got + data.length > total) data = data.sublist(0, total - got);
+            if (size > 0 && got + data.length > size) data = data.sublist(0, size - got);
             if (data.isEmpty) return;
             sink.add(data);
             got += data.length;
@@ -86,15 +118,18 @@ Future<void> fetchInChunks({
           },
         );
         failures = 0;
-        if (finished || (total > 0 && got >= total)) break;
-        if (got == before) throw StreamStalled(got, total);
+        // A whole-file reply is all the server has: done, or short.
+        if (whole) break;
+        if (size <= 0) throw StreamLengthUnknown();
+        if (got >= size) break;
+        if (got == before) throw StreamStalled(got, size);
       } on _Quiet {
         failures++;
-        if (failures > retries) throw StreamStalled(got, total);
+        if (failures > retries) throw StreamStalled(got, size);
         await Future<void>.delayed(const Duration(milliseconds: 500));
       } on _ServerError {
         failures++;
-        if (failures > retries) throw StreamStalled(got, total);
+        if (failures > retries) throw StreamStalled(got, size);
         await Future<void>.delayed(Duration(seconds: failures));
       } on StreamRangeMismatch {
         failures++;
@@ -111,7 +146,7 @@ Future<void> fetchInChunks({
       }
     }
     // The server said it was finished, but not everything arrived.
-    if (total > 0 && got < total) throw StreamStalled(got, total);
+    if (size > 0 && got < size) throw StreamStalled(got, size);
   } finally {
     await sink.close();
     if (client == null) http_.close();
@@ -122,8 +157,9 @@ class _Quiet implements Exception {}
 
 class _ServerError implements Exception {}
 
-/// Fetches bytes [from]..[to] (to the end when [to] is null). Returns true when
-/// the server sent everything there is, not just this range.
+/// Fetches bytes [from]..[to] (to the end when [to] is null). Returns true
+/// when the server sent the whole file (HTTP 200) instead of a range.
+/// [onSize] hears the file's size whenever a reply states it.
 Future<bool> _fetchRange(
   http.Client client,
   Uri url,
@@ -132,6 +168,7 @@ Future<bool> _fetchRange(
   required int? to,
   required Duration stallAfter,
   required void Function(List<int> data) onData,
+  required void Function(int size, {bool whole}) onSize,
   CancelHandle? cancel,
 }) async {
   final done = Completer<bool>();
@@ -165,19 +202,38 @@ Future<bool> _fetchRange(
     if (r.statusCode >= 400) return fail(StreamRefused(r.statusCode));
     // 200 means the whole file came back, not just the range asked for.
     final whole = r.statusCode == 200;
-    if (r.statusCode == 206) {
-      // "bytes 1000-1999/5000": it must start where this piece starts.
-      final range = r.headers['content-range'];
-      final start = range == null ? null : RegExp(r'^\s*bytes\s+(\d+)-').firstMatch(range)?.group(1);
-      if (range != null && (start == null || int.parse(start) != from)) {
+    // How many bytes this reply may carry, for a 206.
+    int? allowed;
+    try {
+      if (r.statusCode == 206) {
+        // "bytes 1000-1999/5000": it must say so, and start where this piece starts.
+        final header = r.headers['content-range'];
+        final range = parseContentRange(header);
+        if (range == null || range.start != from) {
+          r.stream.listen(null).cancel();
+          return fail(StreamRangeMismatch(from, header ?? 'no Content-Range'));
+        }
+        if (range.total != null) onSize(range.total!);
+        allowed = range.end - range.start + 1;
+      } else if (whole) {
+        // Only to learn the size: a whole file that is shorter than expected
+        // is found out when it ends.
+        final length = r.contentLength;
+        if (length != null && length > 0) onSize(length, whole: true);
+      } else {
         r.stream.listen(null).cancel();
-        return fail(StreamRangeMismatch(from, range));
+        return fail(StreamRangeMismatch(from, 'HTTP ${r.statusCode}'));
       }
+    } catch (e) {
+      r.stream.listen(null).cancel();
+      return fail(e);
     }
     var skip = whole ? from : 0;
+    var received = 0;
     lastData = DateTime.now();
     sub = r.stream.listen(
       (data) {
+        if (done.isCompleted) return;
         lastData = DateTime.now();
         if (skip > 0) {
           if (data.length <= skip) {
@@ -187,11 +243,20 @@ Future<bool> _fetchRange(
           data = data.sublist(skip);
           skip = 0;
         }
+        final limit = allowed;
+        if (limit != null && received + data.length > limit) {
+          // More than it said it was sending: none of the extra is kept.
+          final fits = limit - received;
+          if (fits > 0) onData(data.sublist(0, fits));
+          received = limit;
+          return fail(StreamRangeMismatch(from, 'more than the $limit bytes it said it was sending'));
+        }
+        received += data.length;
         onData(data);
       },
       onError: fail,
       onDone: () {
-        if (!done.isCompleted) done.complete(whole || to == null);
+        if (!done.isCompleted) done.complete(whole);
       },
       cancelOnError: true,
     );

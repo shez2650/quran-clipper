@@ -13,6 +13,15 @@ const _mimeTypes = {
   '.mkv': 'video/x-matroska',
   '.webm': 'video/webm',
   '.mov': 'video/quicktime',
+  '.avi': 'video/x-msvideo',
+  '.wmv': 'video/x-ms-wmv',
+  '.3gp': 'video/3gpp',
+  '.ts': 'video/mp2t',
+  '.m2ts': 'video/mp2t',
+  '.mts': 'video/mp2t',
+  '.flv': 'video/x-flv',
+  '.mpg': 'video/mpeg',
+  '.mpeg': 'video/mpeg',
 };
 
 /// The media type of a file, from its extension.

@@ -102,15 +102,58 @@ DownloadException youTubeFailure(String detail, {String? fallback}) {
   if (RegExp(r'http error 429|rate.limit|too many requests', caseSensitive: false).hasMatch(detail)) {
     return YtDlpException('$limitedMessage$tail', detail: detail, problem: DownloadProblem.rateLimited);
   }
-  final unavailable = RegExp(r'private video|video unavailable|not available|removed|members.only|age.restricted|copyright',
-          caseSensitive: false)
-      .hasMatch(detail);
+  final unavailable = _unavailable.hasMatch(detail);
   return YtDlpException(
     '${fallback ?? 'YouTube could not download this video. It may be unavailable, private, restricted, or blocked by '
         'YouTube. Try again later or open a local file.'}${detail.trim().isEmpty ? '' : '\n${detail.trim()}'}',
     detail: detail,
     problem: unavailable ? DownloadProblem.unavailable : DownloadProblem.other,
   );
+}
+
+/// YouTube saying this video can't be had: private, removed, restricted or
+/// blocked where the request comes from. Not "Requested format is not
+/// available", which is the downloader's own format choice failing.
+final _unavailable = RegExp(
+    r'private video|video unavailable|this video is (?:not|no longer) available|'
+    r'available in your country|blocked (?:it )?in your country|geo.?restrict|'
+    r'has been removed|removed by the uploader|account associated with this video has been terminated|'
+    r'members.only|age.restricted|inappropriate for some users|copyright',
+    caseSensitive: false);
+
+/// YouTube itself refusing, in what the downloader said: a bot check or
+/// sign-in, a rate limit or a refused stream, or [_unavailable].
+final _remoteRefusal = RegExp(
+    r"confirm you.re not a bot|sign in to confirm|login required|HTTP Error (?:403|429)|too many requests|rate.limit",
+    caseSensitive: false);
+
+/// The downloader itself failing, even when the message names YouTube: no
+/// usable format, a page it could not read, no JavaScript runtime, or a
+/// request that never got an answer.
+final _downloaderFault = RegExp(
+    r'requested format is not available|unable to extract|unsupported url|no supported javascript runtime|'
+    r'js runtime|jsc? challenge|nsig|signature extraction|did not respond in time|stopped arriving|timed out',
+    caseSensitive: false);
+
+/// Whether [e] is YouTube refusing the request (a bot check or sign-in, a
+/// rate limit, a private, removed or blocked video) rather than the
+/// downloader failing to run or to understand YouTube's answer. Only
+/// explicit refusals count: an extractor or format error, a missing
+/// JavaScript runtime and a timeout are all failures of the downloader.
+bool isYouTubeRefusal(Object e) {
+  if (e is! DownloadException) return false;
+  final said = '${e.detail ?? ''}\n${e.message}';
+  if (e.problem == DownloadProblem.runtime || _downloaderFault.hasMatch(said)) return false;
+  switch (e.problem) {
+    case DownloadProblem.signIn:
+    case DownloadProblem.rateLimited:
+    case DownloadProblem.unavailable:
+      return true;
+    case DownloadProblem.runtime:
+      return false;
+    case DownloadProblem.other:
+      return _remoteRefusal.hasMatch(said) || _unavailable.hasMatch(said);
+  }
 }
 
 /// yt-dlp's format choice for audio, with any single file as a last resort.

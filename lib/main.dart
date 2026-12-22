@@ -22,7 +22,7 @@ Future<void> main() async {
     // Neither Documents nor the app's own folder could be used. Start anyway,
     // with projects in a temporary folder, rather than not at all.
     debugPrint('No usable projects folder ($e); using a temporary one.');
-    await ProjectStore.initAt(Directory(p.join(Directory.systemTemp.path, 'Quran Clipper', 'projects')));
+    await ProjectStore.initAt(Directory(p.join(Directory.systemTemp.path, 'Quran Clipper', 'projects')), temporary: true);
   }
   runApp(const QuranClipperApp());
 }

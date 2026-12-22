@@ -64,7 +64,11 @@ the working directory, and verifies both pinned executables. The harness is not
 included in the release ZIP. The runner also attempts a real public test-video
 audio/video download and saves the result as `windows-downloader-smoke.json`.
 A YouTube rejection is recorded as a failure in that report, not called a passed
-download; it does not invalidate the offline packaging checks.
+download; it does not invalidate the offline packaging checks. Only explicit
+refusals from YouTube itself count as one (a bot check or sign-in request, a
+rate limit, a refused stream, or a private, removed or region-blocked video;
+see `isYouTubeRefusal` in `lib/services/yt_dlp.dart`). An extractor or format
+error, a missing JavaScript runtime or a download that times out fails the run.
 
 YouTube may still refuse unavailable, private, age/region/member-restricted
 videos, or flag a connection as automated. The app reports the downloader's

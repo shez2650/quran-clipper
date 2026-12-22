@@ -10,10 +10,12 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../core/cancellation.dart';
 import '../core/models.dart';
+import '../core/render.dart' show tooShortForPart;
 import '../core/time_format.dart';
 import '../services/storage.dart';
 import '../services/waveform.dart';
 import 'export_screen.dart';
+import 'part_playback.dart';
 import 'waveform_view.dart';
 
 class MarkScreen extends StatefulWidget {
@@ -57,8 +59,6 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   String? _playerNotice;
 
   final position = ValueNotifier<double>(0);
-  double _reported = 0;
-  DateTime _reportedAt = DateTime.now();
   bool _playing = false;
   double _rate = 1;
   late final Ticker _ticker;
@@ -68,16 +68,20 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   String? _selectedId;
   bool _showVideo = true;
 
-  /// Parts to play back to back (preview), and where to stop.
-  List<Segment>? _queue;
-  int _queueIndex = 0;
-  double? _stopAt;
-
-  /// Where the last seek went, until the player reports being there. Older
-  /// positions still arriving meanwhile are ignored, so the end of one part
-  /// isn't mistaken for the end of the next when parts are out of order.
-  double? _seekTarget;
-  DateTime _seekAt = DateTime.now();
+  /// Seeks, the playhead between position reports, and playing parts back
+  /// to back (see [PartPlayback]).
+  late final _playback = PartPlayback(
+    seek: (t) async => _activePlayer?.seek(Duration(microseconds: (t * 1e6).round())),
+    play: () => _activePlayer?.play(),
+    pause: () => _activePlayer?.pause(),
+    duration: () => _duration,
+    onPart: (part) {
+      if (mounted) setState(() => _selectedId = part.id);
+    },
+    onStopped: () {
+      if (mounted) setState(() {});
+    },
+  );
 
   final _undo = <List<Segment>>[];
   final _redo = <List<Segment>>[];
@@ -119,22 +123,13 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
     _subs.add(
       _player.stream.position.listen((d) {
-        final at = d.inMicroseconds / 1e6;
-        final target = _seekTarget;
-        if (target != null) {
-          final arrived = (at - target).abs() < 0.75;
-          if (!arrived && DateTime.now().difference(_seekAt) < const Duration(milliseconds: 1500)) return;
-          _seekTarget = null;
-        }
-        _reported = at;
-        _reportedAt = DateTime.now();
-        if (!_playing) position.value = _reported;
-        _checkStop(_reported);
+        _playback.onPosition(d.inMicroseconds / 1e6);
+        if (!_playing) position.value = _playback.position;
       }),
     );
     _subs.add(
       _player.stream.playing.listen((p) {
-        _reportedAt = DateTime.now();
+        _playback.onPlaying(p);
         if (p && !_ticker.isActive) _ticker.start();
         if (!p && _ticker.isActive) _ticker.stop();
         if (mounted) setState(() => _playing = p);
@@ -156,7 +151,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     );
     _subs.add(
       _player.stream.completed.listen((done) {
-        if (done) _queue = null;
+        if (done) _playback.onCompleted();
       }),
     );
 
@@ -190,29 +185,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   void _onTick(Duration _) {
     if (!_playing) return;
-    final elapsed = DateTime.now().difference(_reportedAt).inMicroseconds / 1e6;
-    final t = min(_duration, _reported + elapsed * _rate);
-    position.value = t;
-    _checkStop(t);
-  }
-
-  void _checkStop(double t) {
-    final stop = _stopAt;
-    if (stop == null || t < stop) return;
-    final q = _queue;
-    if (q != null && _queueIndex + 1 < q.length) {
-      _queueIndex++;
-      final next = q[_queueIndex];
-      _stopAt = next.end;
-      _seek(next.start);
-      if (mounted) setState(() => _selectedId = next.id);
-    } else {
-      _stopAt = null;
-      _queue = null;
-      _activePlayer?.pause();
-      _seek(stop);
-      if (mounted) setState(() {});
-    }
+    position.value = _playback.tick();
   }
 
   @override
@@ -234,27 +207,20 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   // ---- playback ----
 
   void _seek(double t) {
-    t = t.clamp(0, _duration).toDouble();
-    position.value = t;
-    _reported = t;
-    _reportedAt = DateTime.now();
-    _seekTarget = t;
-    _seekAt = _reportedAt;
-    _activePlayer?.seek(Duration(microseconds: (t * 1e6).round()));
+    unawaited(_playback.seekTo(t));
+    position.value = _playback.position;
   }
 
   void _userSeek(double t) {
-    _stopAt = null;
-    _queue = null;
-    _seek(t);
+    _playback.userSeek(t);
+    position.value = _playback.position;
     _waveKey.currentState?.followPlayhead();
   }
 
   void _toggle() {
     if (_playing) {
       _activePlayer?.pause();
-      _stopAt = null;
-      _queue = null;
+      _playback.stop();
     } else {
       _activePlayer?.play();
     }
@@ -263,26 +229,21 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   void _skip(double by) => _userSeek(position.value + by);
 
   void _playRange(double start, double end) {
-    _queue = null;
-    _stopAt = end;
-    _seek(start);
+    _playback.playRange(start, end);
+    position.value = _playback.position;
     _waveKey.currentState?.followPlayhead();
-    _activePlayer?.play();
   }
 
   void _playQueue(List<Segment> parts) {
     if (parts.isEmpty) return;
-    _queue = List.of(parts);
-    _queueIndex = 0;
-    _stopAt = parts.first.end;
-    setState(() => _selectedId = parts.first.id);
-    _seek(parts.first.start);
+    _playback.playQueue(parts);
+    position.value = _playback.position;
     _waveKey.currentState?.followPlayhead();
-    _activePlayer?.play();
   }
 
   Future<void> _setRate(double r) async {
     await _activePlayer?.setRate(r);
+    _playback.rate = r;
     if (mounted) setState(() => _rate = r);
   }
 
@@ -332,7 +293,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       _toast('Press "Mark start" at the beginning of the recitation first.');
       return;
     }
-    if (end - start < 0.2) {
+    if (tooShortForPart(end - start)) {
       _toast('The end needs to be after the start. Play on a bit, then mark the end.');
       return;
     }

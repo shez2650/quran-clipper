@@ -43,7 +43,13 @@ class FileSaveChannel(private var activity: Activity?, private val channel: Meth
             reply.error("invalid_request", "Nothing to save")
             return
         }
-        val source = File(sourcePath)
+        // Only the app's own files (exports live in the project folders), so
+        // this channel can never be used to copy anything else out.
+        val source = AppStorage.inside(host.applicationContext, sourcePath)
+        if (source == null) {
+            reply.error("invalid_request", "Only the app's own files can be saved")
+            return
+        }
         if (!source.isFile) {
             reply.error("missing_file", "The file is no longer there")
             return

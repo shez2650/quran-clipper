@@ -1,6 +1,10 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/diagnostics.dart';
@@ -57,24 +61,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
       dialogTitle: 'Choose the client_secret….json file',
       type: FileType.any,
     );
-    if (f == null || !mounted) return;
+    if (f == null) return;
+    String text;
     try {
-      final text = await f.xFile.readAsString();
-      if (!mounted) return;
+      text = await f.xFile.readAsString();
+    } catch (e) {
+      if (mounted) setState(() => _message = 'Could not read that file: $e');
+      return;
+    } finally {
+      // Android hands over a copy in the app's cache: the secret mustn't
+      // stay there.
+      await discardPickedCopy(f.path, cacheDir: Platform.isAndroid ? (await getTemporaryDirectory()).path : null);
+    }
+    if (!mounted) return;
+    try {
       final (id, secret) = YouTubeService.parseClientSecretJson(text);
       _id.text = id;
       _secret.text = secret;
-      _saveClient();
     } catch (e) {
-      if (mounted) setState(() => _message = 'Could not read that file: $e');
+      setState(() => _message = 'Could not read that file: $e');
+      return;
+    }
+    await _saveClient();
+  }
+
+  Future<void> _saveClient() async {
+    final changed = _id.text.trim() != settings.googleClientId;
+    try {
+      await settings.setGoogleClient(_id.text, _secret.text);
+      if (changed) await yt.signOut();
+      if (mounted) setState(() => _message = 'Saved.');
+    } catch (e) {
+      if (mounted) setState(() => _message = 'Could not save on this device: $e');
     }
   }
 
-  void _saveClient() {
-    final changed = _id.text.trim() != settings.googleClientId;
-    settings.setGoogleClient(_id.text, _secret.text);
-    if (changed) yt.signOut();
-    setState(() => _message = 'Saved.');
+  Future<void> _signOut() async {
+    try {
+      await yt.signOut();
+      if (mounted) setState(() => _message = null);
+    } catch (e) {
+      if (mounted) setState(() => _message = 'Signed out, but the saved sign-in could not be removed from this device: $e');
+    }
   }
 
   Future<void> _signIn() async {
@@ -156,10 +184,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                           if (yt.isSignedIn)
                             OutlinedButton(
-                              onPressed: () async {
-                                await yt.signOut();
-                                if (mounted) setState(() {});
-                              },
+                              onPressed: _signOut,
                               child: const Text('Sign out'),
                             ),
                         ],
@@ -331,4 +356,19 @@ class _LinkButton extends StatelessWidget {
           label: Text(label),
         ),
       );
+}
+
+/// Deletes [path] if it is a copy the file picker made inside [cacheDir] (as
+/// on Android), never a file the user picked from their own folders.
+Future<void> discardPickedCopy(String? path, {required String? cacheDir}) async {
+  if (path == null || cacheDir == null) return;
+  try {
+    final file = File(path);
+    if (!await file.exists()) return;
+    final real = await file.resolveSymbolicLinks();
+    final cache = await Directory(cacheDir).resolveSymbolicLinks();
+    if (p.isWithin(cache, real)) await File(real).delete();
+  } catch (e) {
+    debugPrint('Could not remove the picked copy: $e');
+  }
 }

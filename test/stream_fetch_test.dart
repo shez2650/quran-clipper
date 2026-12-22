@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -199,5 +200,82 @@ void main() {
     });
     final out = await fetch(s);
     expect(out.readAsBytesSync(), body);
+  });
+
+  group('partial replies must say what they carry', () {
+    final abcdef = Uint8List.fromList('ABCDEF'.codeUnits);
+
+    Future<void> reply206(HttpRequest req, List<int> data, {String? range}) async {
+      req.response.statusCode = 206;
+      if (range != null) req.response.headers.set('content-range', range);
+      req.response
+        ..contentLength = data.length
+        ..add(data);
+      await req.response.close();
+    }
+
+    Future<File> fetchSmall(_Server s, {int total = 6, int chunkSize = 3, int retries = 1}) async {
+      final out = File('${dir.path}/small.part');
+      await fetchInChunks(url: s.url, total: total, into: out, chunkSize: chunkSize, retries: retries,
+          stallAfter: const Duration(milliseconds: 400));
+      return out;
+    }
+
+    test('one with no Content-Range is refused, never written twice over', () async {
+      // Each reply is "ABC" with no range: once accepted as ABCABC.
+      final s = await serve((s, req, i) => reply206(req, abcdef.sublist(0, 3)));
+      final out = File('${dir.path}/small.part');
+      await expectLater(
+        fetchInChunks(url: s.url, total: 6, into: out, chunkSize: 3, retries: 1, stallAfter: const Duration(milliseconds: 400)),
+        throwsA(isA<StreamRangeMismatch>().having((e) => e.actual, 'actual', 'no Content-Range')),
+      );
+      expect(out.readAsBytesSync(), isEmpty);
+    });
+
+    test('when the size is not known beforehand, the first reply tells it, and the rest is fetched', () async {
+      final s = await serve((s, req, i) async {
+        final from = int.parse(RegExp(r'bytes=(\d+)-').firstMatch(req.headers.value('range')!)!.group(1)!);
+        final to = min(from + 2, 5);
+        await reply206(req, abcdef.sublist(from, to + 1), range: 'bytes $from-$to/6');
+      });
+      final out = await fetchSmall(s, total: 0);
+      expect(String.fromCharCodes(out.readAsBytesSync()), 'ABCDEF');
+      expect(s.ranges, ['bytes=0-', 'bytes=3-5']);
+    });
+
+    test('a size that is never stated is not guessed', () async {
+      final s = await serve((s, req, i) => reply206(req, abcdef.sublist(0, 3), range: 'bytes 0-2/*'));
+      await expectLater(fetchSmall(s, total: 0), throwsA(isA<StreamLengthUnknown>()));
+    });
+
+    test('malformed or impossible ranges are refused without crashing', () async {
+      for (final range in ['bytes 99999999999999999999-2/6', 'bytes 0-2/x', 'bytes 2-0/6', 'bytes 0-6/6', 'items 0-2/6', 'bytes 0-2']) {
+        final s = await serve((s, req, i) => reply206(req, abcdef.sublist(0, 3), range: range));
+        await expectLater(fetchSmall(s), throwsA(isA<StreamRangeMismatch>()), reason: range);
+      }
+    });
+
+    test('one that carries more than it said is refused, and the extra is never written', () async {
+      final s = await serve((s, req, i) => reply206(req, abcdef.sublist(0, 5), range: 'bytes 0-2/6'));
+      final out = File('${dir.path}/small.part');
+      await expectLater(
+        fetchInChunks(url: s.url, total: 6, into: out, chunkSize: 3, retries: 0, stallAfter: const Duration(milliseconds: 400)),
+        throwsA(isA<StreamRangeMismatch>()),
+      );
+      expect(String.fromCharCodes(out.readAsBytesSync()), 'ABC');
+    });
+
+    test('one for a file of a different size is refused', () async {
+      final s = await serve((s, req, i) => reply206(req, abcdef.sublist(0, 3), range: 'bytes 0-2/9'));
+      await expectLater(fetchSmall(s), throwsA(isA<StreamRangeMismatch>()));
+    });
+
+    test('Content-Range is read strictly', () {
+      expect(parseContentRange('bytes 0-2/6'), (start: 0, end: 2, total: 6));
+      expect(parseContentRange(' bytes 10-19/* '), (start: 10, end: 19, total: null));
+      for (final bad in [null, '', 'bytes */6', 'bytes 3-2/6', 'bytes 0-6/6', 'bytes -1-2/6', 'bytes 1e3-2/6', 'bytes ${'9' * 30}-1/2']) {
+        expect(parseContentRange(bad), isNull, reason: bad);
+      }
+    });
   });
 }

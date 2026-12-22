@@ -45,6 +45,38 @@ Future<Map<String, (double, int?)>> streamsOf(String path) async {
   };
 }
 
+/// The loudest sample in each [window] seconds of [path]'s sound, 0..1.
+Future<List<double>> levels(String path, {double window = 0.1}) async {
+  final r = await Process.run(ffmpeg, ['-v', 'error', '-i', path, '-map', '0:a:0', '-ac', '1', '-ar', '8000', '-f', 's16le', '-'],
+      stdoutEncoding: null);
+  final bytes = Uint8List.fromList(r.stdout as List<int>);
+  final samples = bytes.buffer.asInt16List(0, bytes.length ~/ 2);
+  final per = (8000 * window).round();
+  return [
+    for (var i = 0; i < samples.length; i += per)
+      samples.sublist(i, min(samples.length, i + per)).fold<int>(0, (m, v) => max(m, v.abs())) / 32768,
+  ];
+}
+
+/// The mean brightness (0..255) of every frame of [path]'s picture.
+Future<List<double>> frameBrightness(String path) async {
+  final r = await Process.run(ffmpeg, ['-v', 'error', '-i', path, '-map', '0:v:0', '-vf', 'scale=16:16,format=gray',
+      '-fps_mode', 'passthrough', '-f', 'rawvideo', '-'], stdoutEncoding: null);
+  final bytes = r.stdout as List<int>;
+  return [
+    for (var i = 0; i + 256 <= bytes.length; i += 256) bytes.sublist(i, i + 256).reduce((a, b) => a + b) / 256,
+  ];
+}
+
+/// Peak memory of an ffmpeg run, in megabytes.
+Future<double> peakMemory(List<String> args) async {
+  final r = await Process.run(ffmpeg, ['-benchmark', ...args]);
+  if (r.exitCode != 0) fail('ffmpeg failed: ${r.stderr}');
+  final kib = int.parse(RegExp(r'maxrss=(\d+)KiB').firstMatch(r.stderr as String)!.group(1)!);
+  // macOS reports bytes where Linux reports kilobytes.
+  return Platform.isMacOS ? kib / 1024 / 1024 : kib / 1024;
+}
+
 /// Major version of the system ffmpeg, or 0.
 int ffmpegMajor() {
   if (ffmpeg.isEmpty) return 0;
@@ -69,6 +101,38 @@ Future<void> exportFootage(String videoSrc, List<Segment> parts, ExportSettings 
   ));
   await run(buildOriginalVideoArgs(audioInput: sound, videoInput: videoSrc, segments: segs, settings: aligned, output: out));
   File(sound).deleteSync();
+}
+
+/// Footage the way the exporter makes it past [footageBatchParts] parts: the
+/// picture in batches of at most [maxParts] parts, joined without encoding
+/// again. Returns the peak memory of the hungriest batch, in megabytes.
+Future<double> exportFootageBatched(String videoSrc, List<Segment> parts, ExportSettings s, String out,
+    {String? audioSrc, int maxParts = footageBatchParts}) async {
+  final segs = alignSegmentsToFrames(parts);
+  final aligned = alignSettingsToFrames(s);
+  final sound = '$out.sound.flac';
+  await run(buildAudioArgs(
+    input: audioSrc ?? videoSrc,
+    segments: segs,
+    settings: aligned.copy()..format = AudioFormat.flac,
+    output: sound,
+    fps: videoFrameRate,
+  ));
+  final batches = planFootage(segs, aligned, maxParts: maxParts);
+  final files = <String>[];
+  var worst = 0.0;
+  for (var i = 0; i < batches.length; i++) {
+    final file = '$out.batch$i.mp4';
+    worst = max(worst, await peakMemory(buildFootageBatchArgs(videoInput: videoSrc, batch: batches[i], settings: aligned, output: file)));
+    files.add(file);
+  }
+  final list = '$out.batches.txt';
+  File(list).writeAsStringSync(footageBatchList(files, batches));
+  await run(buildFootageJoinArgs(batchList: list, audioInput: sound, settings: aligned, output: out));
+  for (final f in [...files, list, sound]) {
+    File(f).deleteSync();
+  }
+  return worst;
 }
 
 const mainIr = 'assets/reverb/masjid_ir_main.flac';
@@ -111,6 +175,32 @@ void main() {
         expect(validateSegments(segs([[1, bad]]), 10).single, contains('not a number'));
         expect(validateSegments(segs([[1, bad]]), 0).single, contains('not a number'));
       }
+    });
+
+    test('a part of exactly 0.2 seconds is long enough, whatever floating point makes of it', () {
+      expect(1.2 - 1.0, lessThan(0.2), reason: 'the arithmetic that used to refuse it');
+      expect(validateSegments(segs([[1.0, 1.2]]), 10), isEmpty);
+      expect(validateSegments(segs([[1.0, 1.2]]), 10, fps: videoFrameRate), isEmpty);
+      expect(validateSegments(segs([[1.0, 1.19]]), 10).single, contains('shorter than 0.2s'));
+    });
+
+    test('parts are checked as they will really be cut, after the end of the source and the frame grid', () {
+      // Starts inside the source, but only a sliver of it is left.
+      expect(validateSegments(segs([[9.99, 10.30]]), 10).single, contains('shorter than 0.2s once it stops'));
+      // On the frame grid it would start exactly at the end.
+      expect(alignSegmentsToFrames(segs([[9.99, 10.30]])).single.start, 10.0);
+      expect(validateSegments(segs([[9.99, 10.30]]), 10, fps: videoFrameRate).single, contains('very end of the source'));
+      // Still fine with room to spare.
+      expect(validateSegments(segs([[9.5, 10.30]]), 10, fps: videoFrameRate), isEmpty);
+      final cut = exportSegments(segs([[9.5, 10.30]]), 10, fps: videoFrameRate).single;
+      expect([cut.start, cut.end], [9.5, 10.0]);
+    });
+
+    test('lining up with the frames never moves an end past the source', () {
+      // 10.02 rounds to the frame at 10.0333, after the source's last whole frame.
+      final cut = exportSegments(segs([[5, 10.02]]), 10.02, fps: videoFrameRate).single;
+      expect(cut.end, 10.0);
+      expect(alignSegmentsToFrames(segs([[5, 10.02]])).single.end, closeTo(10.0333, 1e-3), reason: 'without the source length');
     });
 
     test('a part may not run past the end of the source', () {
@@ -331,11 +421,16 @@ void main() {
       final aligned = alignSegmentsToFrames(parts);
       final args = buildOriginalVideoArgs(audioInput: 'sound.flac', videoInput: 'v.mp4', segments: aligned, settings: s, output: 'o.mp4');
       expect(args.where((e) => e == '-i').length, parts.length + 1);
-      expect(args.sublist(args.indexOf('-ss'), args.indexOf('-ss') + 6), ['-ss', '1.000000', '-t', '3.500', '-i', 'v.mp4']);
+      // From the keyframe before the part, with no length limit: the graph
+      // picks the frame showing at the part's start and stops the read.
+      expect(args.sublist(args.indexOf('-noaccurate_seek'), args.indexOf('-noaccurate_seek') + 5),
+          ['-noaccurate_seek', '-ss', '1.000000', '-i', 'v.mp4']);
+      expect(args, isNot(contains('-t')));
       expect(args, containsAllInOrder(['-map', '[vout]', '-map', '2:a:0']));
       expect(args, isNot(contains(mainIr)), reason: 'the reverb is in the sound already');
       final graph = args[args.indexOf('-filter_complex') + 1];
-      expect(graph, allOf(contains('[0:v]setpts'), contains('[1:v]setpts'), contains('trim=end_frame=90'), contains('trim=end_frame=60')));
+      expect(graph, allOf(contains('[0:v]fps=30,tpad=stop_mode=clone:stop=-1,fps=30:start_time=0,trim=end_frame=90,'),
+          contains('[1:v]fps=30,'), contains('trim=end_frame=60')));
       expect(graph, isNot(contains('[0:a]')));
       expect(buildOriginalVideoArgs(audioInput: 'a.m4a', videoInput: 'v.mp4', segments: aligned, settings: s,
           output: 'o.mp4', copyAudio: true), containsAllInOrder(['-c:a', 'copy']));
@@ -411,6 +506,103 @@ void main() {
       await extractReverbAssets(dir);
       expect(File(main).readAsBytesSync(), good);
       expect(dir.listSync().map((e) => e.path).where((e) => e.endsWith('.tmp')), isEmpty);
+    });
+  });
+
+  group('footage in batches', () {
+    List<Segment> many(int n) => alignSegmentsToFrames([
+          for (var i = 0; i < n; i++) Segment(id: '$i', start: 100 - i * 3.1, end: 100 - i * 3.1 + 0.8 + (i % 4) * 0.13),
+        ]);
+
+    test('up to the batch size is one run, beyond it batches of at most that many parts', () {
+      final s = alignSettingsToFrames(ExportSettings(video: VideoMode.original));
+      expect(planFootage(many(footageBatchParts), s), hasLength(1));
+      final batches = planFootage(many(50), s);
+      expect(batches.length, (50 / footageBatchParts).ceil());
+      expect(batches.every((b) => b.pieces.length <= footageBatchParts), isTrue);
+      expect(batches.expand((b) => b.pieces).length, 50, reason: 'each part read once');
+      expect([for (final b in batches) b.last], [for (var i = 0; i < batches.length; i++) i == batches.length - 1]);
+    });
+
+    for (final join in JoinMode.values) {
+      for (final reverb in [false, true]) {
+        test('${join.name}${reverb ? ' with the reverb tail' : ''}: the batches add up to exactly the whole picture', () {
+          final parts = many(25);
+          final s = alignSettingsToFrames(ExportSettings(join: join, joinSeconds: 0.37, video: VideoMode.original, masjidReverb: reverb));
+          final total = stitchedDuration(parts, s, fps: videoFrameRate);
+          final batches = planFootage(parts, s);
+          var at = 0.0;
+          for (final b in batches) {
+            expect(b.start, closeTo(at, 1e-9));
+            expect(b.total, total);
+            at += b.length;
+          }
+          expect(at, closeTo(total, 1e-9));
+          // Every batch is a whole number of frames.
+          for (final b in batches) {
+            expect(b.length * videoFrameRate, closeTo((b.length * videoFrameRate).roundToDouble(), 1e-6));
+          }
+          // The tail is held only at the very end.
+          for (final b in batches) {
+            expect(footageGraph(b, s).contains('stop_duration=9'), reverb && b.last);
+          }
+        });
+      }
+    }
+
+    test('with crossfades the part where batches meet is split, blending into the batch before', () {
+      final parts = many(20);
+      final s = alignSettingsToFrames(ExportSettings(join: JoinMode.crossfade, joinSeconds: 0.5, video: VideoMode.original));
+      final xf = crossfadeSeconds(parts, s, fps: videoFrameRate);
+      final batches = planFootage(parts, s);
+      expect(batches.length, greaterThan(2));
+      for (var k = 0; k + 1 < batches.length; k++) {
+        final head = batches[k].pieces.last, tail = batches[k + 1].pieces.first;
+        expect(head.range.id, tail.range.id, reason: 'the same part');
+        expect(head.length, closeTo(xf, 1e-9));
+        expect(head.blend, isTrue, reason: 'the part before blends into its start');
+        expect(tail.range.start, closeTo(head.range.end, 1e-9));
+        expect(tail.blend, isFalse, reason: 'its rest starts the next batch with nothing to blend into');
+        expect(batches[k + 1].pieces.skip(1).every((p) => p.blend), isTrue);
+        expect(footageGraph(batches[k + 1], s), contains('xfade'));
+      }
+    });
+
+    test('edge fades are applied where they fall in the whole picture', () {
+      final parts = alignSegmentsToFrames([for (var i = 0; i < 12; i++) Segment(id: '$i', start: i * 2.0, end: i * 2.0 + 0.5)]);
+      final s = alignSettingsToFrames(ExportSettings(video: VideoMode.original, fadeEdges: true));
+      final batches = planFootage(parts, s, maxParts: 3);
+      final total = stitchedDuration(parts, s, fps: videoFrameRate);
+      expect(total, 6.0);
+      final graphs = [for (final b in batches) footageGraph(b, s)];
+      // 1.5 s fades over 1.5 s batches: the first and last batch each, and
+      // nothing in between.
+      expect(graphs.first, contains('[vcat]fade=t=in:st=0:d=1.500[vout]'));
+      expect(graphs[1], isNot(contains('fade=')));
+      expect(graphs.last, contains('setpts=PTS+round(135/(30*TB)),fade=t=out:st=4.500:d=1.500,setpts=PTS-STARTPTS'));
+      // A later batch the fade-in reaches into is moved to its place first:
+      // a 0.9 s first batch, and a 1.35 s fade.
+      final uneven = alignSegmentsToFrames([
+        for (var i = 0; i < 12; i++) Segment(id: '$i', start: i * 2.0, end: i * 2.0 + (i < 3 ? 0.3 : 0.5)),
+      ]);
+      final second = footageGraph(planFootage(uneven, s, maxParts: 3)[1], s);
+      expect(second, contains('setpts=PTS+round(27/(30*TB)),fade=t=in:st=0:d=1.350,setpts=PTS-STARTPTS[vout]'));
+    });
+
+    test('the batch list quotes each file and gives its exact length', () {
+      final parts = many(10);
+      final s = alignSettingsToFrames(ExportSettings(video: VideoMode.original));
+      final batches = planFootage(parts, s);
+      final list = footageBatchList([r"/tmp/it's here/a.mp4", r'C:\Users\x\b.mp4'], batches);
+      expect(list, startsWith('ffconcat version 1.0\n'));
+      expect(list, contains(r"file '/tmp/it'\''s here/a.mp4'"));
+      expect(list, contains(r"file 'C:\Users\x\b.mp4'"));
+      expect(list, contains('duration ${batches.first.length.toStringAsFixed(6)}'));
+      final join = buildFootageJoinArgs(batchList: 'l.txt', audioInput: 'a.m4a', settings: s, output: 'o.mp4', copyAudio: true);
+      expect(join, containsAllInOrder(['-f', 'concat', '-safe', '0', '-i', 'l.txt', '-i', 'a.m4a', '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'copy']));
+      final batch = buildFootageBatchArgs(videoInput: 'v.mp4', batch: batches.first, settings: s, output: 'b.mp4');
+      expect(batch.where((a) => a == '-noaccurate_seek'), hasLength(batches.first.pieces.length));
+      expect(batch, containsAllInOrder(['-map', '[vout]', '-an']));
     });
   });
 
@@ -737,6 +929,191 @@ void main() {
         // And the first part really is from 50s in: level 0.5 rising.
         expect(va[48000 * 2] / 32768, closeTo(0.01 * 51, 0.01));
       });
+    });
+
+    group('each stream keeps its own timing', () {
+      late String delayed;
+      late String vfr;
+      late String tone;
+      setUpAll(() async {
+        // Picture from 0 s, sound only from 1 s (as when a camera starts
+        // recording sound late).
+        delayed = '${dir.path}/delayed.mkv';
+        await run([
+          '-y', '-f', 'lavfi', '-i', 'color=c=gray:s=64x64:r=30:d=4',
+          '-itsoffset', '1', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3',
+          '-map', '0:v', '-map', '1:a', '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'pcm_s16le', delayed,
+        ]);
+        // Variable frame rate: one black frame shown until 3 s, then white.
+        vfr = '${dir.path}/vfr.mp4';
+        await run([
+          '-y', '-f', 'lavfi', '-i', 'color=black:s=64x64:r=30:d=3', '-f', 'lavfi', '-i', 'color=white:s=64x64:r=30:d=1',
+          '-filter_complex', '[0][1]concat=n=2:v=1:a=0,mpdecimate=hi=1:lo=1:frac=1:max=0', '-fps_mode', 'vfr',
+          '-c:v', 'libx264', '-x264-params', 'keyint=1000:min-keyint=1000:scenecut=0', '-pix_fmt', 'yuv420p', vfr,
+        ]);
+        tone = '${dir.path}/tone.wav';
+        await run(['-y', '-f', 'lavfi', '-i', 'sine=frequency=330:sample_rate=48000:duration=8', tone]);
+      });
+
+      test('the variable frame rate source really holds one frame', () async {
+        final r = await Process.run(ffprobe, ['-v', 'error', '-select_streams', 'v', '-show_entries', 'frame=pts_time', '-of', 'csv=p=0', vfr]);
+        expect([for (final line in (r.stdout as String).trim().split('\n')) double.parse(line.split(',').first)], [0.0, 3.0]);
+      });
+
+      test('sound that starts late stays late, in step with the picture', () async {
+        final s = ExportSettings(video: VideoMode.original, videoHeight: 64, format: AudioFormat.wav);
+        final out = '${dir.path}/delayed_out.mp4';
+        await exportFootage(delayed, segs([[0.5, 2.5]]), s, out);
+        final l = await levels(out);
+        // 0.5-1.0 s of the source has no sound yet: the first half second is silent...
+        expect(l.sublist(0, 4).every((v) => v < 0.01), isTrue, reason: '$l');
+        // ...and the tone follows from there, not at once.
+        expect(l.sublist(6, 19).every((v) => v > 0.05), isTrue, reason: '$l');
+      });
+
+      test('the same holds for parts read on their own, out of order', () async {
+        final s = ExportSettings(video: VideoMode.original, videoHeight: 64, format: AudioFormat.wav);
+        final parts = segs([[2.0, 3.0], [0.2, 1.4]]);
+        expect(playsInSourceOrder(parts), isFalse, reason: 'each part read from its own seek point');
+        final out = '${dir.path}/delayed_reordered.mp4';
+        await exportFootage(delayed, parts, s, out);
+        final l = await levels(out);
+        expect(l.sublist(1, 9).every((v) => v > 0.05), isTrue, reason: 'part 1 has sound throughout: $l');
+        // Part 2 starts at 1.0 s; its source 0.2-1.0 s is silent.
+        expect(l.sublist(11, 17).every((v) => v < 0.01), isTrue, reason: '$l');
+        expect(l.sublist(19, 21).every((v) => v > 0.05), isTrue, reason: '$l');
+      });
+
+      test('a frame held from before a part is the one shown during it', () async {
+        final s = ExportSettings(video: VideoMode.original, videoHeight: 64);
+        final out = '${dir.path}/vfr_held.mp4';
+        await exportFootage(vfr, segs([[1.3, 1.7]]), s, out, audioSrc: tone);
+        final frames = await frameBrightness(out);
+        expect(frames, hasLength(12));
+        expect(frames.every((b) => b < 30), isTrue, reason: 'still the black frame: $frames');
+      });
+
+      test('a part across a frame change shows each frame for exactly its time', () async {
+        final s = ExportSettings(video: VideoMode.original, videoHeight: 64);
+        final out = '${dir.path}/vfr_change.mp4';
+        await exportFootage(vfr, segs([[2.8, 3.2]]), s, out, audioSrc: tone);
+        final frames = await frameBrightness(out);
+        expect(frames, hasLength(12));
+        expect(frames.sublist(0, 6).every((b) => b < 30), isTrue, reason: '$frames');
+        expect(frames.sublist(6).every((b) => b > 220), isTrue, reason: '$frames');
+      });
+    });
+
+    group('parts past the end of the picture', () {
+      late String short;
+      late String long;
+      setUpAll(() async {
+        short = '${dir.path}/short_picture.mp4';
+        await run(['-y', '-f', 'lavfi', '-i', 'testsrc=size=64x64:rate=30:duration=3', '-c:v', 'libx264', '-preset', 'ultrafast', short]);
+        long = '${dir.path}/long_sound.wav';
+        await run(['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=6', long]);
+      });
+
+      test('still get every frame, holding the last one', () async {
+        final s = ExportSettings(video: VideoMode.original, videoHeight: 64);
+        final out = '${dir.path}/past_end.mp4';
+        await exportFootage(short, segs([[1.0, 1.4], [4.0, 4.4], [5.0, 5.4]]), s, out, audioSrc: long);
+        final streams = await streamsOf(out);
+        final (video, frames) = streams['video']!;
+        final (audio, _) = streams['audio']!;
+        expect(frames, 36);
+        expect(video, closeTo(1.2, 0.04));
+        expect((video - audio).abs(), lessThanOrEqualTo(2 / videoFrameRate), reason: 'video $video, audio $audio');
+      });
+
+      test('even when no part has any picture of its own', () async {
+        final s = ExportSettings(video: VideoMode.original, videoHeight: 64);
+        final out = '${dir.path}/all_past_end.mp4';
+        await exportFootage(short, segs([[4.0, 4.4]]), s, out, audioSrc: long);
+        final streams = await streamsOf(out);
+        expect(streams.keys, containsAll(['video', 'audio']), reason: 'never a sound-only file');
+        expect(streams['video']!.$2, 12);
+      });
+    });
+
+    group('many parts in batches', () {
+      late String ramp;
+      late String rampWav;
+      setUpAll(() async {
+        // Brightness rises with time, so where each frame came from can be
+        // read back from the result.
+        ramp = '${dir.path}/batch_ramp.mp4';
+        await run([
+          '-y', '-f', 'lavfi', '-i', "color=c=gray:s=64x64:r=30:d=70,geq=lum='16+3*T':cb=128:cr=128",
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-g', '45', '-pix_fmt', 'yuv420p', ramp,
+        ]);
+        rampWav = '${dir.path}/batch_ramp.wav';
+        await run(['-y', '-f', 'lavfi', '-i', 'aevalsrc=0.01*t|0.01*t:s=48000:d=70', '-c:a', 'pcm_s16le', rampWav]);
+      });
+
+      // Out of order, with fractional edges, short enough that the edge fades
+      // reach across batches of three.
+      List<Segment> parts() => [
+            for (var i = 0; i < 25; i++)
+              Segment(id: '$i', start: 66.3 - i * 2.57, end: 66.3 - i * 2.57 + 0.41 + (i % 5) * 0.093),
+          ];
+
+      for (final join in JoinMode.values) {
+        test('${join.name}: the same picture as one run, frame for frame, in step with the sound', () async {
+          final s = ExportSettings(join: join, joinSeconds: 0.17, video: VideoMode.original, videoHeight: 64, fadeEdges: true);
+          final once = '${dir.path}/batch_once_${join.name}.mp4';
+          final batched = '${dir.path}/batch_split_${join.name}.mp4';
+          await exportFootage(ramp, parts(), s, once, audioSrc: rampWav);
+          await exportFootageBatched(ramp, parts(), s, batched, audioSrc: rampWav, maxParts: 3);
+          final a = await frameBrightness(once), b = await frameBrightness(batched);
+          expect(b.length, a.length);
+          var worst = 0.0;
+          for (var i = 0; i < a.length; i++) {
+            worst = max(worst, (a[i] - b[i]).abs());
+          }
+          final diffs = [for (var i = 0; i < a.length; i++) if ((a[i] - b[i]).abs() >= 2) '$i:${a[i].toStringAsFixed(1)}/${b[i].toStringAsFixed(1)}'];
+          expect(worst, lessThan(4), reason: 'largest difference in brightness: $diffs');
+          final streams = await streamsOf(batched);
+          final expected = stitchedDuration(alignSegmentsToFrames(parts()), alignSettingsToFrames(s), fps: videoFrameRate);
+          expect(streams['video']!.$1, closeTo(expected, 2 / videoFrameRate));
+          expect((streams['video']!.$1 - streams['audio']!.$1).abs(), lessThanOrEqualTo(2 / videoFrameRate));
+        }, timeout: const Timeout(Duration(minutes: 2)));
+      }
+
+      test('each part of the picture comes from its own place, across batch boundaries', () async {
+        final s = ExportSettings(video: VideoMode.original, videoHeight: 64);
+        final out = '${dir.path}/batch_places.mp4';
+        await exportFootageBatched(ramp, parts(), s, out, audioSrc: rampWav);
+        final aligned = alignSegmentsToFrames(parts());
+        final starts = stitchedStarts(aligned, s, fps: videoFrameRate);
+        final frames = await frameBrightness(out);
+        for (var i = 0; i < aligned.length; i++) {
+          final mid = ((starts[i] + aligned[i].length / 2) * videoFrameRate).floor();
+          final expected = (16 + 3 * (aligned[i].start + aligned[i].length / 2) - 16) * 255 / 219;
+          expect(frames[mid], closeTo(expected, 5), reason: 'part ${i + 1} should come from ${aligned[i].start}s');
+        }
+      });
+
+      test('peak memory stays bounded however many parts there are', () async {
+        final big = '${dir.path}/batch_720.mp4';
+        await run([
+          '-y', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30000/1001:duration=60',
+          '-f', 'lavfi', '-i', 'sine=duration=60', '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '60', '-c:a', 'aac', '-shortest', big,
+        ]);
+        final reversed = [for (var i = 49; i >= 0; i--) Segment(id: '$i', start: 1 + i * 1.1, end: 1.4 + i * 1.1)];
+        final s = ExportSettings(video: VideoMode.original, videoHeight: 720);
+        final segs = alignSegmentsToFrames(reversed);
+        final aligned = alignSettingsToFrames(s);
+        final sound = '${dir.path}/batch_720.flac';
+        await run(buildAudioArgs(input: big, segments: segs, settings: aligned.copy()..format = AudioFormat.flac, output: sound, fps: videoFrameRate));
+        final allAtOnce = await peakMemory(buildOriginalVideoArgs(
+            audioInput: sound, videoInput: big, segments: segs, settings: aligned, output: '${dir.path}/batch_720_once.mp4'));
+        final batched = await exportFootageBatched(big, reversed, s, '${dir.path}/batch_720_split.mp4');
+        expect(batched, lessThan(allAtOnce * 0.7), reason: 'batched $batched MB, all at once $allAtOnce MB');
+        expect(batched, lessThan(600), reason: '$batched MB');
+        final streams = await streamsOf('${dir.path}/batch_720_split.mp4');
+        expect(streams['video']!.$2, 50 * 12);
+      }, timeout: const Timeout(Duration(minutes: 3)));
     });
 
     group('long graphs', () {

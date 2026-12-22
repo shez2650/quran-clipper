@@ -12,13 +12,27 @@ import 'storage.dart';
 import 'title_card.dart';
 
 class ExportResult {
-  ExportResult({required this.audioPath, this.videoPath, required this.duration, required this.took});
+  ExportResult({
+    required this.audioPath,
+    this.videoPath,
+    required this.duration,
+    required this.took,
+    this.videoHeight,
+    this.notice,
+  });
   final String audioPath;
   final String? videoPath;
   final double duration;
 
   /// How long the export took.
   final Duration took;
+
+  /// Height of the finished picture, when there is one.
+  final int? videoHeight;
+
+  /// Something worth telling the user about how it turned out, such as the
+  /// source having no sharper picture than the one used.
+  final String? notice;
 }
 
 /// The audio file was finished and kept, but making the video then failed or
@@ -41,7 +55,9 @@ class ExportIncomplete implements Exception {
 /// renamed to its real name only once it's complete. A failed or cancelled
 /// export removes its own staging files and nothing else, so it can never
 /// touch an earlier or later export, even if ffmpeg stops long after being
-/// given up on.
+/// given up on. Real names are claimed one export at a time, each by
+/// creating the file, so two exports finishing together never get the same
+/// name.
 class Exporter {
   Exporter({required this.onStatus, required this.onProgress, CancelHandle? cancel, this.downloader})
       : cancel = cancel ?? CancelHandle();
@@ -62,22 +78,31 @@ class Exporter {
   /// Staging and scratch files this export has created and still owns.
   final _owned = <String>{};
 
-  Future<Directory> _outputDir(Project project) async {
-    if (isDesktop) return desktopExportDir();
-    final dir = Directory(p.join(ProjectStore.instance.dirFor(project.id).path, 'exports'));
-    await dir.create(recursive: true);
-    return dir;
+  /// Files this export published, as they were then. Undoing a half-saved
+  /// export removes only those still exactly as it left them.
+  final _published = <String, FileStat>{};
+
+  /// What to tell the user once it's done.
+  final _notices = <String>[];
+
+  /// Every export's naming, one at a time, across all exporters.
+  static Future<void> _naming = Future.value();
+
+  static Future<T> _oneAtATime<T>(Future<T> Function() fn) {
+    final result = _naming.then((_) => fn());
+    _naming = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
   }
 
-  /// "Title.mp3", or "Title (2).mp3" if that exists.
-  static String _freeName(Directory dir, String base, String ext) {
-    var path = p.join(dir.path, '$base.$ext');
-    var i = 2;
-    while (File(path).existsSync()) {
-      path = p.join(dir.path, '$base ($i).$ext');
-      i++;
+  Future<Directory> _outputDir(Project project) async {
+    if (isDesktop) return desktopExportDir();
+    final projectDir = await ProjectStore.instance.createDir(project.id);
+    final dir = Directory(p.join(projectDir.path, 'exports'));
+    if (await FileSystemEntity.isLink(dir.path)) {
+      throw FileSystemException('Refusing to save into an exports folder that links elsewhere', dir.path);
     }
-    return path;
+    await dir.create();
+    return dir;
   }
 
   /// A new file name in [dir] that only this export uses.
@@ -87,21 +112,68 @@ class Exporter {
     return path;
   }
 
-  /// Gives the finished [staging] file its real name, never replacing a file
-  /// that's already there.
-  Future<String> _publish(String staging, Directory dir, String base, String ext) async {
-    for (var attempt = 0; attempt < 20; attempt++) {
-      final target = _freeName(dir, base, ext);
-      try {
-        await File(staging).rename(target);
-        _owned.remove(staging);
-        return target;
-      } on FileSystemException {
-        // Taken between choosing it and renaming (Windows refuses to replace).
-        if (!File(target).existsSync()) rethrow;
-      }
+  static Future<bool> _isEmptyFile(String path) async {
+    try {
+      final st = await FileStat.stat(path);
+      return st.type == FileSystemEntityType.file && st.size == 0;
+    } catch (_) {
+      return false;
     }
-    throw FileSystemException('Could not find a free name for the export', p.join(dir.path, '$base.$ext'));
+  }
+
+  /// Gives the finished [staging] file its real name: "Title.mp3", or
+  /// "Title (2).mp3" and so on, never replacing a file that's already there.
+  ///
+  /// The name is claimed by creating it, which fails if anything (another
+  /// export in this app or another copy of it, or the user) already has it,
+  /// and only then is [staging] moved onto that empty claim.
+  Future<String> _publish(String staging, Directory dir, String base, String ext) => _oneAtATime(() async {
+        for (var i = 1; i <= 1000; i++) {
+          final target = p.join(dir.path, i == 1 ? '$base.$ext' : '$base ($i).$ext');
+          try {
+            await File(target).create(exclusive: true);
+          } on FileSystemException {
+            if (await FileSystemEntity.type(target, followLinks: false) != FileSystemEntityType.notFound) continue;
+            rethrow;
+          }
+          try {
+            try {
+              await File(staging).rename(target);
+            } on FileSystemException {
+              // A system that won't move a file over another, even this
+              // export's own empty claim: give the claim up and move straight
+              // in. No export in this app can take the name meanwhile.
+              if (!await _isEmptyFile(target)) rethrow;
+              await File(target).delete();
+              await File(staging).rename(target);
+            }
+          } catch (_) {
+            if (await _isEmptyFile(target)) {
+              try {
+                await File(target).delete();
+              } catch (_) {}
+            }
+            rethrow;
+          }
+          _owned.remove(staging);
+          _published[target] = await FileStat.stat(target);
+          return target;
+        }
+        throw FileSystemException('Could not find a free name for the export', p.join(dir.path, '$base.$ext'));
+      });
+
+  /// Removes what this export published, but only files still exactly as it
+  /// left them: never one that something else has put there since.
+  Future<void> _unpublish() async {
+    for (final e in _published.entries.toList()) {
+      try {
+        final now = await FileStat.stat(e.key);
+        if (now.type == FileSystemEntityType.file && now.size == e.value.size && now.modified == e.value.modified) {
+          await File(e.key).delete();
+        }
+      } catch (_) {}
+      _published.remove(e.key);
+    }
   }
 
   Future<void> _discard(Iterable<String> paths) async {
@@ -207,46 +279,175 @@ class Exporter {
           duration: project.duration, took: clock.elapsed);
     } catch (_) {
       // All or nothing: a half-saved pair is no use.
-      await _discard(published);
+      await _unpublish();
       rethrow;
     }
   }
 
-  /// The footage for [project], downloading it again if it was removed.
-  Future<String?> _footage(Project project, ExportSettings s, Directory workDir, void Function(double) progress) async {
+  /// Height of the footage on disk, read once and then remembered.
+  Future<int?> _footageHeight(Project project) async {
+    final known = project.videoHeight;
+    if (known != null) return known;
+    try {
+      final h = (await FfmpegRunner.instance.probe(project.videoPath!)).videoHeight;
+      if (h != null) {
+        project.videoHeight = h;
+        await ProjectStore.instance.save(project);
+      }
+      return h;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Whether a sharper copy of the footage is worth fetching for [s]: the
+  /// copy on disk came from YouTube, is lower than asked for now, and YouTube
+  /// hasn't already been asked for this quality.
+  Future<bool> _wantsSharper(Project project, ExportSettings s) async {
+    final path = project.videoPath;
+    final url = project.sourceUrl;
+    if (path == null || url == null || YouTubeDownloader.parseId(url) == null) return false;
+    if (path == project.audioPath || !await File(path).exists()) return false;
+    if ((project.videoRequestedHeight ?? 0) >= s.videoHeight) return false;
+    final have = await _footageHeight(project);
+    return have != null && have < s.videoHeight;
+  }
+
+  /// The footage for [project]: downloaded again if it was removed, or, with
+  /// [sharper], a sharper copy fetched first if YouTube has one.
+  Future<String?> _footage(Project project, ExportSettings s, Directory workDir, void Function(double) progress,
+      {required bool sharper}) async {
     final existing = project.videoPath;
-    if (existing != null && await File(existing).exists()) return existing;
+    final present = existing != null && await File(existing).exists();
+    if (present && !sharper) return existing;
     final id = project.sourceUrl == null ? null : YouTubeDownloader.parseId(project.sourceUrl!);
     if (id == null) {
       throw FfmpegException(existing == null
           ? 'This project has no video to use. Choose "Still image" instead.'
           : 'The video file for this project is no longer there. Choose "Still image" instead.');
     }
+    if (present) {
+      await _fetchSharper(project, id, s, workDir, progress);
+      return project.videoPath;
+    }
     onStatus('Downloading video…');
     final path = await (downloader ?? YouTubeDownloader()).downloadVideo(id, workDir,
         maxHeight: s.videoHeight, onProgress: progress, cancel: cancel);
-    project.videoPath = path;
+    project
+      ..videoPath = path
+      ..videoHeight = null
+      ..videoRequestedHeight = s.videoHeight;
     await ProjectStore.instance.save(project);
     return path;
   }
 
+  /// Downloads the footage again at [s]'s quality into a folder of its own
+  /// and switches to it only if it really is sharper. Until then the copy
+  /// already there is untouched, and it stays in use if anything goes wrong.
+  Future<void> _fetchSharper(Project project, String id, ExportSettings s, Directory workDir,
+      void Function(double) progress) async {
+    final old = project.videoPath!;
+    final have = project.videoHeight;
+    final folder = Directory(p.join(workDir.path, '.sharper-$_job'));
+    onStatus('Downloading a sharper copy of the video…');
+    try {
+      final path = await (downloader ?? YouTubeDownloader()).downloadVideo(id, folder,
+          maxHeight: s.videoHeight, onProgress: progress, cancel: cancel);
+      final got = (await FfmpegRunner.instance.probe(path)).videoHeight;
+      if (got != null && have != null && got > have) {
+        final target = p.join(workDir.path, 'video-${got}p-$_job${p.extension(path)}');
+        await File(path).rename(target);
+        project
+          ..videoPath = target
+          ..videoHeight = got
+          ..videoRequestedHeight = s.videoHeight;
+        await ProjectStore.instance.save(project);
+        // No longer used. If the player still has it open (Windows won't
+        // delete it then) it goes with the project.
+        if (old != project.audioPath && ProjectStore.instance.ownsFile(project, old)) {
+          try {
+            await File(old).delete();
+          } catch (_) {}
+        }
+      } else {
+        // YouTube has nothing sharper: don't ask again for this quality.
+        project.videoRequestedHeight = s.videoHeight;
+        await ProjectStore.instance.save(project);
+      }
+    } on CancelledException {
+      rethrow;
+    } catch (e) {
+      _notices.add('A sharper copy of the video could not be downloaded, so the one already saved was used '
+          '(${'$e'.split('\n').first}).');
+    } finally {
+      try {
+        if (await folder.exists()) await folder.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  /// The finished video must really have a picture and sound, and a picture
+  /// as long as the sound: ffmpeg can succeed and still write less.
+  Future<MediaInfo> _checkVideo(String path, double expected, {required bool stillImage}) async {
+    final info = await FfmpegRunner.instance.probe(path);
+    if (!info.hasVideo) throw FfmpegException('The video came out with no picture.');
+    if (!info.hasAudio) throw FfmpegException('The video came out with no sound.');
+    final picture = info.videoDuration ?? info.duration;
+    final tolerance = stillImage ? 0.75 : 0.25;
+    if (expected > 0 && picture + tolerance < expected) {
+      throw FfmpegException('The video came out shorter than the sound '
+          '(${picture.toStringAsFixed(1)} of ${expected.toStringAsFixed(1)} seconds).');
+    }
+    return info;
+  }
+
+  /// The picture of a footage export into [output], under [audio]: in one
+  /// run, or for many parts in batches joined afterwards (see [planFootage]).
+  Future<void> _footageVideo(String video, String audio, List<Segment> segs, ExportSettings s, String output,
+      Directory workDir, {required bool copyAudio, required double total, required void Function(double) progress}) async {
+    final batches = planFootage(segs, s);
+    if (batches.length == 1) {
+      await _ffmpeg(
+        buildOriginalVideoArgs(audioInput: audio, videoInput: video, segments: segs, settings: s, output: output,
+            copyAudio: copyAudio),
+        output,
+        workDir,
+        onProgress: (sec) => progress(total > 0 ? sec / total : 0),
+      );
+      return;
+    }
+    final files = <String>[];
+    for (final b in batches) {
+      cancel.throwIfCancelled();
+      final file = _scratch(workDir, 'picture', 'mp4');
+      await _ffmpeg(buildFootageBatchArgs(videoInput: video, batch: b, settings: s, output: file), file, workDir,
+          onProgress: (sec) => progress(total > 0 ? (b.start + sec) / total : 0));
+      files.add(file);
+    }
+    final list = _scratch(workDir, 'pictures', 'txt');
+    await File(list).writeAsString(footageBatchList(files, batches), flush: true);
+    await _ffmpeg(
+      buildFootageJoinArgs(batchList: list, audioInput: audio, settings: s, output: output, copyAudio: copyAudio),
+      output,
+      workDir,
+    );
+    await _discard([...files, list]);
+  }
+
   Future<ExportResult> _run(Project project, ExportSettings settings) async {
     final clock = Stopwatch()..start();
-    final problems = validateSegments(project.segments, project.duration);
+    final footage = settings.video == VideoMode.original;
+    // Footage needs picture and sound cut on the same frame grid, and the
+    // parts are checked as they will really be cut.
+    final fps = footage ? videoFrameRate : null;
+    final problems = validateSegments(project.segments, project.duration, fps: fps);
     if (problems.isNotEmpty) throw FfmpegException(problems.join('\n'));
     if (!await File(project.audioPath).exists()) {
       throw FfmpegException('The recording for this project is no longer there. Open the file again.');
     }
 
-    final footage = settings.video == VideoMode.original;
-    // Footage needs picture and sound cut on the same frame grid.
-    var segs = clampToSource(project.segments, project.duration);
-    var s = settings;
-    if (footage) {
-      segs = alignSegmentsToFrames(segs);
-      s = alignSettingsToFrames(settings);
-    }
-    final fps = footage ? videoFrameRate : null;
+    final segs = exportSegments(project.segments, project.duration, fps: fps);
+    final s = footage ? alignSettingsToFrames(settings) : settings;
     final total = stitchedDuration(segs, s, fps: fps);
     final outDir = await _outputDir(project);
     final base = '${safeFileName(project.title)}${s.masjidReverb ? ' (masjid reverb)' : ''}';
@@ -258,7 +459,8 @@ class Exporter {
     // lossless already.
     final withVideo = s.video != VideoMode.none;
     final master = withVideo && s.format.lossy && s.format != AudioFormat.m4a;
-    final needsDownload = footage && (project.videoPath == null || !File(project.videoPath!).existsSync());
+    final sharper = footage && await _wantsSharper(project, s);
+    final needsDownload = footage && (sharper || project.videoPath == null || !File(project.videoPath!).existsSync());
 
     // Weights of each step in the overall bar.
     final wDownload = needsDownload ? 0.2 : 0.0;
@@ -270,10 +472,11 @@ class Exporter {
     void step(double weight, double fraction) =>
         onProgress(((done + weight * fraction.clamp(0, 1)) / sum).clamp(0, 1));
 
-    // 1. Fetch the picture if footage is wanted but there's none on disk.
+    // 1. Fetch the picture if footage is wanted but there's none on disk, or
+    // only a copy at a lower quality than asked for.
     String? videoSource;
     if (footage) {
-      videoSource = await _footage(project, s, workDir, (f) => step(wDownload, f));
+      videoSource = await _footage(project, s, workDir, (f) => step(wDownload, f), sharper: sharper);
       done += wDownload;
     }
 
@@ -320,6 +523,7 @@ class Exporter {
 
     // 3. Optional video.
     String? videoOut;
+    int? videoHeight;
     if (withVideo) {
       try {
         final staging = _scratch(outDir, 'staging', 'mp4');
@@ -343,13 +547,13 @@ class Exporter {
           );
         } else {
           onStatus(project.reverbOnly ? 'Adding the sound to the video…' : 'Cutting and joining video…');
-          await _ffmpeg(
-            buildOriginalVideoArgs(audioInput: videoAudio, videoInput: videoSource!, segments: segs, settings: s,
-                output: staging, copyAudio: copyAudio),
-            staging,
-            workDir,
-            onProgress: (sec) => step(wVideo, total > 0 ? sec / total : 0),
-          );
+          await _footageVideo(videoSource!, videoAudio, segs, s, staging, workDir,
+              copyAudio: copyAudio, total: total, progress: (f) => step(wVideo, f));
+        }
+        final info = await _checkVideo(staging, total, stillImage: s.video == VideoMode.stillImage);
+        videoHeight = info.videoHeight;
+        if (footage && videoHeight != null && videoHeight < s.videoHeight) {
+          _notices.add('The video is ${videoHeight}p: the source has nothing sharper.');
         }
         videoOut = await _publish(staging, outDir, base, 'mp4');
       } catch (e) {
@@ -361,7 +565,8 @@ class Exporter {
 
     onProgress(1);
     onStatus('Done');
-    return ExportResult(audioPath: audioOut, videoPath: videoOut, duration: total, took: clock.elapsed);
+    return ExportResult(audioPath: audioOut, videoPath: videoOut, duration: total, took: clock.elapsed,
+        videoHeight: videoHeight, notice: _notices.isEmpty ? null : _notices.join('\n'));
   }
 
   static String _mins(double sec) {

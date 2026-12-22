@@ -29,6 +29,8 @@ class Project {
     required this.title,
     required this.audioPath,
     this.videoPath,
+    this.videoHeight,
+    this.videoRequestedHeight,
     this.sourceUrl,
     this.duration = 0,
     this.reverbOnly = false,
@@ -48,6 +50,13 @@ class Project {
 
   /// File with picture, if any. Same as [audioPath] for a local video file.
   String? videoPath;
+
+  /// Height of the picture in [videoPath], once known.
+  int? videoHeight;
+
+  /// The highest quality (height) asked of YouTube for [videoPath], so an
+  /// export at a higher one knows whether a sharper copy is worth trying.
+  int? videoRequestedHeight;
 
   /// YouTube link the project was imported from.
   String? sourceUrl;
@@ -96,6 +105,8 @@ class Project {
         'title': title,
         'audioPath': audioPath,
         'videoPath': videoPath,
+        'videoHeight': videoHeight,
+        'videoRequestedHeight': videoRequestedHeight,
         'sourceUrl': sourceUrl,
         'duration': duration,
         'reverbOnly': reverbOnly,
@@ -110,6 +121,8 @@ class Project {
         title: j['title'] as String,
         audioPath: j['audioPath'] as String,
         videoPath: j['videoPath'] as String?,
+        videoHeight: (j['videoHeight'] as num?)?.toInt(),
+        videoRequestedHeight: (j['videoRequestedHeight'] as num?)?.toInt(),
         sourceUrl: j['sourceUrl'] as String?,
         duration: (j['duration'] as num?)?.toDouble() ?? 0,
         reverbOnly: j['reverbOnly'] as bool? ?? false,

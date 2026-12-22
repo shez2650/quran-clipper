@@ -332,6 +332,58 @@ void main() {
     expect(await dir.list().toList(), isEmpty);
   }, skip: Platform.isWindows ? 'Windows ends the whole process tree with taskkill' : null);
 
+  test('a broken link on the clipboard is skipped, never stopping the search', () {
+    // These parse, but reading their path or query throws (%FF is not UTF-8).
+    for (final broken in ['https://example.org/%FF', 'https://youtu.be/%F0', 'https://www.youtube.com/watch?v=%FF',
+        'https://www.youtube.com/shorts/%E2%82', 'https://youtube.com/%C3%28/x']) {
+      expect(YouTubeDownloader.parseId(broken), isNull, reason: broken);
+      expect(YouTubeDownloader.parseUrlId(broken), isNull, reason: broken);
+    }
+    expect(YouTubeDownloader.parseUrlId('see https://example.org/%FF then https://youtu.be/BaW_jenozKc'), 'BaW_jenozKc');
+    expect(YouTubeDownloader.parseUrlId('https://youtu.be/%F0 https://www.youtube.com/watch?v=BaW_jenozKc'), 'BaW_jenozKc');
+  });
+
+  group('what counts as YouTube refusing', () {
+    DownloadException said(String detail) => youTubeFailure(detail);
+
+    test('explicit refusals from YouTube', () {
+      for (final detail in [
+        "ERROR: [youtube] x: Sign in to confirm you're not a bot",
+        'ERROR: HTTP Error 429: Too Many Requests',
+        'ERROR: [youtube] x: Private video. Sign in if you\'ve been granted access to this video',
+        'ERROR: [youtube] x: Video unavailable. This video has been removed by the uploader',
+        'ERROR: [youtube] x: The uploader has not made this video available in your country',
+        'ERROR: [youtube] x: Join this channel to get access to members-only content',
+        'ERROR: unable to download video data: HTTP Error 403: Forbidden',
+      ]) {
+        expect(isYouTubeRefusal(said(detail)), isTrue, reason: detail);
+      }
+      expect(isYouTubeRefusal(DownloadException(rateLimitedMessage, problem: DownloadProblem.rateLimited)), isTrue);
+    });
+
+    test('never the downloader itself failing, even when the message names YouTube', () {
+      for (final detail in [
+        'ERROR: [youtube] x: Requested format is not available. Use --list-formats for a list of available formats',
+        'ERROR: [youtube] x: Unable to extract initial data; please report this issue',
+        'WARNING: [youtube] No supported JavaScript runtime could be found. ERROR: [youtube] x: Signature extraction failed',
+        'ERROR: [youtube] x: nsig extraction failed: Some formats may be missing',
+        'ERROR: Unsupported URL: https://www.youtube.com/x',
+        'ERROR: [youtube] x: Something unexpected happened',
+      ]) {
+        final e = said(detail);
+        expect(e.problem, isNot(DownloadProblem.unavailable), reason: detail);
+        expect(isYouTubeRefusal(e), isFalse, reason: detail);
+      }
+      // A download that never answered, a runtime that won't start, and
+      // anything that isn't a download problem at all.
+      expect(isYouTubeRefusal(YtDlpException('The YouTube downloader did not respond in time.')), isFalse);
+      expect(isYouTubeRefusal(YtDlpException('The download stopped arriving.')), isFalse);
+      expect(isYouTubeRefusal(DownloadException('x', detail: 'ERROR: HTTP Error 429', problem: DownloadProblem.runtime)), isFalse);
+      expect(isYouTubeRefusal(const SocketException('offline')), isFalse);
+      expect(isYouTubeRefusal(StateError('crash')), isFalse);
+    });
+  });
+
   test('YouTube refusals keep what yt-dlp said', () async {
     final dl = YtDlp('fake', start: (_, _) async => FakeProcess('', code: 1,
         error: "WARNING: something\nERROR: [youtube] BaW_jenozKc: Sign in to confirm you're not a bot"));
@@ -415,26 +467,36 @@ void main() {
     });
 
     test('a native download that never stops is given up on, and cleaned up when it does', () async {
-      final stuck = Completer<Object?>();
+      final started = Completer<String>();
+      final stuck = Completer<void>();
+      final lateWritten = Completer<String>();
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.method == 'cancel') return false; // The native thread is wedged.
-        final args = call.arguments as Map;
-        return stuck.future.then((_) async {
-          final path = p.join(args['directory'] as String, 'audio.m4a');
-          await File(path).writeAsString('late');
-          return path;
-        });
+        final folder = (call.arguments as Map)['directory'] as String;
+        started.complete(folder);
+        await stuck.future;
+        // The wedged download finally writes its file, long after the app
+        // gave up on it and removed its folder: it makes the folder again.
+        await Directory(folder).create(recursive: true);
+        final path = p.join(folder, 'audio.m4a');
+        await File(path).writeAsString('late');
+        lateWritten.complete(path);
+        return path;
       });
       final cancel = CancelHandle();
       final android = AndroidYouTube(channel: channel, cancelGiveUpAfter: const Duration(milliseconds: 200));
       final download = android.download('BaW_jenozKc', dir, video: false, cancel: cancel);
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final folder = await started.future;
+      expect(p.isWithin(dir.path, folder), isTrue);
       final clock = Stopwatch()..start();
       await cancel.cancel();
       await expectLater(download, throwsA(isA<CancelledException>()));
       expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+      expect(Directory(folder).existsSync(), isFalse, reason: 'its folder went straight away');
       stuck.complete();
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final late = await lateWritten.future;
+      // Removed again once the late call has really finished.
+      await _eventually(() => !File(late).existsSync() && !Directory(folder).existsSync());
       expect(await dir.list().toList(), isEmpty, reason: 'the late file is removed with its folder');
     });
 
@@ -515,4 +577,15 @@ void main() {
     await expectLater(dl.fetchMeta('BaW_jenozKc', cancel: CancelHandle()..cancel()),
         throwsA(isA<CancelledException>()));
   });
+}
+
+/// Waits until [done] holds, checking after each turn of the event loop, and
+/// fails if it never does: for clean-up that runs once a call has finished,
+/// with no fixed guess at how long that takes.
+Future<void> _eventually(bool Function() done, {Duration within = const Duration(seconds: 5)}) async {
+  final clock = Stopwatch()..start();
+  while (!done()) {
+    if (clock.elapsed > within) fail('did not happen within $within');
+    await Future<void>.delayed(Duration.zero);
+  }
 }

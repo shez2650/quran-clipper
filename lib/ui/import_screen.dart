@@ -285,11 +285,12 @@ class _ImportScreenState extends State<ImportScreen> {
 
     String? video;
     String? notice;
+    final videoHeight = SettingsStore.instance.exportDefaults.videoHeight;
     if (_withVideo) {
       _set(status: 'Downloading video…\n${meta.title}', progress: 0);
       try {
         video = await dl.downloadVideo(id, _workDir!,
-            maxHeight: SettingsStore.instance.exportDefaults.videoHeight, onProgress: (f) => _set(progress: f), cancel: cancel);
+            maxHeight: videoHeight, onProgress: (f) => _set(progress: f), cancel: cancel);
       } on CancelledException {
         rethrow;
       } catch (e) {
@@ -306,6 +307,7 @@ class _ImportScreenState extends State<ImportScreen> {
       title: meta.title,
       audioPath: audio,
       videoPath: video,
+      videoRequestedHeight: video == null ? null : videoHeight,
       sourceUrl: 'https://www.youtube.com/watch?v=$id',
       duration: info.duration > 0 ? info.duration : (meta.duration?.inMilliseconds ?? 0) / 1000,
     ));

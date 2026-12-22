@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
@@ -110,8 +111,11 @@ class AndroidYouTube {
   /// What the packaged runtime reports about itself: yt-dlp version, whether
   /// QuickJS runs, whether the challenge solver imports, and whether
   /// [projectDir] (if given) is accepted as a download folder.
-  Future<Map<String, Object?>> runtimeCheck({String? projectDir}) async {
-    final result = await channel.invokeMapMethod<String, Object?>('runtimeCheck', {'projectDir': ?projectDir});
+  /// [legacyProcessWait] checks QuickJS the way Android 7 (API 24-25), which
+  /// lacks newer process methods, has to.
+  Future<Map<String, Object?>> runtimeCheck({String? projectDir, @visibleForTesting bool legacyProcessWait = false}) async {
+    final result = await channel.invokeMapMethod<String, Object?>(
+        'runtimeCheck', {'projectDir': ?projectDir, if (legacyProcessWait) 'legacyProcessWait': true});
     return result ?? const {};
   }
 

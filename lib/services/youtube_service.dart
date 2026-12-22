@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:googleapis/youtube/v3.dart' as yt;
 import 'package:googleapis_auth/auth_io.dart';
 import 'package:http/http.dart' as http;
@@ -80,6 +81,11 @@ h1{font-weight:600}p{color:#bfd3cc}
 /// Data API calls.
 class YouTubeService {
   YouTubeService._();
+
+  /// For tests: a stand-in for the real service.
+  @visibleForTesting
+  YouTubeService.forTesting();
+
   static final instance = YouTubeService._();
 
   AutoRefreshingAuthClient? _client;
@@ -127,27 +133,40 @@ class YouTubeService {
         throw YouTubeAuthException('Google did not allow a lasting sign-in. Remove Quran Clipper from your '
             "Google account's third-party access, then sign in again.");
       }
-      _settings.googleCredentials = jsonEncode(creds.toJson());
       _attach(creds);
+      try {
+        await _settings.setGoogleCredentials(jsonEncode(creds.toJson()));
+      } catch (e) {
+        // Signed in for now, but say that it won't last.
+        throw YouTubeAuthException('Signed in, but this device could not save the sign-in, so you will be asked '
+            'to sign in again next time ($e).');
+      }
       await loadChannel();
     } finally {
       base.close();
     }
   }
 
+  /// Signs out at once. Completes when the saved sign-in is gone from the
+  /// device, and fails if it couldn't be removed, so that can be said.
   Future<void> signOut() async {
     await _updates?.cancel();
+    _updates = null;
     _client?.close();
     _client = null;
     channelTitle = null;
-    _settings.googleCredentials = null;
+    await _settings.setGoogleCredentials(null);
   }
 
   void _attach(AccessCredentials creds) {
     _updates?.cancel();
     _client?.close();
     _client = autoRefreshingClient(_clientId, creds, http.Client());
-    _updates = _client!.credentialUpdates.listen((c) => _settings.googleCredentials = jsonEncode(c.toJson()));
+    // Refreshed tokens: the refresh token itself doesn't change, so a failure
+    // to save one only means another refresh next time.
+    _updates = _client!.credentialUpdates.listen((c) => unawaited(_settings
+        .setGoogleCredentials(jsonEncode(c.toJson()))
+        .catchError((Object e) => debugPrint('Could not save refreshed sign-in: $e'))));
   }
 
   Future<yt.YouTubeApi> _api() async {
@@ -168,8 +187,14 @@ class YouTubeService {
       return await fn(await _api());
     } catch (e) {
       if (!isSignInRejected(e)) rethrow;
-      await signOut();
-      throw YouTubeAuthException('Your Google sign-in expired. Please sign in again.');
+      Object? notRemoved;
+      try {
+        await signOut();
+      } catch (removing) {
+        notRemoved = removing;
+      }
+      throw YouTubeAuthException('Your Google sign-in expired. Please sign in again.'
+          '${notRemoved == null ? '' : ' (The old sign-in could not be removed from this device: $notRemoved)'}');
     }
   }
 

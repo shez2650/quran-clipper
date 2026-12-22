@@ -86,15 +86,26 @@ int framesIn(double seconds, {int fps = videoFrameRate}) => (seconds * fps).roun
 /// Copies of [segs] with both edges moved to the nearest frame of a [fps]
 /// video (at most half a frame), and never shorter than one frame. Cutting
 /// sound and picture at the same frame-aligned edges keeps them the same
-/// length however many short parts are joined.
-List<Segment> alignSegmentsToFrames(List<Segment> segs, {int fps = videoFrameRate}) {
+/// length however many short parts are joined. With a known
+/// [sourceDuration], no end is moved past the source's last whole frame.
+List<Segment> alignSegmentsToFrames(List<Segment> segs, {int fps = videoFrameRate, double sourceDuration = 0}) {
+  final limit = sourceDuration > 0 ? (sourceDuration * fps + 1e-6).floor() / fps : double.infinity;
   final out = <Segment>[];
   for (final s in segs) {
     final start = max(0.0, alignToFrame(s.start, fps: fps));
-    final end = max(start + 1 / fps, alignToFrame(s.end, fps: fps));
+    var end = max(start + 1 / fps, alignToFrame(s.end, fps: fps));
+    if (end > limit && limit > start) end = limit;
     out.add(Segment(id: s.id, start: start, end: end, label: s.label));
   }
   return out;
+}
+
+/// The parts exactly as an export cuts them: ends kept within the source
+/// ([clampToSource]) and, with [fps] (footage), both edges on its frame grid.
+/// Validation, rendering and chapter times all use this one timeline.
+List<Segment> exportSegments(List<Segment> segs, double sourceDuration, {int? fps}) {
+  final clamped = clampToSource(segs, sourceDuration);
+  return fps == null ? clamped : alignSegmentsToFrames(clamped, fps: fps, sourceDuration: sourceDuration);
 }
 
 /// [s] with its join length on the same frame grid, so gaps and fades add
@@ -206,8 +217,20 @@ String reverbGraph(String from, ExportSettings s, ReverbEngine e, {required int 
   ].join(';');
 }
 
+/// The shortest part that can be exported, in seconds.
+const double minPartSeconds = 0.2;
+
+/// Whether [seconds] is too short for a part. Allows for floating point:
+/// 1.2 - 1.0 is 0.19999999999999996, which is still a 0.2 second part.
+bool tooShortForPart(double seconds) => seconds < minPartSeconds - 1e-6;
+
 /// Problems that would stop a render, in plain words. Empty when fine.
-List<String> validateSegments(List<Segment> segs, double sourceDuration) {
+///
+/// The parts are checked as given and then as they will really be cut
+/// ([exportSegments] with the same [fps]): a part that only reaches into the
+/// source by a sliver, or whose aligned start lands on the very end, is
+/// refused here instead of becoming an empty or broken stretch.
+List<String> validateSegments(List<Segment> segs, double sourceDuration, {int? fps}) {
   final problems = <String>[];
   if (segs.isEmpty) problems.add('Mark at least one part first.');
   for (var i = 0; i < segs.length; i++) {
@@ -219,11 +242,27 @@ List<String> validateSegments(List<Segment> segs, double sourceDuration) {
     }
     if (s.start < 0) problems.add('$name starts before the beginning.');
     if (s.end <= s.start) problems.add('$name ends before it starts.');
-    if (s.length > 0 && s.length < 0.2) problems.add('$name is shorter than 0.2s.');
+    if (s.length > 0 && tooShortForPart(s.length)) problems.add('$name is shorter than ${minPartSeconds}s.');
     if (sourceDuration > 0 && s.start >= sourceDuration) {
       problems.add('$name starts after the end of the source.');
     } else if (sourceDuration > 0 && s.end > sourceDuration + sourceEndTolerance) {
       problems.add('$name ends after the end of the source.');
+    }
+  }
+  if (problems.isNotEmpty) return problems;
+
+  // As they will really be cut.
+  final clamped = clampToSource(segs, sourceDuration);
+  final cut = exportSegments(segs, sourceDuration, fps: fps);
+  for (var i = 0; i < segs.length; i++) {
+    final name = 'Part ${i + 1}';
+    if (sourceDuration > 0 && cut[i].start >= sourceDuration - 1e-9) {
+      problems.add('$name starts at the very end of the source.');
+    } else if (tooShortForPart(clamped[i].length)) {
+      problems.add('$name is shorter than ${minPartSeconds}s once it stops at the end of the source.');
+    } else if (fps != null && framesIn(cut[i].length, fps: fps) < framesIn(minPartSeconds, fps: fps) - 1) {
+      // Lining up with the frames moves each edge by half a frame at most.
+      problems.add('$name is shorter than ${minPartSeconds}s once it stops at the end of the source.');
     }
   }
   return problems;
@@ -252,7 +291,10 @@ List<Segment> clampToSource(List<Segment> segs, double sourceDuration) => [
 ///
 /// With [seekOffsets], part i is read from its own input `input + i`, which
 /// starts at `seekOffsets[i]` seconds into the source. With [fps], every part
-/// comes out exactly its frame-aligned length, for exports with footage.
+/// comes out exactly its frame-aligned length, for exports with footage, and
+/// is cut from the source's own timeline: sound that starts late, or has a
+/// hole, stays silent where it really is silent instead of being pulled
+/// forward, so it stays in step with the picture cut from the same times.
 String audioGraph(
   List<Segment> segs,
   ExportSettings s, {
@@ -271,14 +313,21 @@ String audioGraph(
     final len = seg.length;
     final from = seekOffsets == null ? input : input + i;
     final offset = seekOffsets == null ? 0.0 : seekOffsets[i];
-    final f = StringBuffer('[$from:a]atrim=start=${_n(seg.start - offset)}:end=${_n(seg.end - offset)},'
-        'asetpts=PTS-STARTPTS,aresample=$renderSampleRate,'
-        'aformat=sample_fmts=fltp:sample_rates=$renderSampleRate:channel_layouts=stereo');
-    if (fps != null) {
-      // Exactly as many samples as the picture has frames, even where the
-      // source's sound stops early or has a hole.
+    final StringBuffer f;
+    if (fps == null) {
+      f = StringBuffer('[$from:a]atrim=start=${_n(seg.start - offset)}:end=${_n(seg.end - offset)},'
+          'asetpts=PTS-STARTPTS,aresample=$renderSampleRate,'
+          'aformat=sample_fmts=fltp:sample_rates=$renderSampleRate:channel_layouts=stereo');
+    } else {
+      // Silence first wherever the sound starts after the read point (or has
+      // a hole), so sample n really is at time n; then exactly as many
+      // samples as the picture has frames, even where the sound stops early.
+      final first = ((seg.start - offset) * renderSampleRate).round();
       final samples = framesIn(len, fps: fps) * renderSampleRate ~/ fps;
-      f.write(',apad=whole_len=$samples,atrim=end_sample=$samples');
+      f = StringBuffer('[$from:a]aresample=$renderSampleRate:async=1:first_pts=0,'
+          'aformat=sample_fmts=fltp:sample_rates=$renderSampleRate:channel_layouts=stereo,'
+          'atrim=start_sample=$first:end_sample=${first + samples},asetpts=PTS-STARTPTS,'
+          'apad=whole_len=$samples,atrim=end_sample=$samples');
     }
     switch (s.join) {
       case JoinMode.hardCut:
@@ -336,41 +385,167 @@ String audioGraph(
   return parts.join(';');
 }
 
-/// Per-part video chains matching [audioGraph] timing, ending in [vout].
-///
-/// Part i is read from input `input + i`, already seeked to the part's start
-/// (see [buildOriginalVideoArgs]), so the source is never decoded between
-/// parts and reordered parts never have to be held in memory. Each part is
-/// made exactly its frame-aligned length at [fps], so it lines up with sound
-/// rendered by [audioGraph] with the same [fps].
-String videoGraph(List<Segment> segs, ExportSettings s, {int input = 0, int fps = videoFrameRate}) {
-  final parts = <String>[];
-  final n = segs.length;
-  final h = s.videoHeight;
-  final xf = s.join == JoinMode.crossfade ? crossfadeSeconds(segs, s, fps: fps) : 0.0;
+/// Footage exports with more parts than this make their picture in batches
+/// of at most this many parts, one after another, then join the batches
+/// without encoding them again. Each part is read by its own decoder, so
+/// this bounds how many run at once (and the memory they need).
+const int footageBatchParts = 8;
 
-  for (var i = 0; i < n; i++) {
-    final seg = segs[i];
-    final len = seg.length;
-    final frames = max(1, framesIn(len, fps: fps));
-    final f = StringBuffer('[${input + i}:v]setpts=PTS-STARTPTS,'
-        // Never upscale: a 360p source stays 360p.
-        "scale=-2:'trunc(min($h,ih)/2)*2',fps=$fps,format=yuv420p,setsar=1,"
-        // Exactly [frames] frames: repeat the last one if the source ends early.
-        'tpad=stop_mode=clone:stop_duration=${_n(len + 1)},trim=end_frame=$frames,setpts=PTS-STARTPTS');
+/// One stretch of the source read for the picture of a footage export: a
+/// whole part or, where two batches meet in a crossfade, the start or the
+/// rest of one (see [planFootage]).
+class FootagePiece {
+  const FootagePiece(this.range, {this.gapAfter = 0, this.fadeIn = 0, this.fadeOut = 0, this.blend = false});
+
+  /// Where it is read from in the source.
+  final Segment range;
+
+  /// Black added after it, for silent gaps.
+  final double gapAfter;
+
+  /// Fades at its start and end, for fade joins.
+  final double fadeIn;
+  final double fadeOut;
+
+  /// Crossfades from the piece before it.
+  final bool blend;
+
+  double get length => range.length;
+}
+
+/// A stretch of the finished picture made by one ffmpeg run.
+class FootageBatch {
+  const FootageBatch({
+    required this.pieces,
+    required this.start,
+    required this.length,
+    required this.total,
+    required this.last,
+    required this.crossfade,
+  });
+
+  final List<FootagePiece> pieces;
+
+  /// Where it starts in the finished picture, and how long it is (the last
+  /// one includes the reverb tail).
+  final double start;
+  final double length;
+
+  /// The length of the whole finished picture.
+  final double total;
+  final bool last;
+
+  /// How long blended pieces overlap.
+  final double crossfade;
+}
+
+/// How the picture of frame-aligned [segs] is made: one batch when there are
+/// at most [maxParts] parts, otherwise consecutive batches of at most that
+/// many, whose lengths add up to exactly [stitchedDuration].
+///
+/// With crossfades the part where two batches meet is read by both: the
+/// first batch ends with its first crossfade's worth, which the part before
+/// blends into, and the next batch starts with the rest of it, which blends
+/// into nothing. Joined end to end they are the same picture as one batch.
+List<FootageBatch> planFootage(List<Segment> segs, ExportSettings s,
+    {int maxParts = footageBatchParts, int fps = videoFrameRate}) {
+  assert(maxParts >= 3);
+  final n = segs.length;
+  final xf = s.join == JoinMode.crossfade ? crossfadeSeconds(segs, s, fps: fps) : 0.0;
+  final blending = xf > 0;
+
+  FootagePiece piece(int i, {Segment? range, bool? blend}) {
+    final len = segs[i].length;
+    var gap = 0.0, fadeIn = 0.0, fadeOut = 0.0;
     switch (s.join) {
       case JoinMode.gap:
-        if (i < n - 1 && s.joinSeconds > 0) {
-          f.write(',tpad=stop_mode=add:stop_duration=${_len(s.joinSeconds, fps)}:color=black');
-        }
+        if (i < n - 1 && s.joinSeconds > 0) gap = s.joinSeconds;
       case JoinMode.fade:
         final d = min(s.joinSeconds, len / 2);
-        if (d > 0 && i > 0) f.write(',fade=t=in:st=0:d=${_n(d)}');
-        if (d > 0 && i < n - 1) f.write(',fade=t=out:st=${_n(len - d)}:d=${_n(d)}');
+        if (d > 0 && i > 0) fadeIn = d;
+        if (d > 0 && i < n - 1) fadeOut = d;
       case JoinMode.hardCut:
       case JoinMode.crossfade:
         break;
     }
+    return FootagePiece(range ?? segs[i], gapAfter: gap, fadeIn: fadeIn, fadeOut: fadeOut, blend: blend ?? (blending && i > 0));
+  }
+
+  final groups = <List<FootagePiece>>[];
+  if (n <= maxParts) {
+    groups.add([for (var i = 0; i < n; i++) piece(i)]);
+  } else if (!blending) {
+    for (var a = 0; a < n; a += maxParts) {
+      groups.add([for (var i = a; i < min(n, a + maxParts); i++) piece(i)]);
+    }
+  } else {
+    var a = 0;
+    while (true) {
+      final b = min(n - 1, a + maxParts - 1);
+      final last = b == n - 1;
+      groups.add([
+        for (var i = a; i <= b; i++)
+          if (i == a && a > 0)
+            piece(i, range: Segment(id: segs[i].id, start: segs[i].start + xf, end: segs[i].end, label: segs[i].label), blend: false)
+          else if (i == b && !last)
+            piece(i, range: Segment(id: segs[i].id, start: segs[i].start, end: segs[i].start + xf, label: segs[i].label))
+          else
+            piece(i),
+      ]);
+      if (last) break;
+      a = b;
+    }
+  }
+
+  final total = stitchedDuration(segs, s, fps: fps);
+  final out = <FootageBatch>[];
+  var at = 0.0;
+  for (var k = 0; k < groups.length; k++) {
+    final pieces = groups[k];
+    final last = k == groups.length - 1;
+    var length = 0.0;
+    for (var j = 0; j < pieces.length; j++) {
+      length += pieces[j].length + pieces[j].gapAfter;
+      if (j > 0 && pieces[j].blend) length -= xf;
+    }
+    if (last && s.masjidReverb) length += reverbTailSeconds;
+    out.add(FootageBatch(pieces: pieces, start: at, length: length, total: total, last: last, crossfade: xf));
+    at += length;
+  }
+  return out;
+}
+
+/// The filter graph making [batch] of the picture, ending in [vout]. Piece i
+/// is read from input `input + i`, opened at the keyframe before the piece
+/// (see [buildFootageBatchArgs]), so the source is never decoded between
+/// parts and reordered parts never have to be held in memory.
+///
+/// Each piece is put on the [fps] frame grid of the source's own timeline
+/// before it is cut, so the frame shown at its start is the one the source
+/// really shows then (a variable frame rate source may hold one frame for
+/// seconds), and it is exactly its frame-aligned length: the last frame is
+/// held where the picture ends early, or before the part even starts.
+String footageGraph(FootageBatch batch, ExportSettings s, {int input = 0, int fps = videoFrameRate}) {
+  final parts = <String>[];
+  final pieces = batch.pieces;
+  final n = pieces.length;
+  final h = s.videoHeight;
+
+  for (var i = 0; i < n; i++) {
+    final pc = pieces[i];
+    final frames = max(1, framesIn(pc.length, fps: fps));
+    final f = StringBuffer('[${input + i}:v]'
+        // Onto the frame grid, from the keyframe the read starts at...
+        'fps=$fps,'
+        // ...showing the last frame for as long as needed...
+        'tpad=stop_mode=clone:stop=-1,'
+        // ...then exactly [frames] frames from the piece's start (time 0).
+        'fps=$fps:start_time=0,trim=end_frame=$frames,setpts=PTS-STARTPTS,'
+        // Never upscale: a 360p source stays 360p.
+        "scale=-2:'trunc(min($h,ih)/2)*2',format=yuv420p,setsar=1");
+    if (pc.gapAfter > 0) f.write(',tpad=stop_mode=add:stop_duration=${_len(pc.gapAfter, fps)}:color=black');
+    if (pc.fadeIn > 0) f.write(',fade=t=in:st=0:d=${_n(pc.fadeIn)}');
+    if (pc.fadeOut > 0) f.write(',fade=t=out:st=${_n(pc.length - pc.fadeOut)}:d=${_n(pc.fadeOut)}');
     f.write('[v$i]');
     parts.add(f.toString());
   }
@@ -378,13 +553,13 @@ String videoGraph(List<Segment> segs, ExportSettings s, {int input = 0, int fps 
   String joined;
   if (n == 1) {
     joined = 'v0';
-  } else if (s.join == JoinMode.crossfade && xf > 0) {
+  } else if (batch.crossfade > 0 && pieces.skip(1).every((p) => p.blend)) {
     var prev = 'v0';
     var offset = 0.0;
     for (var i = 1; i < n; i++) {
-      offset += segs[i - 1].length - xf;
+      offset += pieces[i - 1].length - batch.crossfade;
       final out = 'y$i';
-      parts.add('[$prev][v$i]xfade=transition=fade:duration=${_len(xf, fps)}:offset=${_len(offset, fps)}[$out]');
+      parts.add('[$prev][v$i]xfade=transition=fade:duration=${_len(batch.crossfade, fps)}:offset=${_len(offset, fps)}[$out]');
       prev = out;
     }
     joined = prev;
@@ -395,16 +570,51 @@ String videoGraph(List<Segment> segs, ExportSettings s, {int input = 0, int fps 
 
   final post = <String>[
     // Hold the last frame while the reverb rings out.
-    if (s.masjidReverb) 'tpad=stop_mode=clone:stop_duration=${reverbTailSeconds.toStringAsFixed(0)}',
+    if (batch.last && s.masjidReverb) 'tpad=stop_mode=clone:stop_duration=${reverbTailSeconds.toStringAsFixed(0)}',
   ];
-  final total = stitchedDuration(segs, s, fps: fps);
+  final total = batch.total;
   if (s.fadeEdges && total > 1) {
     final d = min(edgeFadeSeconds, total / 4);
-    post.add('fade=t=in:st=0:d=${_n(d)},fade=t=out:st=${_n(total - d)}:d=${_n(d)}');
+    final fades = [
+      if (batch.start < d) 'fade=t=in:st=0:d=${_n(d)}',
+      if (batch.start + batch.length > total - d) 'fade=t=out:st=${_n(total - d)}:d=${_n(d)}',
+    ];
+    if (fades.isNotEmpty) {
+      // A later batch is moved to where it is in the whole picture for the
+      // fades (whose start can't be negative), then back. Moved by whole
+      // frames, rounded: ffmpeg cuts a timestamp's fraction off, so 22 frames
+      // given as 0.733333 s would land a frame early.
+      final shift = framesIn(batch.start, fps: fps);
+      post.add(shift > 0
+          ? 'setpts=PTS+round($shift/($fps*TB)),${fades.join(',')},setpts=PTS-STARTPTS'
+          : fades.join(','));
+    }
   }
   parts.add('[$joined]${post.isEmpty ? 'null' : post.join(',')}[vout]');
   return parts.join(';');
 }
+
+/// The whole picture of frame-aligned [segs] as one graph (see
+/// [footageGraph]), ending in [vout].
+String videoGraph(List<Segment> segs, ExportSettings s, {int input = 0, int fps = videoFrameRate}) =>
+    footageGraph(planFootage(segs, s, maxParts: max(3, segs.length), fps: fps).single, s, input: input, fps: fps);
+
+/// Inputs for [pieces], each opened at the keyframe before it. Accurate
+/// seeking would drop every frame before the piece, including one that is
+/// still showing when it starts; the graph picks the right frame instead.
+/// The read stops by itself once the graph has the frames it needs.
+List<String> _pieceInputs(List<FootagePiece> pieces, String videoInput) => [
+      for (final pc in pieces) ...[
+        // Many parts means many decoders at once: keep each one small.
+        if (pieces.length > 4) ...['-threads', '2'],
+        '-noaccurate_seek', '-ss', _seekTo(pc.range.start), '-i', videoInput,
+      ],
+    ];
+
+const _videoEncoderArgs = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p'];
+
+List<String> _videoAudioArgs(ExportSettings s, bool copyAudio) =>
+    copyAudio ? const ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '${max(s.bitrateKbps, 128)}k'];
 
 List<String> audioEncoderArgs(AudioFormat f, int kbps) {
   switch (f) {
@@ -475,9 +685,10 @@ List<String> buildEncodeAudioArgs({required String input, required ExportSetting
       output,
     ];
 
-/// Cut + join the picture into an MP4, under already-rendered [audioInput]
-/// (the finished, joined sound of the same [segments]). Each part reads the
-/// video from its own seek point; see [videoGraph].
+/// Cut + join the picture into an MP4 in one run, under already-rendered
+/// [audioInput] (the finished, joined sound of the same [segments]). Each
+/// part reads the video from its own seek point; see [footageGraph]. Past
+/// [footageBatchParts] parts use [planFootage] and the batch functions.
 ///
 /// [segments] and [settings] must be frame-aligned ([alignSegmentsToFrames],
 /// [alignSettingsToFrames]) and the sound rendered with the same `fps`, or
@@ -491,24 +702,74 @@ List<String> buildOriginalVideoArgs({
   required String output,
   bool copyAudio = false,
 }) {
-  final n = segments.length;
+  final batch = planFootage(segments, settings, maxParts: max(3, segments.length)).single;
+  final n = batch.pieces.length;
   return [
     '-y', '-hide_banner',
-    for (final seg in segments) ...[
-      // Many parts means many decoders at once: keep each one small.
-      if (n > 4) ...['-threads', '2'],
-      '-ss', _seekTo(seg.start), '-t', _n(seg.length + 0.5), '-i', videoInput,
-    ],
+    ..._pieceInputs(batch.pieces, videoInput),
     '-i', audioInput,
-    '-filter_complex', videoGraph(segments, settings),
+    '-filter_complex', footageGraph(batch, settings),
     '-map', '[vout]', '-map', '$n:a:0',
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
-    if (copyAudio) ...['-c:a', 'copy'] else ...['-c:a', 'aac', '-b:a', '${max(settings.bitrateKbps, 128)}k'],
+    ..._videoEncoderArgs,
+    ..._videoAudioArgs(settings, copyAudio),
     '-map_metadata', '-1',
     '-movflags', '+faststart',
     output,
   ];
 }
+
+/// One batch of the picture (see [planFootage]) into its own MP4 with no
+/// sound, encoded the same way every time so [buildFootageJoinArgs] can join
+/// the batches without encoding them again.
+List<String> buildFootageBatchArgs({
+  required String videoInput,
+  required FootageBatch batch,
+  required ExportSettings settings,
+  required String output,
+}) =>
+    [
+      '-y', '-hide_banner',
+      ..._pieceInputs(batch.pieces, videoInput),
+      '-filter_complex', footageGraph(batch, settings),
+      '-map', '[vout]', '-an',
+      ..._videoEncoderArgs,
+      '-map_metadata', '-1',
+      output,
+    ];
+
+/// The concat list for [files], made from [batches] in order. Each length is
+/// given exactly, so the joined picture is exactly as long as they add up to.
+String footageBatchList(List<String> files, List<FootageBatch> batches) {
+  final b = StringBuffer('ffconcat version 1.0\n');
+  for (var i = 0; i < files.length; i++) {
+    // Quoted, with any quote in the path closed, escaped and reopened.
+    b
+      ..writeln("file '${files[i].replaceAll("'", r"'\''")}'")
+      ..writeln('duration ${batches[i].length.toStringAsFixed(6)}');
+  }
+  return b.toString();
+}
+
+/// Joins the batches listed in [batchList] (see [footageBatchList]) as they
+/// are, under already-rendered [audioInput].
+List<String> buildFootageJoinArgs({
+  required String batchList,
+  required String audioInput,
+  required ExportSettings settings,
+  required String output,
+  bool copyAudio = false,
+}) =>
+    [
+      '-y', '-hide_banner',
+      '-f', 'concat', '-safe', '0', '-i', batchList,
+      '-i', audioInput,
+      '-map', '0:v:0', '-map', '1:a:0',
+      '-c:v', 'copy',
+      ..._videoAudioArgs(settings, copyAudio),
+      '-map_metadata', '-1',
+      '-movflags', '+faststart',
+      output,
+    ];
 
 /// Put an already-rendered [audio] file under a still [image]. [copyAudio]
 /// (by default for M4A exports) keeps AAC sound as it is.

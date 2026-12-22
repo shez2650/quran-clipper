@@ -205,18 +205,11 @@ class _ExportScreenState extends State<ExportScreen> {
     }
   }
 
-  void _upload(String videoPath) => showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        showDragHandle: true,
-        // An upload in progress mustn't be swiped away by accident.
-        isDismissible: false,
-        enableDrag: false,
-        builder: (_) => UploadSheet(
-          videoPath: videoPath,
-          title: project.title,
-          description: uploadDescription(project, _lastSettings ?? s),
-        ),
+  void _upload(String videoPath) => showUploadSheet(
+        context,
+        videoPath: videoPath,
+        title: project.title,
+        description: uploadDescription(project, _lastSettings ?? s),
       );
 
   /// "→ 10:09 long", or nothing to say when the length isn't known.
@@ -451,6 +444,8 @@ class _ExportScreenState extends State<ExportScreen> {
                       ),
                     ],
                   ),
+                if (_resolutionHint() case final hint?)
+                  Text(hint, style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
                 const SizedBox(height: 8),
                 Align(
                   alignment: Alignment.centerLeft,
@@ -497,6 +492,15 @@ class _ExportScreenState extends State<ExportScreen> {
         ),
       ),
     );
+  }
+
+  /// What the chosen resolution will really give with the footage saved.
+  String? _resolutionHint() {
+    final have = project.videoHeight;
+    if (s.video != VideoMode.original || have == null || have >= s.videoHeight) return null;
+    return project.sourceUrl != null
+        ? 'The saved video is ${have}p. A sharper copy is downloaded from YouTube if it has one.'
+        : 'This video is ${have}p, so the export will be too.';
   }
 
   String _videoDescription(VideoMode v) => _reverbOnly && v == VideoMode.original ? 'Keep the video' : v.description;
@@ -623,6 +627,10 @@ class _ExportScreenState extends State<ExportScreen> {
                 ),
               ],
             ),
+            if (r.notice != null) ...[
+              const SizedBox(height: 6),
+              Text(r.notice!, style: t.textTheme.bodyMedium),
+            ],
             const SizedBox(height: 8),
             _FileRow(path: r.audioPath),
             if (r.videoPath != null) ...[
