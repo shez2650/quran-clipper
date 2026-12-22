@@ -1,7 +1,13 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../services/diagnostics.dart';
 import '../services/storage.dart';
 import '../services/youtube_service.dart';
 
@@ -19,6 +25,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final _secret = TextEditingController(text: settings.googleClientSecret);
   bool _busy = false;
   String? _message;
+  bool _checking = false;
+  DiagnosticLines? _check;
+  String? _appVersion;
+
+  @override
+  void initState() {
+    super.initState();
+    installedAppVersion().then((version) {
+      if (mounted) setState(() => _appVersion = version);
+    });
+  }
+
+  @override
+  void dispose() {
+    _id.dispose();
+    _secret.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runCheck() async {
+    setState(() {
+      _checking = true;
+      _check = null;
+    });
+    final lines = await checkDownloader(projectsFolder: ProjectStore.instance.root.path);
+    if (!mounted) return;
+    setState(() {
+      _checking = false;
+      _check = lines;
+    });
+  }
+
+  Future<void> _copyDiagnostics() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final report = await diagnosticsReport(downloader: _check ?? await checkDownloader(
+        projectsFolder: ProjectStore.instance.root.path));
+    await Clipboard.setData(ClipboardData(text: report));
+    messenger.showSnackBar(const SnackBar(content: Text('Diagnostics copied. They contain no sign-in details.')));
+  }
 
   Future<void> _importJson() async {
     final f = await FilePicker.pickFile(
@@ -26,22 +71,47 @@ class _SettingsScreenState extends State<SettingsScreen> {
       type: FileType.any,
     );
     if (f == null) return;
+    String text;
     try {
-      final text = await f.xFile.readAsString();
+      text = await f.xFile.readAsString();
+    } catch (e) {
+      if (mounted) setState(() => _message = 'Could not read that file: $e');
+      return;
+    } finally {
+      // Android hands over a copy in the app's cache: the secret mustn't
+      // stay there.
+      await discardPickedCopy(f.path, cacheDir: Platform.isAndroid ? (await getTemporaryDirectory()).path : null);
+    }
+    if (!mounted) return;
+    try {
       final (id, secret) = YouTubeService.parseClientSecretJson(text);
       _id.text = id;
       _secret.text = secret;
-      _saveClient();
     } catch (e) {
       setState(() => _message = 'Could not read that file: $e');
+      return;
+    }
+    await _saveClient();
+  }
+
+  Future<void> _saveClient() async {
+    final changed = _id.text.trim() != settings.googleClientId;
+    try {
+      await settings.setGoogleClient(_id.text, _secret.text);
+      if (changed) await yt.signOut();
+      if (mounted) setState(() => _message = 'Saved.');
+    } catch (e) {
+      if (mounted) setState(() => _message = 'Could not save on this device: $e');
     }
   }
 
-  void _saveClient() {
-    final changed = _id.text.trim() != settings.googleClientId;
-    settings.setGoogleClient(_id.text, _secret.text);
-    if (changed) yt.signOut();
-    setState(() => _message = 'Saved.');
+  Future<void> _signOut() async {
+    try {
+      await yt.signOut();
+      if (mounted) setState(() => _message = null);
+    } catch (e) {
+      if (mounted) setState(() => _message = 'Signed out, but the saved sign-in could not be removed from this device: $e');
+    }
   }
 
   Future<void> _signIn() async {
@@ -51,9 +121,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
     try {
       await yt.signIn();
-      setState(() => _message = 'Signed in${yt.channelTitle != null ? ' as ${yt.channelTitle}' : ''}.');
+      if (mounted) setState(() => _message = 'Signed in${yt.channelTitle != null ? ' as ${yt.channelTitle}' : ''}.');
     } catch (e) {
-      setState(() => _message = e.toString());
+      if (mounted) setState(() => _message = e.toString());
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -123,10 +193,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                           if (yt.isSignedIn)
                             OutlinedButton(
-                              onPressed: () async {
-                                await yt.signOut();
-                                setState(() {});
-                              },
+                              onPressed: _signOut,
                               child: const Text('Sign out'),
                             ),
                         ],
@@ -201,6 +268,62 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ] else
                 Text('Exports: use Save or Share after exporting.', style: t.textTheme.bodySmall),
+              const Divider(height: 32),
+              Text('Diagnostics & downloader test', style: t.textTheme.titleMedium?.copyWith(color: t.colorScheme.primary)),
+              const SizedBox(height: 8),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Quran Clipper ${_appVersion ?? '…'} · ${Theme.of(context).platform.name}', style: t.textTheme.bodyMedium),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Checks the YouTube downloader bundled with the app, without downloading anything.',
+                        style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+                      ),
+                      if (_checking) ...[const SizedBox(height: 12), const LinearProgressIndicator()],
+                      if (_check != null) ...[
+                        const SizedBox(height: 12),
+                        for (final (label, value) in _check!)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: SelectableText('$label: $value', style: t.textTheme.bodySmall),
+                          ),
+                      ],
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _checking ? null : _runCheck,
+                            icon: const Icon(Icons.health_and_safety_outlined),
+                            label: const Text('Test downloader'),
+                          ),
+                          TextButton.icon(
+                            onPressed: _checking ? null : _copyDiagnostics,
+                            icon: const Icon(Icons.copy),
+                            label: const Text('Copy diagnostics'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                onPressed: () => showLicensePage(
+                  context: context,
+                  applicationName: 'Quran Clipper',
+                  applicationVersion: _appVersion,
+                  applicationLegalese: 'Free software under the GNU General Public License, version 3 or later.',
+                ),
+                icon: const Icon(Icons.description_outlined),
+                label: const Text('Open source licenses'),
+              ),
             ],
           ),
         ),
@@ -242,4 +365,19 @@ class _LinkButton extends StatelessWidget {
           label: Text(label),
         ),
       );
+}
+
+/// Deletes [path] if it is a copy the file picker made inside [cacheDir] (as
+/// on Android), never a file the user picked from their own folders.
+Future<void> discardPickedCopy(String? path, {required String? cacheDir}) async {
+  if (path == null || cacheDir == null) return;
+  try {
+    final file = File(path);
+    if (!await file.exists()) return;
+    final real = await file.resolveSymbolicLinks();
+    final cache = await Directory(cacheDir).resolveSymbolicLinks();
+    if (p.isWithin(cache, real)) await File(real).delete();
+  } catch (e) {
+    debugPrint('Could not remove the picked copy: $e');
+  }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -124,11 +125,28 @@ class MasjidReverb {
 
   Future<ReverbRig>? _rig;
 
-  Future<ReverbRig> rig() {
-    return _rig ??= _prepare().catchError((Object e) {
+  /// The reverb setup, prepared on first use. [cancel] stops this caller
+  /// waiting for it; the setup itself carries on for the next caller.
+  Future<ReverbRig> rig({CancelHandle? cancel}) async {
+    final shared = _rig ??= _prepare().catchError((Object e) {
       _rig = null; // Try again next time.
       throw e;
     });
+    if (cancel == null) return shared;
+    cancel.throwIfCancelled();
+    final stop = Completer<ReverbRig>();
+    void stopWaiting() {
+      if (!stop.isCompleted) stop.completeError(CancelledException());
+    }
+
+    final FutureOr<void> Function() handler = stopWaiting;
+    final previous = cancel.onCancel;
+    cancel.onCancel = handler;
+    try {
+      return await Future.any([shared, stop.future]);
+    } finally {
+      if (identical(cancel.onCancel, handler)) cancel.onCancel = previous;
+    }
   }
 
   Future<ReverbRig> _prepare() async {
@@ -139,7 +157,17 @@ class MasjidReverb {
   }
 }
 
+Future<void> _deleteQuietly(File f) async {
+  try {
+    if (await f.exists()) await f.delete();
+  } catch (_) {}
+}
+
 /// Renders a short stretch of [project] to a WAV in [dir] for listening.
+///
+/// Each part is read from just before where it starts, so a stretch near the
+/// end of a two-hour recording is ready as fast as one at the start. A
+/// cancelled or failed render leaves no file behind.
 Future<String> renderPreview({
   required Project project,
   required ExportSettings settings,
@@ -155,16 +183,25 @@ Future<String> renderPreview({
     ..video = VideoMode.none
     ..fadeEdges = false
     ..masjidReverb = withReverb;
-  final file = File(p.join(dir.path, 'preview_${DateTime.now().microsecondsSinceEpoch}.wav'));
-  await FfmpegRunner.instance.run(
-    buildAudioArgs(
-      input: project.audioPath,
-      segments: previewSegments(project.segments, seconds),
-      settings: s,
-      output: file.path,
-      reverb: withReverb ? await MasjidReverb.instance.rig() : null,
-    ),
-    cancel: cancel,
-  );
+  final reverb = withReverb ? await MasjidReverb.instance.rig(cancel: cancel) : null;
+  cancel?.throwIfCancelled();
+  final file = File(p.join(dir.path, 'preview_${newId()}.wav'));
+  try {
+    await FfmpegRunner.instance.run(
+      buildAudioArgs(
+        input: project.audioPath,
+        segments: previewSegments(project.segments, seconds),
+        settings: s,
+        output: file.path,
+        reverb: reverb,
+        seekEachPart: true,
+      ),
+      cancel: cancel,
+    );
+  } catch (e) {
+    if (e is FfmpegAbandoned) unawaited(e.stopped.then((_) => _deleteQuietly(file)));
+    await _deleteQuietly(file);
+    rethrow;
+  }
   return file.path;
 }

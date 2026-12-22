@@ -109,6 +109,48 @@ void main() {
     expect(info.duration, closeTo(stitchedDuration(parts(), s), 0.3));
   }, timeout: const Timeout(Duration(minutes: 5)));
 
+  testWidgets('sixty short parts of footage, out of order, stay in sync', (t) async {
+    // Long enough that the filter graph goes into a script file, and out of
+    // order so every part of the picture is read from its own seek point.
+    final many = [
+      for (var i = 59; i >= 0; i--) Segment(id: '$i', start: 0.2 + i * 0.31, end: 0.2 + i * 0.31 + 0.27),
+    ];
+    final s = ExportSettings(video: VideoMode.original, videoHeight: 180, format: AudioFormat.mp3);
+    final pr = project('many parts test', videoPath: video, parts: many);
+    final r = await export(pr, s);
+    final info = await ffmpeg.probe(r.videoPath!);
+    expect(info.hasVideo, isTrue);
+    expect(info.hasAudio, isTrue);
+    final expected = stitchedDuration(alignSegmentsToFrames(many), alignSettingsToFrames(s), fps: videoFrameRate);
+    expect(info.duration, closeTo(expected, 0.2));
+    File(r.audioPath).deleteSync();
+    File(r.videoPath!).deleteSync();
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  testWidgets('footage in batches with crossfades and edge fades, and parts past the end of the picture', (t) async {
+    // More parts than one batch takes, joined with crossfades that span the
+    // batches, edge fades that reach into a later batch, and the last parts
+    // after the picture ends: every batch, the join and the checks run on the
+    // FFmpeg the app ships.
+    final pictureEnd = (await ffmpeg.probe(video)).videoDuration ?? (await ffmpeg.probe(video)).duration;
+    final many = [
+      for (var i = 0; i < footageBatchParts * 2 + 3; i++) Segment(id: '$i', start: 0.3 + i * 0.37, end: 0.3 + i * 0.37 + 0.33),
+      Segment(id: 'late1', start: pictureEnd + 1, end: pictureEnd + 1.5),
+      Segment(id: 'late2', start: pictureEnd + 2, end: pictureEnd + 2.4),
+    ];
+    for (final join in [JoinMode.crossfade, JoinMode.gap]) {
+      final s = ExportSettings(video: VideoMode.original, videoHeight: 180, format: AudioFormat.m4a, join: join,
+          joinSeconds: 0.12, fadeEdges: true);
+      final r = await export(project('batched ${join.name}', videoPath: video, parts: many), s);
+      final info = await ffmpeg.probe(r.videoPath!);
+      final expected = stitchedDuration(alignSegmentsToFrames(many), alignSettingsToFrames(s), fps: videoFrameRate);
+      expect(info.hasVideo && info.hasAudio, isTrue, reason: join.name);
+      expect(info.videoDuration ?? info.duration, closeTo(expected, 0.1), reason: join.name);
+      File(r.audioPath).deleteSync();
+      File(r.videoPath!).deleteSync();
+    }
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
   testWidgets('a whole file goes straight through, as audio and as video', (t) async {
     final length = (await ffmpeg.probe(video)).duration;
     final pr = Project(id: newId(), title: 'whole file test', audioPath: video, videoPath: video, duration: length)..useWholeFile();

@@ -1,23 +1,155 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show StringCharacters;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/models.dart';
 
+/// Where the Google client secret and sign-in tokens are kept.
+abstract class SecretStore {
+  Future<String?> read(String key);
+
+  /// Removes the value when [value] is null.
+  Future<void> write(String key, String? value);
+}
+
+/// Plain app preferences. Used on computers, where the ad-hoc signed macOS
+/// app can't use the system keychain's data protection, and as a fallback.
+class PrefsSecretStore implements SecretStore {
+  PrefsSecretStore(this._prefs);
+  final SharedPreferences _prefs;
+
+  @override
+  Future<String?> read(String key) async => _prefs.getString(key);
+
+  @override
+  Future<void> write(String key, String? value) async {
+    if (value == null) {
+      await _prefs.remove(key);
+    } else {
+      await _prefs.setString(key, value);
+    }
+  }
+}
+
+/// Encrypted with an AES-256-GCM key that never leaves the Android Keystore
+/// (see MainActivity.kt).
+class AndroidKeystoreSecretStore implements SecretStore {
+  AndroidKeystoreSecretStore({MethodChannel? channel})
+      : _channel = channel ?? const MethodChannel('quran_clipper/secure_store');
+  final MethodChannel _channel;
+
+  @override
+  Future<String?> read(String key) => _channel.invokeMethod<String>('read', {'key': key});
+
+  @override
+  Future<void> write(String key, String? value) => value == null
+      ? _channel.invokeMethod<void>('delete', {'key': key})
+      : _channel.invokeMethod<void>('write', {'key': key, 'value': value});
+}
+
 /// App-wide preferences: export defaults and Google credentials.
 class SettingsStore extends ChangeNotifier {
-  SettingsStore._(this._prefs);
+  SettingsStore._(this._prefs, this._secretStore, String keyPrefix)
+      : _clientSecretKey = '${keyPrefix}googleClientSecret',
+        _credentialsKey = '${keyPrefix}googleCredentials';
   static late SettingsStore instance;
 
-  static Future<void> init() async {
-    instance = SettingsStore._(await SharedPreferences.getInstance());
+  final String _clientSecretKey;
+  final String _credentialsKey;
+  List<String> get _secretKeys => [_clientSecretKey, _credentialsKey];
+
+  /// [keyPrefix] keeps a test's secrets apart from the real ones on the
+  /// device it runs on.
+  static Future<void> init({SecretStore? secrets, @visibleForTesting String keyPrefix = ''}) async {
+    final prefs = await SharedPreferences.getInstance();
+    final store = SettingsStore._(
+        prefs, secrets ?? (Platform.isAndroid ? AndroidKeystoreSecretStore() : PrefsSecretStore(prefs)), keyPrefix);
+    await store._loadSecrets();
+    instance = store;
   }
 
   final SharedPreferences _prefs;
+  final SecretStore _secretStore;
+  final _secrets = <String, String>{};
+  Future<void> _writes = Future.value();
+
+  bool get _plain => _secretStore is PrefsSecretStore;
+
+  /// Reads the secrets once, moving any left in plain preferences by an older
+  /// version into the secret store.
+  ///
+  /// Every plain value is written to the secret store and read back before
+  /// any plain copy is removed, so a failure part-way loses nothing: the
+  /// plain copies stay in use for now and the move is tried again on the
+  /// next start. Values the secret store already had are kept either way,
+  /// and new values still only ever go to the secret store.
+  Future<void> _loadSecrets() async {
+    final store = _secretStore;
+    final legacy = <String, String>{
+      for (final key in _secretKeys) key: ?_prefs.getString(key),
+    };
+    if (_plain) {
+      _secrets.addAll(legacy);
+      return;
+    }
+    final stored = <String, String>{};
+    for (final key in _secretKeys) {
+      try {
+        final v = await store.read(key);
+        if (v != null) stored[key] = v;
+      } catch (e) {
+        debugPrint('Could not read $key from secure storage: $e');
+      }
+    }
+    // A plain copy next to a stored one is stale: it was left behind when
+    // removing it failed after a newer value was stored.
+    _secrets
+      ..addAll(legacy)
+      ..addAll(stored);
+    if (legacy.isEmpty) return;
+    try {
+      for (final e in legacy.entries) {
+        if (stored.containsKey(e.key)) continue;
+        await store.write(e.key, e.value);
+        if (await store.read(e.key) != e.value) throw StateError('Secure storage did not keep ${e.key}');
+      }
+      for (final key in legacy.keys) {
+        await _prefs.remove(key);
+      }
+    } catch (e) {
+      debugPrint('Could not move saved sign-in details into secure storage yet: $e');
+    }
+  }
+
+  /// Uses [value] at once and stores it (or removes it, for null), in order
+  /// with every other change, so an older value can never land last. The
+  /// result fails if it couldn't be stored, so callers can say so.
+  Future<void> _setSecret(String key, String? value) {
+    if (value == null) {
+      _secrets.remove(key);
+    } else {
+      _secrets[key] = value;
+    }
+    final store = _secretStore;
+    final write = _writes.then((_) async {
+      await store.write(key, value);
+      // A plain copy an older version left must not come back on the next
+      // start, now that the secret store has the latest.
+      if (!_plain && _prefs.containsKey(key)) await _prefs.remove(key);
+    });
+    _writes = write.then<void>((_) {}, onError: (Object e) => debugPrint('Could not save $key: $e'));
+    return write;
+  }
+
+  /// Completes when every secret change so far has been tried.
+  Future<void> flushSecrets() => _writes;
 
   ExportSettings get exportDefaults {
     final raw = _prefs.getString('exportDefaults');
@@ -42,22 +174,27 @@ class SettingsStore extends ChangeNotifier {
   }
 
   String get googleClientId => _prefs.getString('googleClientId') ?? '';
-  String get googleClientSecret => _prefs.getString('googleClientSecret') ?? '';
-  void setGoogleClient(String id, String secret) {
-    _prefs.setString('googleClientId', id.trim());
-    _prefs.setString('googleClientSecret', secret.trim());
+  String get googleClientSecret => _secrets[_clientSecretKey] ?? '';
+
+  /// Takes effect at once; completes when the secret is stored, or fails if
+  /// it couldn't be.
+  Future<void> setGoogleClient(String id, String secret) async {
+    final s = secret.trim();
+    final stored = _setSecret(_clientSecretKey, s.isEmpty ? null : s);
     notifyListeners();
+    await _prefs.setString('googleClientId', id.trim());
+    await stored;
   }
 
   /// Saved OAuth credentials JSON (access + refresh token).
-  String? get googleCredentials => _prefs.getString('googleCredentials');
-  set googleCredentials(String? v) {
-    if (v == null) {
-      _prefs.remove('googleCredentials');
-    } else {
-      _prefs.setString('googleCredentials', v);
-    }
+  String? get googleCredentials => _secrets[_credentialsKey];
+
+  /// Takes effect at once; completes when they are stored (or removed, for
+  /// null), or fails if that couldn't be done.
+  Future<void> setGoogleCredentials(String? v) {
+    final stored = _setSecret(_credentialsKey, v);
     notifyListeners();
+    return stored;
   }
 
   String? get lastPlaylistId => _prefs.getString('lastPlaylistId');
@@ -65,52 +202,186 @@ class SettingsStore extends ChangeNotifier {
 
   String get youtubePrivacy => _prefs.getString('youtubePrivacy') ?? 'private';
   set youtubePrivacy(String v) => _prefs.setString('youtubePrivacy', v);
+
+  /// YouTube category for uploads. Education by default.
+  String get youtubeCategory => _prefs.getString('youtubeCategory') ?? '27';
+  set youtubeCategory(String v) => _prefs.setString('youtubeCategory', v);
 }
 
 /// Projects live in `<app documents>/Quran Clipper/projects/<id>/project.json`
 /// alongside any downloaded media and exports.
 class ProjectStore extends ChangeNotifier {
-  ProjectStore._(this.root);
+  ProjectStore._(this.root, {this.temporary = false});
   static late ProjectStore instance;
 
+  /// Project ids double as folder names, so only these characters are used.
+  static final idPattern = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
+  static bool isValidId(String id) => idPattern.hasMatch(id);
+
+  /// Uses the Documents folder, where everyone's projects already are. If it
+  /// can't be used (on macOS, for instance, when access to Documents is
+  /// refused), the app's own support folder is used instead of failing to
+  /// start.
   static Future<void> init() async {
-    final docs = await getApplicationDocumentsDirectory();
-    final root = Directory(p.join(docs.path, 'Quran Clipper', 'projects'));
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      await _open(Directory(p.join(docs.path, 'Quran Clipper', 'projects')));
+    } catch (e) {
+      debugPrint('Documents folder unavailable ($e); keeping projects in the app support folder.');
+      final support = await getApplicationSupportDirectory();
+      await _open(Directory(p.join(support.path, 'Quran Clipper', 'projects')));
+    }
+  }
+
+  /// Uses [root] directly. For tests and as a last resort, when [temporary]
+  /// says the system may clear it.
+  static Future<void> initAt(Directory root, {bool temporary = false}) => _open(root, temporary: temporary);
+
+  static Future<void> _open(Directory root, {bool temporary = false}) async {
     await root.create(recursive: true);
-    instance = ProjectStore._(root);
-    await instance.load();
+    final store = ProjectStore._(root, temporary: temporary);
+    await store.load();
+    instance = store;
   }
 
   final Directory root;
+
+  /// Projects are in a temporary folder the system may clear, because no
+  /// lasting one could be used. The home screen says so.
+  final bool temporary;
+
   final List<Project> projects = [];
 
-  Directory dirFor(String id) => Directory(p.join(root.path, id));
+  /// Each project's saves and deletion, one at a time and in order.
+  final _queue = <String, Future<void>>{};
 
+  /// Being deleted right now: no new working folders meanwhile.
+  final _deleting = <String>{};
+
+  /// Deleted for good: later saves are dropped instead of bringing it back.
+  final _deleted = <String>{};
+
+  static void _checkId(String id) {
+    if (!isValidId(id)) throw ArgumentError.value(id, 'id', 'Not a valid project id');
+  }
+
+  static FileSystemException _linked(String path) =>
+      FileSystemException('Refusing to use a project folder that links elsewhere', path);
+
+  /// The folder of project [id], directly inside [root]. Throws if a link
+  /// (to somewhere else) has been put in its place.
+  Directory dirFor(String id) {
+    _checkId(id);
+    final dir = Directory(p.join(root.path, id));
+    if (FileSystemEntity.typeSync(dir.path, followLinks: false) == FileSystemEntityType.link) throw _linked(dir.path);
+    return dir;
+  }
+
+  /// [dir] really is the folder of [id] directly inside [root]: not a link,
+  /// and not anywhere else once every link on the way is followed.
+  Future<void> _checkContained(Directory dir, String id) async {
+    final type = await FileSystemEntity.type(dir.path, followLinks: false);
+    if (type == FileSystemEntityType.link) throw _linked(dir.path);
+    if (type != FileSystemEntityType.directory) return;
+    final real = await dir.resolveSymbolicLinks();
+    final rootReal = await root.resolveSymbolicLinks();
+    if (!p.equals(real, p.join(rootReal, id))) throw _linked(dir.path);
+  }
+
+  /// The folder of [id], created if needed, after checking it is the
+  /// project's own (see [_checkContained]).
+  Future<Directory> _ownDir(String id) async {
+    final dir = dirFor(id);
+    await root.create(recursive: true);
+    await _checkContained(dir, id);
+    await dir.create();
+    await _checkContained(dir, id);
+    return dir;
+  }
+
+  /// Reads every project. A folder is only trusted when it really is a
+  /// folder in [root] (not a link to one elsewhere) and the project inside
+  /// names it as its own: anything else is skipped and left untouched.
   Future<void> load() async {
-    projects.clear();
-    await for (final e in root.list()) {
-      if (e is! Directory) continue;
+    final found = <Project>[];
+    final rootReal = await root.resolveSymbolicLinks();
+    await for (final e in root.list(followLinks: false)) {
+      final name = p.basename(e.path);
+      if (e is Link) {
+        debugPrint('Skipping $name: it links somewhere else');
+        continue;
+      }
+      if (e is! Directory || !isValidId(name)) continue;
       final f = File(p.join(e.path, 'project.json'));
-      if (!await f.exists()) continue;
       try {
-        projects.add(Project.fromJson(jsonDecode(await f.readAsString()) as Map<String, dynamic>));
+        if (!p.equals(await e.resolveSymbolicLinks(), p.join(rootReal, name))) continue;
+        if (await FileSystemEntity.type(f.path, followLinks: false) != FileSystemEntityType.file) continue;
+        final project = Project.fromJson(jsonDecode(await f.readAsString()) as Map<String, dynamic>);
+        if (project.id != name) {
+          debugPrint('Skipping ${e.path}: it says it is project "${project.id}"');
+          continue;
+        }
+        found.add(project);
       } catch (err) {
         debugPrint('Skipping broken project ${e.path}: $err');
       }
     }
-    projects.sort((a, b) => b.updated.compareTo(a.updated));
+    found.sort((a, b) => b.updated.compareTo(a.updated));
+    projects
+      ..clear()
+      ..addAll(found);
     notifyListeners();
   }
 
-  Future<Directory> createDir(String id) => dirFor(id).create(recursive: true);
+  /// The project's folder, for its downloads and exports.
+  Future<Directory> createDir(String id) {
+    _checkId(id);
+    if (_deleted.contains(id) || _deleting.contains(id)) throw StateError('Project $id was deleted');
+    return _ownDir(id);
+  }
 
-  Future<void> save(Project project) async {
+  /// Runs [fn] after everything already queued for project [id].
+  Future<void> _enqueue(String id, Future<void> Function() fn) {
+    final next = (_queue[id] ?? Future<void>.value()).catchError((Object _) {}).then((_) => fn());
+    _queue[id] = next;
+    unawaited(next.then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
+      if (identical(_queue[id], next)) _queue.remove(id);
+    }));
+    return next;
+  }
+
+  /// Saves [project]. Saves of one project happen one at a time, in order,
+  /// each through its own temporary file. A save that arrives while the
+  /// project is being deleted waits to see how that goes: it is dropped if
+  /// the project was deleted, instead of bringing it back, and saved if the
+  /// deletion failed.
+  Future<void> save(Project project) {
+    final id = project.id;
+    _checkId(id);
+    if (_deleted.contains(id)) return Future.value();
     project.updated = DateTime.now();
-    final dir = await createDir(project.id);
+    // What the project is now, not when this save gets its turn.
+    final json = const JsonEncoder.withIndent('  ').convert(project.toJson());
+    return _enqueue(id, () => _write(project, json));
+  }
+
+  Future<void> _write(Project project, String json) async {
+    if (_deleted.contains(project.id)) return;
+    final dir = await _ownDir(project.id);
     final f = File(p.join(dir.path, 'project.json'));
-    final tmp = File('${f.path}.tmp');
-    await tmp.writeAsString(const JsonEncoder.withIndent('  ').convert(project.toJson()));
-    await tmp.rename(f.path);
+    final tmp = File(p.join(dir.path, 'project.${newId()}.tmp'));
+    try {
+      await tmp.writeAsString(json, flush: true);
+      // Replaces project.json itself, even if it was a link: never what a
+      // link points to.
+      await tmp.rename(f.path);
+    } catch (_) {
+      try {
+        await tmp.delete();
+      } catch (_) {}
+      rethrow;
+    }
+    if (_deleted.contains(project.id)) return;
     projects.removeWhere((e) => e.id == project.id);
     projects.insert(0, project);
     notifyListeners();
@@ -118,11 +389,26 @@ class ProjectStore extends ChangeNotifier {
 
   /// Deletes the project and every file inside its folder. Source files
   /// that live outside the folder (picked local files) are left alone.
-  Future<void> delete(Project project) async {
-    final dir = dirFor(project.id);
-    if (await dir.exists()) await dir.delete(recursive: true);
-    projects.removeWhere((e) => e.id == project.id);
-    notifyListeners();
+  Future<void> delete(Project project) => deleteById(project.id);
+
+  /// Deletes project [id], after any save already on its way. If deleting
+  /// fails the project stays, still listed and still saved as it changes,
+  /// and the error is passed on to be shown.
+  Future<void> deleteById(String id) {
+    _checkId(id);
+    _deleting.add(id);
+    return _enqueue(id, () async {
+      try {
+        final dir = Directory(p.join(root.path, id));
+        await _checkContained(dir, id);
+        if (await dir.exists()) await dir.delete(recursive: true);
+        _deleted.add(id);
+      } finally {
+        _deleting.remove(id);
+      }
+      projects.removeWhere((e) => e.id == id);
+      notifyListeners();
+    });
   }
 
   bool ownsFile(Project project, String path) => p.isWithin(dirFor(project.id).path, path);
@@ -146,9 +432,28 @@ String deleteWarning(String title, {required bool exportsInProject}) => exportsI
 
 bool get isDesktop => Platform.isMacOS || Platform.isWindows || Platform.isLinux;
 
-/// Strips characters that are not allowed in file names.
-String safeFileName(String name) {
-  final cleaned = name.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
-  if (cleaned.isEmpty) return 'Recitation';
-  return cleaned.length > 80 ? cleaned.substring(0, 80).trim() : cleaned;
+final _reservedWindowsName = RegExp(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$', caseSensitive: false);
+
+/// A file name made from [name] that every platform accepts: no characters
+/// that aren't allowed, at most [maxLength] UTF-16 units (and 200 UTF-8
+/// bytes) without cutting a character or emoji in half, no trailing dots or
+/// spaces, and never a Windows device name such as CON or LPT1.
+String safeFileName(String name, {int maxLength = 80}) {
+  final cleaned = name
+      .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F\x7F]'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  final out = StringBuffer();
+  var units = 0, bytes = 0;
+  for (final g in cleaned.characters) {
+    final b = utf8.encode(g).length;
+    if (units + g.length > maxLength || bytes + b > 200) break;
+    out.write(g);
+    units += g.length;
+    bytes += b;
+  }
+  var result = out.toString().replaceAll(RegExp(r'[. ]+$'), '').trim();
+  if (result.isEmpty) return 'Recitation';
+  if (_reservedWindowsName.hasMatch(result.split('.').first.trim())) result = '_$result';
+  return result;
 }

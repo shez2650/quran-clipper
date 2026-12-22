@@ -3,7 +3,9 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:path/path.dart' as p;
 
+import 'services/licenses.dart';
 import 'services/storage.dart';
 import 'ui/home_screen.dart';
 
@@ -12,8 +14,16 @@ Future<void> main() async {
   MediaKit.ensureInitialized();
   // The macOS app isn't sandboxed, so the picker's sandbox checks don't apply.
   if (Platform.isMacOS) await FilePicker.skipEntitlementsChecks();
+  registerOpenSourceLicenses();
   await SettingsStore.init();
-  await ProjectStore.init();
+  try {
+    await ProjectStore.init();
+  } catch (e) {
+    // Neither Documents nor the app's own folder could be used. Start anyway,
+    // with projects in a temporary folder, rather than not at all.
+    debugPrint('No usable projects folder ($e); using a temporary one.');
+    await ProjectStore.initAt(Directory(p.join(Directory.systemTemp.path, 'Quran Clipper', 'projects')), temporary: true);
+  }
   runApp(const QuranClipperApp());
 }
 

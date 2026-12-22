@@ -8,7 +8,7 @@ import 'mark_screen.dart';
 
 /// The screen a project opens on, depending on what it's being used for.
 Widget screenFor(Project p) {
-  if (p.reverbOnly) return ExportScreen(project: p);
+  if (p.reverbOnly || p.keepOriginal) return ExportScreen(project: p);
   return p.segments.isEmpty ? ChooseScreen(project: p) : MarkScreen(project: p);
 }
 
@@ -22,6 +22,12 @@ class ChooseScreen extends StatelessWidget {
 
   Future<void> _justReverb(BuildContext context) async {
     project.useWholeFile();
+    await ProjectStore.instance.save(project);
+    if (context.mounted) _replaceWith(context, ExportScreen(project: project));
+  }
+
+  Future<void> _keepOriginal(BuildContext context) async {
+    project.useOriginal();
     await ProjectStore.instance.save(project);
     if (context.mounted) _replaceWith(context, ExportScreen(project: project));
   }
@@ -65,6 +71,13 @@ class ChooseScreen extends StatelessWidget {
                       ? 'Put the whole file straight through the masjid reverb, with no cutting.'
                       : "This file's length couldn't be read, so it has to be marked by hand.",
                   onTap: canReverb ? () => _justReverb(context) : null,
+                ),
+                const SizedBox(height: 12),
+                _Option(
+                  icon: Icons.file_copy_outlined,
+                  title: 'Keep recording as is',
+                  description: 'Keep the full recording in its original format, with no changes to the sound or length.',
+                  onTap: () => _keepOriginal(context),
                 ),
               ],
             ),

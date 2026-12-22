@@ -23,6 +23,10 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
 
+  /// An import screen is open: something shared meanwhile mustn't start a
+  /// second one on top of it.
+  bool _importing = false;
+
   @override
   void initState() {
     super.initState();
@@ -47,20 +51,36 @@ class _HomeScreenState extends State<HomeScreen> {
     final f = files.first;
     if (f.type == SharedMediaType.text || f.type == SharedMediaType.url) {
       final text = '${f.path} ${f.message ?? ''}';
-      if (YouTubeDownloader.parseId(text) != null) _open(ImportScreen(link: text));
+      if (YouTubeDownloader.parseUrlId(text) != null) _openImport(ImportScreen(link: text));
     } else if (File(f.path).existsSync()) {
-      _open(ImportScreen(filePath: f.path));
+      _openImport(ImportScreen(filePath: f.path));
     }
   }
 
   Future<void> _open(Widget screen) =>
       Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => screen));
 
+  /// Opens one import at a time.
+  Future<void> _openImport(ImportScreen screen) async {
+    if (_importing) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Finish or cancel the current import first, then share it again.')));
+      return;
+    }
+    _importing = true;
+    try {
+      await _open(screen);
+    } finally {
+      _importing = false;
+    }
+  }
+
   Future<void> _newFromLink() async {
     final clip = await Clipboard.getData(Clipboard.kTextPlain);
     final text = clip?.text ?? '';
     if (!mounted) return;
-    await _open(ImportScreen(link: YouTubeDownloader.parseId(text) != null ? text.trim() : null, editLink: true));
+    // Only a real link is pasted in: not any 11-letter word on the clipboard.
+    await _openImport(ImportScreen(link: YouTubeDownloader.parseUrlId(text) != null ? text.trim() : null, editLink: true));
   }
 
   Future<void> _delete(Project p) async {
@@ -75,7 +95,14 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
     );
-    if (ok == true) await ProjectStore.instance.delete(p);
+    if (ok != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ProjectStore.instance.delete(p);
+    } catch (e) {
+      // The project is still there, and still saved as it changes.
+      messenger.showSnackBar(SnackBar(content: Text('Could not delete "${p.title}": ${e is FileSystemException ? e.message : e}')));
+    }
   }
 
   @override
@@ -95,52 +122,60 @@ class _HomeScreenState extends State<HomeScreen> {
       body: ListenableBuilder(
         listenable: ProjectStore.instance,
         builder: (context, _) {
-          final projects = ProjectStore.instance.projects;
-          if (projects.isEmpty) return _Empty(onLink: _newFromLink, onFile: () => _open(const ImportScreen(pickFile: true)));
-          return ListView.separated(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
-            itemCount: projects.length,
-            separatorBuilder: (_, _) => const SizedBox(height: 10),
-            itemBuilder: (context, i) {
-              final p = projects[i];
-              return Card(
-                clipBehavior: Clip.antiAlias,
-                child: ListTile(
-                  contentPadding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
-                  leading: CircleAvatar(
-                    backgroundColor: theme.colorScheme.primaryContainer,
-                    child: Icon(
-                      p.sourceUrl != null ? Icons.smart_display_outlined : (p.videoPath != null ? Icons.movie_outlined : Icons.graphic_eq),
-                      color: theme.colorScheme.onPrimaryContainer,
-                    ),
-                  ),
-                  title: Text(p.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(
-                    p.reverbOnly
-                        ? 'Masjid reverb · ${formatLength(p.duration)} · ${_ago(p.updated)}'
-                        : '${p.segments.length} part${p.segments.length == 1 ? '' : 's'}'
-                            ' · ${formatLength(p.stitchedLength)} of ${formatLength(p.duration)}'
-                            ' · ${_ago(p.updated)}',
-                  ),
-                  trailing: PopupMenuButton<String>(
-                    onSelected: (v) => v == 'delete' ? _delete(p) : null,
-                    itemBuilder: (_) => const [PopupMenuItem(value: 'delete', child: Text('Delete'))],
-                  ),
-                  onTap: () => _open(screenFor(p)),
-                ),
-              );
-            },
-          );
+          final store = ProjectStore.instance;
+          final projects = store.projects;
+          final list = projects.isEmpty
+              ? _Empty(onLink: _newFromLink, onFile: () => _openImport(const ImportScreen(pickFile: true)))
+              : _list(theme, projects);
+          if (!store.temporary) return list;
+          return Column(children: [const TemporaryStorageWarning(), Expanded(child: list)]);
         },
       ),
       floatingActionButton: ListenableBuilder(
         listenable: ProjectStore.instance,
         builder: (context, _) => ProjectStore.instance.projects.isEmpty
             ? const SizedBox.shrink()
-            : _NewButtons(onLink: _newFromLink, onFile: () => _open(const ImportScreen(pickFile: true))),
+            : _NewButtons(onLink: _newFromLink, onFile: () => _openImport(const ImportScreen(pickFile: true))),
       ),
     );
   }
+
+  Widget _list(ThemeData theme, List<Project> projects) => ListView.separated(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
+      itemCount: projects.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 10),
+      itemBuilder: (context, i) {
+        final p = projects[i];
+        return Card(
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            contentPadding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+            leading: CircleAvatar(
+              backgroundColor: theme.colorScheme.primaryContainer,
+              child: Icon(
+                p.sourceUrl != null ? Icons.smart_display_outlined : (p.videoPath != null ? Icons.movie_outlined : Icons.graphic_eq),
+                color: theme.colorScheme.onPrimaryContainer,
+              ),
+            ),
+            title: Text(p.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+            subtitle: Text(
+              p.keepOriginal
+                  ? ['Original recording', if (p.duration > 0) formatLength(p.duration), _ago(p.updated)].join(' · ')
+                  : p.reverbOnly
+                  ? 'Masjid reverb · ${formatLength(p.duration)} · ${_ago(p.updated)}'
+                  : '${p.segments.length} part${p.segments.length == 1 ? '' : 's'}'
+                      ' · ${formatLength(p.stitchedLength)} of ${formatLength(p.duration)}'
+                      ' · ${_ago(p.updated)}',
+            ),
+            trailing: PopupMenuButton<String>(
+              onSelected: (v) => v == 'delete' ? _delete(p) : null,
+              itemBuilder: (_) => const [PopupMenuItem(value: 'delete', child: Text('Delete'))],
+            ),
+            onTap: () => _open(screenFor(p)),
+          ),
+        );
+      },
+    );
 
   static String _ago(DateTime t) {
     final d = DateTime.now().difference(t);
@@ -224,6 +259,39 @@ class _Empty extends StatelessWidget {
                   icon: const Icon(Icons.folder_open),
                   label: const Text('Open a video or audio file'),
                   style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Shown when projects had to go in a temporary folder: the system may clear
+/// it, so they might not be there next time.
+class TemporaryStorageWarning extends StatelessWidget {
+  const TemporaryStorageWarning({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    return Material(
+      color: t.colorScheme.tertiaryContainer,
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+          child: Row(
+            children: [
+              Icon(Icons.warning_amber_rounded, color: t.colorScheme.onTertiaryContainer),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  'Projects are being kept in a temporary folder because the usual one could not be used. '
+                  'The system may clear it, so export anything you want to keep.',
+                  style: t.textTheme.bodyMedium?.copyWith(color: t.colorScheme.onTertiaryContainer),
                 ),
               ),
             ],

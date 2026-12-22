@@ -1,15 +1,23 @@
 name: Build
 
-# Every push: tests + Android build.
+# Pushes to main and pull requests: tests, an Android build check and the
+# packaged Android downloader on an emulator.
 # Tags like v1.2.0 (or a manual run): also macOS and Windows. On a tag each
 # platform attaches its own build to the GitHub Release as soon as it's done,
-# so one slow or stuck platform doesn't hold up the others. Desktop builds are skipped on plain pushes
-# because macOS minutes are expensive on private repos.
+# so one slow or stuck platform doesn't hold up the others. Desktop builds are
+# skipped otherwise because macOS minutes are expensive on private repos.
+#
+# Only the tag-release jobs can write to the repository or see the Android
+# signing key; every other job is read-only and builds debug-signed.
 on:
   push:
     branches: [main]
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -32,8 +40,51 @@ jobs:
       - run: flutter analyze
       - run: flutter test
 
+  # A release build check without the signing key (debug-signed).
   android:
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Verify pinned Android yt-dlp and EJS
+        run: |
+          python - <<'PY'
+          import hashlib, zipfile
+          path = 'android/app/src/main/res/raw/yt_dlp_pinned'
+          assert hashlib.sha256(open(path, 'rb').read()).hexdigest() == 'e51e69e89489f199530f13d32a4342da3ddb2cf34842f364603a066db05afbf3'
+          with zipfile.ZipFile(path) as archive:
+              assert "__version__ = '2026.10.26'" in archive.read('yt_dlp/version.py').decode()
+              assert archive.getinfo('yt_dlp_ejs/yt/solver/core.min.js').file_size > 0
+          PY
+      - run: >-
+          flutter build apk --release --target-platform android-arm64
+          --android-project-arg=abiFilters=arm64-v8a --build-number ${{ github.run_number }}
+      # Debug integration tests don't run R8. Without this reflective
+      # constructor, Commons Compress fails before Python can start.
+      - name: Verify R8 kept the downloader's ZIP constructor
+        run: |
+          grep -Fx 'org.apache.commons.compress.archivers.zip.AsiExtraField: AsiExtraField()' build/app/outputs/mapping/release/seeds.txt
+      - run: mv build/app/outputs/flutter-apk/app-release.apk ci-debug-signed-android.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: ci-debug-signed-android.apk
+
+  # Tags only: the signed APK that installs over earlier versions. It is only
+  # built and attached once the packaged downloader, native code and FFmpegKit
+  # exports have passed on the emulator too.
+  android-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, android-runtime]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -47,6 +98,16 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+      - name: Verify pinned Android yt-dlp and EJS
+        run: |
+          python - <<'PY'
+          import hashlib, zipfile
+          path = 'android/app/src/main/res/raw/yt_dlp_pinned'
+          assert hashlib.sha256(open(path, 'rb').read()).hexdigest() == 'e51e69e89489f199530f13d32a4342da3ddb2cf34842f364603a066db05afbf3'
+          with zipfile.ZipFile(path) as archive:
+              assert "__version__ = '2026.10.26'" in archive.read('yt_dlp/version.py').decode()
+              assert archive.getinfo('yt_dlp_ejs/yt/solver/core.min.js').file_size > 0
+          PY
       - name: Release keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -54,11 +115,16 @@ jobs:
         run: |
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-      - run: flutter build apk --release --target-platform android-arm64 --build-number ${{ github.run_number }}
+      - run: >-
+          flutter build apk --release --target-platform android-arm64
+          --android-project-arg=abiFilters=arm64-v8a --build-number ${{ github.run_number }}
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: Verify R8 kept the downloader's ZIP constructor
+        run: |
+          grep -Fx 'org.apache.commons.compress.archivers.zip.AsiExtraField: AsiExtraField()' build/app/outputs/mapping/release/seeds.txt
       # Only a build signed with the release key goes into a release, so it can
       # install over earlier versions. Without the secrets it's just a check.
       - name: Name APK
@@ -68,21 +134,54 @@ jobs:
           else
             mv build/app/outputs/flutter-apk/app-release.apk ci-debug-signed-android.apk
           fi
+          rm -f "$RUNNER_TEMP/release.jks"
       - uses: actions/upload-artifact@v7
         with:
           name: android
           path: '*.apk'
       - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v') && hashFiles('QuranClipper-android.apk') != ''
+        if: hashFiles('QuranClipper-android.apk') != ''
         uses: softprops/action-gh-release@v3
         with:
           files: QuranClipper-android.apk
           overwrite_files: true
 
+  # On a real Android system: the packaged Python/QuickJS downloader starts,
+  # the app's own native code (Keystore secrets, keep-alive service) works, and
+  # exports run through the FFmpegKit build the app ships, whose option parser
+  # differs from desktop FFmpeg.
+  android-runtime:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          arch: x86_64
+          # One file at a time: each installs the same app, and running them
+          # together lets one install stop the other's test part-way.
+          script: |
+            flutter test integration_test/android_youtube_runtime_test.dart -d emulator-5554
+            flutter test integration_test/android_platform_test.dart -d emulator-5554
+            flutter test integration_test/reverb_test.dart -d emulator-5554
+
   macos:
     needs: test
-    permissions:
-      contents: write
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     # Intel runners: Apple Silicon ones are often too busy to pick the job up.
     # The app is built universal (arm64 + x86_64) either way.
@@ -93,29 +192,52 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
-      # Runs the export code through the FFmpeg bundled with the app.
-      - run: flutter test integration_test -d macos
       - run: flutter build macos --release --build-number ${{ github.run_number }}
-      - name: Zip app
+      - name: Bundle pinned YouTube dependencies
+        run: bash tool/bundle_macos_downloader.sh 'build/macos/Build/Products/Release/Quran Clipper.app'
+      - name: Sign and zip app
         run: |
           APP="build/macos/Build/Products/Release/Quran Clipper.app"
           codesign --force --deep --sign - "$APP"
           ditto -c -k --keepParent "$APP" QuranClipper-macos.zip
+      # Checks what users get: the signed app, unpacked from the zip, with no
+      # system downloader on PATH.
+      - name: Verify bundled tools in the packaged app
+        run: |
+          rm -rf package-check
+          mkdir package-check
+          ditto -x -k QuranClipper-macos.zip package-check
+          TOOLS='package-check/Quran Clipper.app/Contents/Resources/tools'
+          test "$(PATH=/usr/bin:/bin "$TOOLS/yt-dlp_macos" --ignore-config --version)" = '2026.10.26'
+          PATH=/usr/bin:/bin "$TOOLS/deno" --version | head -1 | grep -q '^deno 2\.9\.8 '
+          lipo -archs "$TOOLS/deno" | grep -q x86_64
+          lipo -archs "$TOOLS/deno" | grep -q arm64
+      # Runs the export code through the FFmpeg bundled with the app, before
+      # anything is published.
+      - run: flutter test integration_test/reverb_test.dart -d macos
+        timeout-minutes: 20
       - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: QuranClipper-macos.zip
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
+
+  macos-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: macos
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos
+      - uses: softprops/action-gh-release@v3
         with:
           files: QuranClipper-macos.zip
           overwrite_files: true
 
   windows:
     needs: test
-    permissions:
-      contents: write
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
@@ -124,9 +246,13 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+      - run: flutter test test/downloader_test.dart test/import_test.dart test/choose_test.dart
       # Runs the export code through the FFmpeg bundled with the app.
-      - run: flutter test integration_test -d windows
+      - run: flutter test integration_test/reverb_test.dart -d windows
       - run: flutter build windows --release --build-number ${{ github.run_number }}
+      - name: Bundle pinned YouTube dependencies
+        shell: pwsh
+        run: ./tool/bundle_windows_downloader.ps1 -Destination build/windows/x64/runner/Release
       - name: Zip app
         shell: pwsh
         run: |
@@ -134,13 +260,54 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/Quran Clipper" | Out-Null
           Copy-Item -Recurse "$out/*" "dist/Quran Clipper/"
           Compress-Archive -Path "dist/Quran Clipper" -DestinationPath QuranClipper-windows.zip
+      - name: Verify extracted ZIP without system downloader
+        shell: pwsh
+        run: |
+          dart compile exe tool/windows_downloader_smoke.dart -o windows_downloader_smoke.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke harness compilation failed' }
+          Expand-Archive QuranClipper-windows.zip -DestinationPath package-check
+          $app = (Resolve-Path 'package-check/Quran Clipper').Path
+          Copy-Item windows_downloader_smoke.exe $app
+          $oldPath = $env:PATH
+          $oldLocal = $env:LOCALAPPDATA
+          try {
+            $env:PATH = "$env:SystemRoot/System32"
+            $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'empty-local-appdata'
+            Push-Location $env:RUNNER_TEMP
+            try {
+              & (Join-Path $app 'windows_downloader_smoke.exe') --live
+              if ($LASTEXITCODE -ne 0) { throw 'Packaged downloader smoke failed' }
+              Copy-Item windows-downloader-smoke.json $env:GITHUB_WORKSPACE
+              $process = Start-Process (Join-Path $app 'QuranClipper.exe') -PassThru -WindowStyle Hidden
+              Start-Sleep -Seconds 5
+              if ($process.HasExited) { throw "Packaged app exited early: $($process.ExitCode)" }
+              Stop-Process -Id $process.Id
+            } finally { Pop-Location }
+          } finally {
+            $env:PATH = $oldPath
+            $env:LOCALAPPDATA = $oldLocal
+          }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-downloader-verification
+          path: windows-downloader-smoke.json
       - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: QuranClipper-windows.zip
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
+
+  windows-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows
+      - uses: softprops/action-gh-release@v3
         with:
           files: QuranClipper-windows.zip
           overwrite_files: true
