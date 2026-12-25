@@ -228,6 +228,12 @@ class ExportSettings {
     ..masjidReverb = true
     ..join = JoinMode.hardCut;
 
+  /// These settings for one part in an audio file of its own: nothing is
+  /// joined to it, and there is no picture.
+  ExportSettings forSeparateFiles() => copy()
+    ..join = JoinMode.hardCut
+    ..video = VideoMode.none;
+
   /// What "make these my defaults" saves from the reverb-only screen. That
   /// screen forces the reverb on and has no join options, so those stay as
   /// they were in [saved] and ordinary exports aren't changed by accident.

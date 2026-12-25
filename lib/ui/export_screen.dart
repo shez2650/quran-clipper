@@ -10,6 +10,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/description.dart';
+import '../core/mime.dart';
 import '../core/models.dart';
 import '../core/render.dart';
 import '../core/time_format.dart';
@@ -18,6 +19,7 @@ import '../platform/file_save.dart';
 import '../platform/stay_awake.dart';
 import '../services/exporter.dart';
 import '../services/storage.dart';
+import '../services/tracks.dart';
 import 'mark_screen.dart';
 import 'reverb_preview.dart';
 import 'stall_hint.dart';
@@ -47,6 +49,14 @@ class _ExportScreenState extends State<ExportScreen> {
   /// Finished audio from an export whose video then failed or was cancelled.
   String? _partialAudio;
 
+  /// Each part goes into an audio file of its own instead of all into one.
+  /// Every export starts out joined: this is never saved as a default.
+  bool _separate = false;
+
+  /// A finished set of separate files, or one that stopped part-way.
+  SeparateResult? _tracks;
+  SeparateIncomplete? _someTracks;
+
   /// The settings of the last export, for its upload description.
   ExportSettings? _lastSettings;
   Timer? _stallTimer;
@@ -57,6 +67,9 @@ class _ExportScreenState extends State<ExportScreen> {
   /// The whole file going straight through the reverb, with no cutting.
   bool get _keepOriginal => project.keepOriginal;
   bool get _reverbOnly => !_keepOriginal && project.reverbOnly;
+
+  /// The picture the next export will have: separate files never have one.
+  VideoMode get _video => _separate ? VideoMode.none : s.video;
 
   @override
   void initState() {
@@ -89,9 +102,25 @@ class _ExportScreenState extends State<ExportScreen> {
     super.dispose();
   }
 
-  Future<void> _run({bool thenUpload = false}) async {
+  Future<void> _run({bool thenUpload = false}) {
     final settings = s.copy();
     if (thenUpload && settings.video == VideoMode.none) settings.video = VideoMode.stillImage;
+    return _export(settings, (e) => e.run(project, settings), (r) {
+      setState(() => _result = r);
+      if (thenUpload && r.videoPath != null) _upload(r.videoPath!);
+    });
+  }
+
+  /// Exports each part on its own. With [resume], makes only the files that
+  /// one didn't get to, with the settings it had.
+  Future<void> _runSeparate({SeparateIncomplete? resume}) {
+    final settings = resume == null ? s.copy() : _lastSettings!;
+    return _export(settings, (e) => e.runSeparate(project, settings, resume: resume), (r) => setState(() => _tracks = r));
+  }
+
+  /// Runs one export with everything around it: progress, cancelling, what to
+  /// show if it stops, and [done] when it finishes with the screen still open.
+  Future<void> _export<T>(ExportSettings settings, Future<T> Function(Exporter exporter) work, void Function(T result) done) async {
     final cancel = _cancel = CancelHandle();
     _lastSettings = settings;
     setState(() {
@@ -100,6 +129,8 @@ class _ExportScreenState extends State<ExportScreen> {
       _result = null;
       _cancelled = false;
       _partialAudio = null;
+      _tracks = null;
+      _someTracks = null;
       _progress = 0;
       _stalled = false;
     });
@@ -112,7 +143,7 @@ class _ExportScreenState extends State<ExportScreen> {
     try {
       final r = await StayAwake.during(
         'Exporting ${project.title}…',
-        () => Exporter(
+        () => work(Exporter(
           cancel: cancel,
           onStatus: (v) => mounted ? setState(() => _status = v) : null,
           onProgress: (v) => mounted
@@ -121,11 +152,12 @@ class _ExportScreenState extends State<ExportScreen> {
                   if (v > 0) _stalled = false;
                 })
               : null,
-        ).run(project, settings),
+        )),
       );
       if (!mounted) return;
-      setState(() => _result = r);
-      if (thenUpload && r.videoPath != null) _upload(r.videoPath!);
+      done(r);
+    } on SeparateIncomplete catch (e) {
+      if (mounted) setState(() => _someTracks = e);
     } on ExportIncomplete catch (e) {
       // The audio was saved; only the video is missing.
       if (mounted) {
@@ -164,7 +196,10 @@ class _ExportScreenState extends State<ExportScreen> {
   void _saveDefaults() {
     final store = SettingsStore.instance;
     store.exportDefaults = _reverbOnly ? s.defaultsKeeping(store.exportDefaults) : s.copy();
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved as your default settings')));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(_separate
+            ? 'Saved as your default settings. Exports still start as one joined file.'
+            : 'Saved as your default settings')));
   }
 
   Future<void> _pickImage() async {
@@ -218,13 +253,21 @@ class _ExportScreenState extends State<ExportScreen> {
         ? 'Whole file'
         : '${project.segments.length} part${project.segments.length == 1 ? '' : 's'}';
     if (_keepOriginal && total <= 0) return 'Original recording';
+    if (_separate) return '$what → ${_files(project.segments.length)}, ${formatTime(total, decimals: 0)} in all';
     return '$what → ${formatTime(total, decimals: 0)} long';
   }
+
+  static String _files(int n) => n == 1 ? '1 separate file' : '$n separate files';
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
-    final total = _keepOriginal ? project.duration : stitchedDuration(project.segments, s);
+    final tracks = _separate ? planTracks(project, s) : const <Track>[];
+    final total = _keepOriginal
+        ? project.duration
+        : _separate
+            ? tracks.fold(0.0, (sum, e) => sum + e.duration)
+            : stitchedDuration(project.segments, s);
     return Scaffold(
       appBar: AppBar(
         title: Text(_keepOriginal ? 'Keep recording as is' : _reverbOnly ? 'Masjid reverb' : 'Export'),
@@ -264,7 +307,7 @@ class _ExportScreenState extends State<ExportScreen> {
                   ),
                 ),
               ),
-              if (_running || _result != null || _error != null || _cancelled) ...[
+              if (_running || _result != null || _error != null || _cancelled || _tracks != null || _someTracks != null) ...[
                 const SizedBox(height: 12),
                 _statusCard(t),
               ],
@@ -277,6 +320,30 @@ class _ExportScreenState extends State<ExportScreen> {
                 ),
                 const SizedBox(height: 12),
                 ..._reverbControls(),
+              ],
+              if (!_keepOriginal && !_reverbOnly) ...[
+                _section(t, 'Save as'),
+                RadioGroup<bool>(
+                  groupValue: _separate,
+                  onChanged: (v) => _running || v == null ? null : setState(() => _separate = v),
+                  child: const Column(
+                    children: [
+                      RadioListTile<bool>(
+                        value: false,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('One joined file'),
+                        subtitle: Text('All the parts in order, as one recitation'),
+                      ),
+                      RadioListTile<bool>(
+                        value: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('Separate files'),
+                        subtitle: Text('Each part in a numbered audio file of its own'),
+                      ),
+                    ],
+                  ),
+                ),
+                if (_separate) ...[const SizedBox(height: 8), _trackPreview(t, tracks)],
               ],
               if (!_keepOriginal) ...[
                 _section(t, 'Audio format'),
@@ -314,7 +381,7 @@ class _ExportScreenState extends State<ExportScreen> {
                     ],
                   ),
                 ],
-                if (!_reverbOnly) ...[
+                if (!_reverbOnly && !_separate) ...[
                   _section(t, 'Between parts'),
                   RadioGroup<JoinMode>(
                     groupValue: s.join,
@@ -347,17 +414,19 @@ class _ExportScreenState extends State<ExportScreen> {
                       ],
                     ),
                 ],
-                _section(t, 'Extras'),
+                _section(t, _separate ? 'Extras for every file' : 'Extras'),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Even out the volume'),
-                  subtitle: const Text('Loudness normalisation, useful when parts were recorded at different levels'),
+                  subtitle: Text(_separate
+                      ? 'Loudness normalisation, bringing each file to the same level'
+                      : 'Loudness normalisation, useful when parts were recorded at different levels'),
                   value: s.normalize,
                   onChanged: _running ? null : (v) => setState(() => s.normalize = v),
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Fade in at the start and out at the end'),
+                  title: Text(_separate ? 'Fade each file in at its start and out at its end' : 'Fade in at the start and out at the end'),
                   value: s.fadeEdges,
                   onChanged: _running ? null : (v) => setState(() => s.fadeEdges = v),
                 ),
@@ -367,15 +436,15 @@ class _ExportScreenState extends State<ExportScreen> {
                     title: const Text('Masjid reverb'),
                     subtitle: Text(
                       'A long, dark, wide echo with a light clean-up of the voice. '
-                      'Adds ${reverbTailSeconds.toStringAsFixed(0)} seconds at the end for it to ring out.',
+                      'Adds ${reverbTailSeconds.toStringAsFixed(0)} seconds at the end${_separate ? ' of every file' : ''} for it to ring out.',
                     ),
                     value: s.masjidReverb,
                     onChanged: _running ? null : (v) => setState(() => s.masjidReverb = v),
                   ),
                   if (s.masjidReverb) ...[const SizedBox(height: 4), ..._reverbControls()],
                 ],
-                _section(t, 'Video'),
-                RadioGroup<VideoMode>(
+                if (!_separate) _section(t, 'Video'),
+                if (!_separate) RadioGroup<VideoMode>(
                   groupValue: s.video,
                   onChanged: (v) => _running ? null : setState(() => s.video = v!),
                   child: Column(
@@ -395,7 +464,7 @@ class _ExportScreenState extends State<ExportScreen> {
                     ],
                   ),
                 ),
-                if (s.video == VideoMode.stillImage)
+                if (_video == VideoMode.stillImage)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: Row(
@@ -428,7 +497,7 @@ class _ExportScreenState extends State<ExportScreen> {
                       ],
                     ),
                   ),
-                if (s.video != VideoMode.none)
+                if (_video != VideoMode.none)
                   Row(
                     children: [
                       const Text('Resolution'),
@@ -446,6 +515,14 @@ class _ExportScreenState extends State<ExportScreen> {
                   ),
                 if (_resolutionHint() case final hint?)
                   Text(hint, style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+                if (_separate) ...[
+                  _section(t, 'Not used for separate files'),
+                  Text(
+                    'Transitions between parts (cuts, fades, crossfades and gaps), because nothing is joined, '
+                    'and video, because each file is sound only. Choose "One joined file" to use them.',
+                    style: t.textTheme.bodyMedium?.copyWith(color: t.colorScheme.onSurfaceVariant),
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Align(
                   alignment: Alignment.centerLeft,
@@ -464,12 +541,14 @@ class _ExportScreenState extends State<ExportScreen> {
               ],
               const SizedBox(height: 16),
               FilledButton.icon(
-                onPressed: _running ? null : () => _run(),
+                onPressed: _running ? null : () => _separate ? _runSeparate() : _run(),
                 icon: const Icon(Icons.save_alt),
-                label: Text(_keepOriginal ? 'Save unchanged copy' : s.video == VideoMode.none ? 'Export ${s.format.label}' : 'Export ${s.format.label} + video'),
+                label: Text(_separate
+                    ? 'Export ${tracks.length} ${s.format.label} file${tracks.length == 1 ? '' : 's'}'
+                    : _keepOriginal ? 'Save unchanged copy' : s.video == VideoMode.none ? 'Export ${s.format.label}' : 'Export ${s.format.label} + video'),
                 style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(54)),
               ),
-              if (!_keepOriginal) ...[
+              if (!_keepOriginal && !_separate) ...[
                 const SizedBox(height: 10),
                 OutlinedButton.icon(
                   onPressed: _running ? null : () => _run(thenUpload: true),
@@ -497,7 +576,7 @@ class _ExportScreenState extends State<ExportScreen> {
   /// What the chosen resolution will really give with the footage saved.
   String? _resolutionHint() {
     final have = project.videoHeight;
-    if (s.video != VideoMode.original || have == null || have >= s.videoHeight) return null;
+    if (_video != VideoMode.original || have == null || have >= s.videoHeight) return null;
     return project.sourceUrl != null
         ? 'The saved video is ${have}p. A sharper copy is downloaded from YouTube if it has one.'
         : 'This video is ${have}p, so the export will be too.';
@@ -530,6 +609,63 @@ class _ExportScreenState extends State<ExportScreen> {
         ),
         ReverbPreview(project: project, settings: s, enabled: !_running),
       ];
+
+  /// Everything to check before making separate files: their names and order,
+  /// how long each is, what is done to them and where they go.
+  Widget _trackPreview(ThemeData t, List<Track> tracks) {
+    final quiet = t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant);
+    final folder = exportBaseName(project, s);
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final track in tracks)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 3),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: Text(track.fileName(s.format), style: t.textTheme.bodyMedium)),
+                    const SizedBox(width: 12),
+                    Text(formatTime(track.duration, decimals: 0), style: t.textTheme.bodyMedium),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 8),
+            Text('Every file: ${_perTrackEffects()}.', style: quiet),
+            const SizedBox(height: 4),
+            Text(
+              isDesktop
+                  ? 'Saved together in a new folder, "$folder", in Downloads/Quran Clipper. '
+                      'If that name is taken, the folder gets a number: nothing is replaced.'
+                  : 'Afterwards you can save them all to one folder, or share them all, in one go. Nothing already there is replaced.',
+              style: quiet,
+            ),
+            const SizedBox(height: 4),
+            Text('To rename or reorder them, go back to the parts.', style: quiet),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _trackSet(String folder, List<ExportedTrack> tracks) => TrackSet(
+        folder: folder,
+        folderName: exportBaseName(project, _lastSettings ?? s),
+        paths: [for (final t in tracks) t.path],
+      );
+
+  /// What is done to each separate file with the settings chosen now.
+  String _perTrackEffects() => [
+        s.format.lossy ? '${s.format.label} at ${s.bitrateKbps} kbps' : s.format.label,
+        if (s.normalize) 'volume evened out',
+        if (s.fadeEdges) 'faded in and out',
+        if (s.masjidReverb) 'masjid reverb (${reverbTailSeconds.toStringAsFixed(0)} seconds longer)',
+        if (!s.normalize && !s.fadeEdges && !s.masjidReverb) 'no extras',
+      ].join(', ');
 
   Widget _section(ThemeData t, String title) => Padding(
         padding: const EdgeInsets.only(top: 24, bottom: 8),
@@ -604,6 +740,67 @@ class _ExportScreenState extends State<ExportScreen> {
         ),
       );
     }
+    if (_someTracks case final some?) {
+      final left = some.total - some.tracks.length;
+      final where = isDesktop ? ' in "${p.basename(some.folder)}"' : '';
+      final on = some.cancelled ? null : t.colorScheme.onErrorContainer;
+      return Card(
+        color: some.cancelled ? null : t.colorScheme.errorContainer,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${some.cancelled ? 'Export cancelled' : 'The export stopped'}. '
+                '${some.tracks.length} of ${some.total} files ${some.tracks.length == 1 ? 'is' : 'are'} finished and kept$where.',
+                style: t.textTheme.titleSmall?.copyWith(color: on),
+              ),
+              if (!some.cancelled) ...[
+                const SizedBox(height: 8),
+                SelectableText('${some.cause}', style: TextStyle(color: on)),
+              ],
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: () => _runSeparate(resume: some),
+                icon: const Icon(Icons.replay),
+                label: Text(left == 1 ? 'Make the missing file' : 'Make the $left missing files'),
+              ),
+              const SizedBox(height: 8),
+              _trackSet(some.folder, some.tracks),
+            ],
+          ),
+        ),
+      );
+    }
+    if (_tracks case final r?) {
+      return Card(
+        color: t.colorScheme.primaryContainer,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.check_circle, color: t.colorScheme.primary),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Done: ${_files(r.tracks.length)}${isDesktop ? ' in "${p.basename(r.folder)}"' : ''}'
+                      ' · took ${formatLength(r.took.inMilliseconds / 1000)}',
+                      style: t.textTheme.titleSmall,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _trackSet(r.folder, r.tracks),
+            ],
+          ),
+        ),
+      );
+    }
     final r = _result!;
     return Card(
       color: t.colorScheme.primaryContainer,
@@ -650,9 +847,96 @@ class _ExportScreenState extends State<ExportScreen> {
   }
 }
 
+/// The finished files of a separate-files export: actions for all of them
+/// together, then each on its own.
+class TrackSet extends StatefulWidget {
+  const TrackSet({super.key, required this.folder, required this.folderName, required this.paths, this.desktop});
+
+  /// Where the files are.
+  final String folder;
+
+  /// What to call the folder they're saved in on Android.
+  final String folderName;
+  final List<String> paths;
+
+  /// Which actions to show, for tests. By default, those of this device.
+  @visibleForTesting
+  final bool? desktop;
+
+  @override
+  State<TrackSet> createState() => _TrackSetState();
+}
+
+class _TrackSetState extends State<TrackSet> {
+  bool _saving = false;
+
+  void _say(ScaffoldMessengerState messenger, String text) => messenger.showSnackBar(SnackBar(content: Text(text)));
+
+  Future<void> _openFolder() async {
+    final messenger = ScaffoldMessenger.of(context);
+    var opened = false;
+    try {
+      opened = await Directory(widget.folder).exists() && await launchUrl(Uri.directory(widget.folder));
+    } catch (_) {}
+    if (!opened) _say(messenger, 'Could not open ${widget.folder}');
+  }
+
+  /// One picker for the whole set: the files go into a new folder inside the
+  /// one the user picks.
+  Future<void> _saveAll() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    final messenger = ScaffoldMessenger.of(context);
+    final count = widget.paths.length == 1 ? '1 file' : '${widget.paths.length} files';
+    try {
+      final folder = await StayAwake.during(
+          'Saving $count…', () => NativeFileSave().saveAll(widget.paths, folderName: widget.folderName));
+      if (folder != null) _say(messenger, 'Saved $count in "$folder"');
+    } catch (e) {
+      _say(messenger, 'Could not save them, so none were: ${e is PlatformException ? e.message ?? e.code : e}');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _shareAll() async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await SharePlus.instance.share(
+          ShareParams(files: [for (final path in widget.paths) XFile(path, mimeType: mimeTypeFor(path))]));
+    } catch (e) {
+      _say(messenger, 'Could not share them: $e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (widget.desktop ?? isDesktop)
+                FilledButton.icon(onPressed: _openFolder, icon: const Icon(Icons.folder_open), label: const Text('Open folder'))
+              else
+                FilledButton.icon(
+                  onPressed: _saving ? null : _saveAll,
+                  icon: const Icon(Icons.save_alt),
+                  label: Text(_saving ? 'Saving…' : 'Save all to a folder'),
+                ),
+              OutlinedButton.icon(onPressed: _shareAll, icon: const Icon(Icons.share), label: const Text('Share all')),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (final path in widget.paths) _FileRow(key: ValueKey(path), path: path),
+        ],
+      );
+}
+
 /// One exported file with open / share / save actions.
 class _FileRow extends StatefulWidget {
-  const _FileRow({required this.path});
+  const _FileRow({super.key, required this.path});
   final String path;
 
   @override

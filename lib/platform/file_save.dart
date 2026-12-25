@@ -19,4 +19,18 @@ class NativeFileSave {
     });
     return r?['status'] == 'saved';
   }
+
+  /// Saves every file in [sourcePaths] after asking just once where: into a
+  /// new folder called [folderName] (or "[folderName] (2)" and so on, never
+  /// one that is already there) inside the folder the user picks. All or
+  /// nothing: if one can't be saved, those before it are taken back.
+  ///
+  /// The name of the new folder once saved, null if the user backed out.
+  Future<String?> saveAll(List<String> sourcePaths, {required String folderName}) async {
+    final r = await _channel.invokeMapMethod<String, Object?>('saveFiles', {
+      'sourcePaths': sourcePaths,
+      'folderName': folderName,
+    });
+    return r?['status'] == 'saved' ? r!['folder'] as String? ?? folderName : null;
+  }
 }

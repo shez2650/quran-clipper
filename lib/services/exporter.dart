@@ -10,6 +10,7 @@ import 'downloader.dart';
 import 'reverb.dart';
 import 'storage.dart';
 import 'title_card.dart';
+import 'tracks.dart';
 
 class ExportResult {
   ExportResult({
@@ -48,6 +49,50 @@ class ExportIncomplete implements Exception {
   @override
   String toString() => cancelled ? 'Cancelled' : 'The video could not be made: $cause';
 }
+
+/// A finished file of a separate-files export.
+class ExportedTrack {
+  const ExportedTrack({required this.number, required this.path, required this.duration});
+
+  /// Which part it is, from 1 (see [Track.number]).
+  final int number;
+  final String path;
+  final double duration;
+}
+
+/// Every part of a project, each in its own file.
+class SeparateResult {
+  SeparateResult({required this.folder, required this.tracks, required this.took});
+
+  /// Holds these [tracks] and was made for them.
+  final String folder;
+  final List<ExportedTrack> tracks;
+  final Duration took;
+}
+
+/// A separate-files export that was stopped or failed part-way. The finished
+/// [tracks] are kept, and [Exporter.runSeparate] can carry on from here.
+class SeparateIncomplete implements Exception {
+  SeparateIncomplete({required this.folder, required this.tracks, required this.total, required this.cause});
+  final String folder;
+
+  /// The finished ones, at least one.
+  final List<ExportedTrack> tracks;
+
+  /// How many there should have been.
+  final int total;
+  final Object cause;
+
+  bool get cancelled => cause is CancelledException;
+
+  @override
+  String toString() => cancelled ? 'Cancelled' : 'Only ${tracks.length} of $total tracks could be made: $cause';
+}
+
+/// What exports of [project] made with [s] are called, before the extension
+/// or, for separate files, the name of their folder.
+String exportBaseName(Project project, ExportSettings s) =>
+    '${safeFileName(project.title)}${s.masjidReverb ? ' (masjid reverb)' : ''}';
 
 /// Turns a project's marked parts into finished files.
 ///
@@ -162,6 +207,23 @@ class Exporter {
         throw FileSystemException('Could not find a free name for the export', p.join(dir.path, '$base.$ext'));
       });
 
+  /// Makes a new folder in [parent] for a set of files: "Title", or
+  /// "Title (2)" and so on when that name is taken, so a set never mixes with
+  /// an earlier one or anything else already there.
+  ///
+  /// Unlike a file, a folder can't be made only if it's new. If another
+  /// program makes the same one at the same moment both use it, and
+  /// [_publish] still never replaces a file in it.
+  Future<Directory> _claimFolder(Directory parent, String base) => _oneAtATime(() async {
+        for (var i = 1; i <= 1000; i++) {
+          final dir = Directory(p.join(parent.path, i == 1 ? base : '$base ($i)'));
+          if (await FileSystemEntity.type(dir.path, followLinks: false) != FileSystemEntityType.notFound) continue;
+          await dir.create();
+          return dir;
+        }
+        throw FileSystemException('Could not find a free name for the folder', p.join(parent.path, base));
+      });
+
   /// Removes what this export published, but only files still exactly as it
   /// left them: never one that something else has put there since.
   Future<void> _unpublish() async {
@@ -212,6 +274,85 @@ class Exporter {
       return await _run(project, s);
     } finally {
       await _discard(_owned);
+    }
+  }
+
+  /// Renders each part of [project] into an audio file of its own, one after
+  /// another, in a new folder. What joins parts together, and the picture,
+  /// don't apply; everything else is done to each file separately.
+  ///
+  /// Each file appears under its real name as soon as it's finished. Stopping
+  /// or failing after that throws [SeparateIncomplete] and keeps them. Pass
+  /// that as [resume], with the same project and settings, to make only the
+  /// missing files, in the same folder.
+  Future<SeparateResult> runSeparate(Project project, ExportSettings settings, {SeparateIncomplete? resume}) async {
+    try {
+      return await _runSeparate(project, settings.forSeparateFiles(), resume);
+    } finally {
+      await _discard(_owned);
+    }
+  }
+
+  Future<SeparateResult> _runSeparate(Project project, ExportSettings s, SeparateIncomplete? resume) async {
+    final clock = Stopwatch()..start();
+    await _checkParts(project);
+    final tracks = planTracks(project, s);
+    final outDir = await _outputDir(project);
+    final workDir = await ProjectStore.instance.createDir(project.id);
+
+    // Whatever has been moved away or deleted since is made again.
+    final done = [
+      for (final t in resume?.tracks ?? const <ExportedTrack>[])
+        if (await File(t.path).exists()) t,
+    ];
+    final left = tracks.where((t) => !done.any((d) => d.number == t.number)).toList();
+    final total = left.fold(0.0, (sum, t) => sum + t.duration);
+    var folder = done.isEmpty ? null : Directory(resume!.folder);
+    try {
+      ReverbRig? reverb;
+      if (s.masjidReverb) {
+        onStatus('Getting the reverb ready…');
+        reverb = await MasjidReverb.instance.rig(cancel: cancel);
+      }
+      var before = 0.0;
+      for (final t in left) {
+        cancel.throwIfCancelled();
+        onStatus('Part ${t.number} of ${tracks.length}${t.label.isEmpty ? '' : ' · ${t.label}'}');
+        // Next to the folder, not in it: the folder only ever holds finished
+        // files, and is only made once there is one.
+        final staging = _scratch(outDir, 'staging', s.format.extension);
+        await _renderAudio(project, [t.segment], s, staging, workDir, total: t.duration, reverb: reverb,
+            onProgress: (sec) => onProgress(((before + sec.clamp(0, t.duration)) / total).clamp(0, 1)));
+        folder ??= await _claimFolder(outDir, exportBaseName(project, s));
+        final path = await _publish(staging, folder, t.baseName, s.format.extension);
+        done.add(ExportedTrack(number: t.number, path: path, duration: t.duration));
+        before += t.duration;
+        onProgress((before / total).clamp(0, 1));
+      }
+    } catch (e) {
+      if (done.isEmpty) {
+        try {
+          // Only goes if it's empty.
+          await folder?.delete();
+        } catch (_) {}
+        rethrow;
+      }
+      throw SeparateIncomplete(folder: folder!.path, tracks: _inOrder(done), total: tracks.length, cause: e);
+    }
+    onProgress(1);
+    onStatus('Done');
+    return SeparateResult(folder: folder!.path, tracks: _inOrder(done), took: clock.elapsed);
+  }
+
+  static List<ExportedTrack> _inOrder(List<ExportedTrack> tracks) =>
+      [...tracks]..sort((a, b) => a.number.compareTo(b.number));
+
+  /// Throws, in words for the user, if [project]'s parts can't be rendered.
+  Future<void> _checkParts(Project project, {int? fps}) async {
+    final problems = validateSegments(project.segments, project.duration, fps: fps);
+    if (problems.isNotEmpty) throw FfmpegException(problems.join('\n'));
+    if (!await File(project.audioPath).exists()) {
+      throw FfmpegException('The recording for this project is no longer there. Open the file again.');
     }
   }
 
@@ -473,17 +614,13 @@ class Exporter {
     // Footage needs picture and sound cut on the same frame grid, and the
     // parts are checked as they will really be cut.
     final fps = footage ? videoFrameRate : null;
-    final problems = validateSegments(project.segments, project.duration, fps: fps);
-    if (problems.isNotEmpty) throw FfmpegException(problems.join('\n'));
-    if (!await File(project.audioPath).exists()) {
-      throw FfmpegException('The recording for this project is no longer there. Open the file again.');
-    }
+    await _checkParts(project, fps: fps);
 
     final segs = exportSegments(project.segments, project.duration, fps: fps);
     final s = footage ? alignSettingsToFrames(settings) : settings;
     final total = stitchedDuration(segs, s, fps: fps);
     final outDir = await _outputDir(project);
-    final base = '${safeFileName(project.title)}${s.masjidReverb ? ' (masjid reverb)' : ''}';
+    final base = exportBaseName(project, s);
     final workDir = await ProjectStore.instance.createDir(project.id);
 
     // With a video, sound that would otherwise be encoded twice (MP3 or Opus,

@@ -439,6 +439,15 @@ final _reservedWindowsName = RegExp(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$', ca
 /// bytes) without cutting a character or emoji in half, no trailing dots or
 /// spaces, and never a Windows device name such as CON or LPT1.
 String safeFileName(String name, {int maxLength = 80}) {
+  final result = cleanFileName(name, maxLength: maxLength);
+  if (result.isEmpty) return 'Recitation';
+  if (_reservedWindowsName.hasMatch(result.split('.').first.trim())) return '_$result';
+  return result;
+}
+
+/// What [safeFileName] keeps of [name], for use as part of a longer file
+/// name: it can be empty, or a Windows device name.
+String cleanFileName(String name, {int maxLength = 80}) {
   final cleaned = name
       .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F\x7F]'), ' ')
       .replaceAll(RegExp(r'\s+'), ' ')
@@ -452,8 +461,5 @@ String safeFileName(String name, {int maxLength = 80}) {
     units += g.length;
     bytes += b;
   }
-  var result = out.toString().replaceAll(RegExp(r'[. ]+$'), '').trim();
-  if (result.isEmpty) return 'Recitation';
-  if (_reservedWindowsName.hasMatch(result.split('.').first.trim())) result = '_$result';
-  return result;
+  return out.toString().replaceAll(RegExp(r'[. ]+$'), '').trim();
 }
