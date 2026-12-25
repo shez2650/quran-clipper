@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -90,14 +91,15 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
   late int _index = _startingPart();
   String? _selectedId;
 
-  final _undo = <List<AyahCue>>[];
-  final _redo = <List<AyahCue>>[];
+  final _undo = <_Marks>[];
+  final _redo = <_Marks>[];
 
   Segment get _part => _parts[_index];
 
   /// The playhead, in the chosen part.
   double get _time => _inPart(_player.position.value);
-  double _inPart(double t) => t.clamp(_part.start, _part.end).toDouble();
+  double _inPart(double t) => t.clamp(_part.start, _end).toDouble();
+  double get _end => partEnd(project, _part);
 
   AyahCue? get _selected => project.cues.where((c) => c.id == _selectedId).firstOrNull;
   TimingSheet get _sheet => buildTimingSheet(project, _settings);
@@ -154,6 +156,9 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
 
   /// Plays from [time] in part [index], then the parts after it.
   void _playFrom(int index, double time) {
+    // Not left to the player's notice, which only comes when it is a
+    // different part from the one last played.
+    setState(() => _index = index);
     final part = _parts[index];
     _player.play([
       Segment(id: part.id, start: time, end: part.end, label: part.label),
@@ -164,7 +169,7 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
   void _toggle() {
     if (_player.problem != null) return;
     if (_player.playing.value) return _player.pause();
-    if (_time < _part.end - minCueGap) return _playFrom(_index, _time);
+    if (_time < _end - minCueGap) return _playFrom(_index, _time);
     // At the end of a part: on to the next one, or this one again.
     final next = _index + 1 < _parts.length ? _index + 1 : _index;
     _playFrom(next, _parts[next].start);
@@ -195,14 +200,17 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
     if (i < 0) return _toast('The part this cue belongs to was deleted.');
     setState(() => _index = i);
     final at = _inPart(cue.sourceTime);
-    final (start, end) = (max(_part.start, at - 2), min(_part.end, at + 2));
+    final (start, end) = (max(_part.start, at - 2), min(_end, at + 2));
     _player.play([Segment(id: _part.id, start: start, end: end, label: _part.label)]);
   }
 
   // ---- editing ----
 
+  /// The cues are replaced rather than changed, so their lists can be kept.
+  _Marks get _marks => (cues: project.cues, damaged: project.damagedCues);
+
   void _remember() {
-    _undo.add(List.of(project.cues));
+    _undo.add(_marks);
     if (_undo.length > 50) _undo.removeAt(0);
     _redo.clear();
   }
@@ -212,10 +220,13 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
     widget.saver.changed();
   }
 
-  void _swap(List<List<AyahCue>> from, List<List<AyahCue>> to) {
+  void _swap(List<_Marks> from, List<_Marks> to) {
     if (from.isEmpty) return;
-    to.add(List.of(project.cues));
-    project.cues = from.removeLast();
+    to.add(_marks);
+    final marks = from.removeLast();
+    project
+      ..cues = marks.cues
+      ..damagedCues = marks.damaged;
     _changed();
   }
 
@@ -231,7 +242,7 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
   /// Starts [ref], or a blank, at the playhead or at a [spot] noted earlier.
   void _record(AyahRef? ref, {String label = '', (Segment, double)? spot}) {
     final (part, at) = spot ?? (_part, _time);
-    if (at > part.end - minCueGap) return _toast('This is the end of the part. Move back a little, or play on.');
+    if (at > partEnd(project, part) - minCueGap) return _toast('This is the end of the part. Move back a little, or play on.');
     for (final c in cuesIn(project.cues, part.id)) {
       if ((c.sourceTime - at).abs() >= minCueGap) continue;
       setState(() => _selectedId = c.id);
@@ -340,7 +351,7 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
   /// The first other part that includes the time of [cue], for a cue that
   /// lost its own.
   int _otherPart(AyahCue cue) => _parts.indexWhere(
-      (s) => s.id != cue.segmentId && cue.sourceTime >= s.start && cue.sourceTime <= s.end - minCueGap);
+      (s) => s.id != cue.segmentId && cue.sourceTime >= s.start && cue.sourceTime <= partEnd(project, s) - minCueGap);
 
   void _moveToPart(AyahCue cue, int index) {
     final part = _parts[index];
@@ -359,6 +370,12 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
         if (c.id != cue.id) c,
     ];
     _selectedId = null;
+    _changed();
+  }
+
+  void _removeDamaged() {
+    _remember();
+    project.damagedCues = [];
     _changed();
   }
 
@@ -458,6 +475,7 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
           padding: const EdgeInsets.only(bottom: 8),
           child: Text(problem, style: TextStyle(color: t.colorScheme.error)),
         ),
+      if (project.damagedCues.isNotEmpty) _damaged(t),
       if (_parts.length > 1) _partChips(),
       _now(t, sheet),
       _transport(),
@@ -517,6 +535,35 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
     );
   }
 
+  /// Saved timings that could not be read, shown as they were saved so they
+  /// can be marked again.
+  Widget _damaged(ThemeData t) => Card(
+        color: t.colorScheme.errorContainer,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('${damagedNote(project.damagedCues.length)} The rest are fine.',
+                        style: TextStyle(color: t.colorScheme.onErrorContainer)),
+                    Text(
+                      project.damagedCues.map(jsonEncode).join('\n'),
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onErrorContainer),
+                    ),
+                  ],
+                ),
+              ),
+              TextButton(onPressed: _removeDamaged, child: const Text('Remove')),
+            ],
+          ),
+        ),
+      );
+
   Widget _partChips() => SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
@@ -555,7 +602,7 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
               ),
               Slider(
                 min: _part.start,
-                max: _part.end,
+                max: _end,
                 value: _time,
                 semanticFormatterCallback: formatTime,
                 onChanged: (v) => _go(_index, v),
@@ -754,6 +801,8 @@ class _AyahTimingScreenState extends State<AyahTimingScreen> with SingleTickerPr
     ];
   }
 }
+
+typedef _Marks = ({List<AyahCue> cues, List<Object?> damaged});
 
 typedef _Reference = ({AyahRef? ref, String label});
 

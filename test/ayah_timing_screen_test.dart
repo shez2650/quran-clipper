@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,7 +40,12 @@ class _Rig {
       seek: (t) async => seeks.add(t),
       play: () => _setPlaying(true),
       pause: () => _setPlaying(false),
-      onPart: (s) => part.value = s.id,
+      // As the editor does it.
+      onPart: (s) {
+        position.value = playback.position;
+        part.value = s.id;
+      },
+      onStopped: () => position.value = playback.position,
       clock: () => now,
     );
     if (at > 0) seek(at);
@@ -55,6 +61,12 @@ class _Rig {
   void _setPlaying(bool v) {
     playback.onPlaying(v);
     playing.value = v;
+  }
+
+  /// The player says where it is, between two frames.
+  void report(double at) {
+    playback.onPosition(at);
+    if (!playing.value) position.value = playback.position;
   }
 
   void seek(double t) {
@@ -324,6 +336,131 @@ void main() {
     expect(rig.seeks.where((s) => s > 120), isEmpty);
   });
 
+  group('a tap as one part gives way to the next', () {
+    // Reordered, so the next part is earlier in the recording.
+    Project reordered() => untimed()..segments = ayahFixture().segments.reversed.toList();
+
+    testWidgets('counts for the new part, in the very frame it starts', (t) async {
+      final project = reordered();
+      final rig = _Rig();
+      await show(t, project, rig);
+      await key(t, LogicalKeyboardKey.keyS);
+      await t.pumpAndSettle();
+      await enter(t, '1', '1');
+      await key(t, LogicalKeyboardKey.space);
+      await listen(t, rig, 19.9);
+      expect(rig.part.value, 'b');
+      rig.now = rig.now.add(const Duration(milliseconds: 100));
+      await t.pump(const Duration(milliseconds: 100));
+      expect(rig.part.value, 'a');
+      expect(rig.position.value, 10);
+      await key(t, LogicalKeyboardKey.keyN);
+      expect(marks(project), ['b 100.0 1:1', 'a 10.0 1:2']);
+      expect(now(t), '1:2');
+      await t.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('also when the player says so between two frames', (t) async {
+      final project = reordered();
+      final rig = _Rig();
+      await show(t, project, rig);
+      await key(t, LogicalKeyboardKey.space);
+      await listen(t, rig, 19.9);
+      rig.now = rig.now.add(const Duration(milliseconds: 100));
+      rig.report(120);
+      // No frame has been drawn since.
+      await t.sendKeyEvent(LogicalKeyboardKey.keyB);
+      await t.pump();
+      expect(marks(project), ['a 10.0 blank']);
+      await t.pump(const Duration(seconds: 1));
+    });
+  });
+
+  testWidgets('playing on into a part played before marks that part', (t) async {
+    final project = untimed();
+    final rig = _Rig();
+    await show(t, project, rig);
+    await key(t, LogicalKeyboardKey.pageDown);
+    await key(t, LogicalKeyboardKey.space);
+    await listen(t, rig, 1);
+    await key(t, LogicalKeyboardKey.space);
+    expect(rig.part.value, 'b');
+    // Back by hand to the end of the first part, then play on into the second:
+    // the same part as was last played, so the player has nothing new to say.
+    await key(t, LogicalKeyboardKey.pageUp);
+    for (var i = 0; i < 6; i++) {
+      await key(t, LogicalKeyboardKey.arrowRight, hold: LogicalKeyboardKey.shiftLeft);
+    }
+    expect(rig.position.value, 40);
+    await key(t, LogicalKeyboardKey.space);
+    expect(rig.position.value, 100);
+    await key(t, LogicalKeyboardKey.keyB);
+    expect(marks(project), ['b 100.0 blank']);
+    await t.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('a part running past the end of the recording can still be played and marked', (t) async {
+    final project = untimed()..duration = 30;
+    project.segments = [partOf(project, 'a')..end = 30.3];
+    final rig = _Rig(at: 30);
+    await show(t, project, rig);
+    await key(t, LogicalKeyboardKey.keyB);
+    expect(project.cues, isEmpty);
+    expect(find.textContaining('This is the end of the part'), findsOneWidget);
+    await key(t, LogicalKeyboardKey.space);
+    expect(rig.position.value, 10, reason: 'from the end, it starts again');
+    await t.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('cues saved with the same id are corrected and deleted one at a time', (t) async {
+    final json = ayahFixture().toJson();
+    for (final c in json['cues'] as List) {
+      (c as Map)['id'] = 'same';
+    }
+    final project = Project.fromJson(json);
+    final before = marks(project);
+    await show(t, project, _Rig(at: 30));
+    expect(t.takeException(), isNull);
+    await key(t, LogicalKeyboardKey.arrowUp);
+    await key(t, LogicalKeyboardKey.bracketLeft);
+    expect(marks(project), [...before]..[3] = 'a 27.9 2:255');
+    await key(t, LogicalKeyboardKey.arrowUp);
+    await key(t, LogicalKeyboardKey.arrowUp);
+    expect(selected(t), '2:255 · 2nd time · again');
+    await key(t, LogicalKeyboardKey.delete);
+    expect(marks(project), ['a 10.0 2:255', 'a 22.0 blank', 'a 27.9 2:255', 'b 100.0 2:256']);
+    await t.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('shows saved timings it could not read until they are removed', (t) async {
+    final project = Project.fromJson({
+      ...ayahFixture().toJson(),
+      'cues': [
+        ...ayahFixture().toJson()['cues'] as List,
+        {'id': 'x', 'segmentId': 'a', 'sourceTime': 33, 'surah': 2, 'ayah': null},
+      ],
+    });
+    await show(t, project, _Rig(at: 30), at: const Size(390, 844));
+    expect(find.text('1 saved timing could not be read. The rest are fine.'), findsOneWidget);
+    expect(find.textContaining('"sourceTime":33'), findsOneWidget, reason: 'so it can be marked again');
+    await tap(t, 'Sheet');
+    await t.pumpAndSettle();
+    expect(find.textContaining('1 saved timing could not be read.'), findsOneWidget);
+    expect(find.textContaining('Nothing left'), findsNothing);
+    await t.pageBack();
+    await t.pumpAndSettle();
+
+    await tap(t, 'Remove');
+    expect(project.damagedCues, isEmpty);
+    expect(project.cues, hasLength(5));
+    await t.tap(find.byTooltip('Undo'));
+    await t.pump();
+    expect(project.damagedCues, hasLength(1));
+    await t.tap(find.byTooltip('Redo'));
+    await t.pump(const Duration(seconds: 1));
+    expect(jsonDecode(saves.last), isNot(containsPair('cues', hasLength(6))));
+  });
+
   testWidgets('a shortcut does nothing else: no pressing the focused button, no key repeat', (t) async {
     final project = ayahFixture();
     final rig = _Rig(at: 30);
@@ -564,7 +701,7 @@ void main() {
       expect(find.byType(AyahTimingScreen), findsOneWidget);
     });
 
-    testWidgets('trimming, deleting and reordering parts there never touches the cues', (t) async {
+    testWidgets('trimming and deleting parts there never touches the cues', (t) async {
       final project = ayahFixture();
       final cues = jsonEncode([for (final c in project.cues) c.toJson()]);
       void untouched() => expect(jsonEncode([for (final c in project.cues) c.toJson()]), cues);
@@ -591,13 +728,99 @@ void main() {
       await t.pump();
       expect(cuesToReview(project), 0);
 
-      t.widget<ReorderableListView>(find.byType(ReorderableListView)).onReorderItem!(0, 1);
-      await t.pump();
-      expect([for (final s in project.segments) s.id], ['b', 'a']);
-      expect(cuesToReview(project), 0);
-      expect(buildTimingSheet(project, ExportSettings()).rows.first.cue?.id, 'next');
-      untouched();
       await t.pump(const Duration(seconds: 5));
+    });
+
+    group('reordering', () {
+      /// The same ayah in both parts, so its count shows the final order.
+      Project both() {
+        final project = ayahFixture();
+        project.cues = [
+          for (final c in project.cues) c.id == 'next' ? c.withRef(const AyahRef(2, 255), label: 'last') : c,
+        ];
+        return project;
+      }
+
+      List<String> order(Project project) => [for (final s in project.segments) s.id];
+
+      /// Part and occurrence of every time the ayah is exported, in order.
+      List<String> exported(Project project) => [
+            for (final l in const LineSplitter().convert(timingSheetText(project, ExportSettings())))
+              if (l.split('\t') case [_, _, '2:255', final count, final label, final part, ...]) '$part #$count $label',
+          ];
+      const first = ['1 #1 -', '1 #2 again', '1 #3 -', '2 #4 last'];
+      const swapped = ['1 #1 last', '2 #2 -', '2 #3 again', '2 #4 -'];
+
+      Future<void> undoes(WidgetTester t, Project project) async {
+        await t.pump(const Duration(seconds: 1));
+        final reopened = Project.fromJson(jsonDecode(saves.last) as Map<String, dynamic>);
+        expect(exported(reopened), swapped, reason: 'saved by itself');
+        await key(t, LogicalKeyboardKey.keyZ, hold: LogicalKeyboardKey.controlLeft);
+        expect(order(project), ['a', 'b']);
+        expect(exported(project), first);
+        await t.pump(const Duration(seconds: 1));
+      }
+
+      testWidgets('by dragging the handle takes the timings along', (t) async {
+        final project = both();
+        await edit(t, project);
+        expect(exported(project), first);
+        final handles = find.byIcon(Icons.drag_indicator);
+        final by = t.getCenter(handles.at(1)).dy - t.getCenter(handles.at(0)).dy;
+        final drag = await t.startGesture(t.getCenter(handles.first), kind: PointerDeviceKind.mouse);
+        await t.pump(const Duration(milliseconds: 100));
+        for (var i = 1; i <= 12; i++) {
+          await drag.moveBy(Offset(0, by / 10));
+          await t.pump(const Duration(milliseconds: 20));
+        }
+        await drag.up();
+        await t.pumpAndSettle();
+        expect(order(project), ['b', 'a']);
+        expect(exported(project), swapped);
+        expect(cuesToReview(project), 0);
+        await undoes(t, project);
+      });
+
+      testWidgets('by keyboard, from the menu of a part', (t) async {
+        final project = both();
+        await edit(t, project);
+        Focus.of(t.element(find.byIcon(Icons.more_vert).first)).requestFocus();
+        await t.pump();
+        await key(t, LogicalKeyboardKey.enter);
+        await t.pumpAndSettle();
+        final up = find.widgetWithText(PopupMenuItem<String>, 'Move up');
+        expect(t.widget<PopupMenuItem<String>>(up).enabled, isFalse, reason: 'it is the first already');
+        final down = find.text('Move down');
+        for (var i = 0; i < 10 && !Focus.of(t.element(down)).hasPrimaryFocus; i++) {
+          await key(t, LogicalKeyboardKey.arrowDown);
+        }
+        expect(order(project), ['a', 'b'], reason: 'the arrows only move through the menu');
+        await key(t, LogicalKeyboardKey.enter);
+        await t.pumpAndSettle();
+        expect(order(project), ['b', 'a']);
+        expect(exported(project), swapped);
+        await undoes(t, project);
+      });
+
+      testWidgets('by keyboard, with a shortcut for the selected part', (t) async {
+        final project = both();
+        await edit(t, project);
+        await key(t, LogicalKeyboardKey.arrowDown, hold: LogicalKeyboardKey.altLeft);
+        expect(order(project), ['a', 'b']);
+        expect(find.text('Choose a part to move first.'), findsOneWidget);
+        await t.tap(find.text('First'));
+        await t.pump();
+        await key(t, LogicalKeyboardKey.arrowUp, hold: LogicalKeyboardKey.altLeft);
+        expect(order(project), ['a', 'b'], reason: 'it is the first already');
+        await key(t, LogicalKeyboardKey.arrowDown, hold: LogicalKeyboardKey.altLeft);
+        expect(order(project), ['b', 'a']);
+        await key(t, LogicalKeyboardKey.arrowUp, hold: LogicalKeyboardKey.altLeft);
+        expect(order(project), ['a', 'b'], reason: 'the same part stays selected');
+        await key(t, LogicalKeyboardKey.arrowDown, hold: LogicalKeyboardKey.altLeft);
+        expect(exported(project), swapped);
+        await undoes(t, project);
+        await t.pump(const Duration(seconds: 5));
+      });
     });
 
     testWidgets('needs a part, and fits a small phone', (t) async {

@@ -85,18 +85,23 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   /// Seeks, the playhead between position reports, and playing parts back
   /// to back (see [PartPlayback]).
-  late final _playback = PartPlayback(
+  late final PartPlayback _playback = PartPlayback(
     seek: (t) async => _activePlayer?.seek(Duration(microseconds: (t * 1e6).round())),
     play: () => _activePlayer?.play(),
     pause: () => _activePlayer?.pause(),
     duration: () => _duration,
     onPart: (part) {
       if (!mounted) return;
-      setState(() => _selectedId = part.id);
+      // Together: the player can reach the end of a part between two frames,
+      // and nothing may see the new part with a playhead still in the old one.
+      position.value = _playback.position;
       _playingPart.value = part.id;
+      setState(() => _selectedId = part.id);
     },
     onStopped: () {
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      position.value = _playback.position;
+      setState(() {});
     },
   );
 
@@ -489,6 +494,20 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     _changed();
   }
 
+  void _reorder(int from, int to) {
+    _remember();
+    project.segments.insert(to, project.segments.removeAt(from));
+    _changed();
+  }
+
+  /// Moves the selected part one place, for the keyboard.
+  void _moveSelected(int by) {
+    final from = project.segments.indexWhere((s) => s.id == _selectedId);
+    if (from < 0) return _toast('Choose a part to move first.');
+    final to = from + by;
+    if (to >= 0 && to < project.segments.length) _reorder(from, to);
+  }
+
   void _sortByTime() {
     _remember();
     project.segments.sort((a, b) => a.start.compareTo(b.start));
@@ -596,6 +615,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     const SingleActivator(LogicalKeyboardKey.period): () => _skip(0.1),
     const SingleActivator(LogicalKeyboardKey.keyP): () => _playQueue(project.segments),
     const SingleActivator(LogicalKeyboardKey.keyT): _openTimings,
+    const SingleActivator(LogicalKeyboardKey.arrowUp, alt: true): () => _moveSelected(-1),
+    const SingleActivator(LogicalKeyboardKey.arrowDown, alt: true): () => _moveSelected(1),
     const SingleActivator(LogicalKeyboardKey.equal): () => _waveKey.currentState?.zoom(0.7),
     // "+" is Shift and = on most keyboards.
     const SingleActivator(LogicalKeyboardKey.equal, shift: true): () => _waveKey.currentState?.zoom(0.7),
@@ -953,11 +974,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                   padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
                   buildDefaultDragHandles: false,
                   itemCount: parts.length,
-                  onReorderItem: (from, to) {
-                    _remember();
-                    parts.insert(to, parts.removeAt(from));
-                    _changed();
-                  },
+                  onReorderItem: _reorder,
                   itemBuilder: (context, i) => _PartTile(
                     key: ValueKey(parts[i].id),
                     index: i,
@@ -974,6 +991,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                     onEditTime: (start) => _editTime(parts[i], start: start),
                     onRename: () => _rename(parts[i]),
                     onDelete: () => _delete(parts[i]),
+                    onMoveUp: i > 0 ? () => _reorder(i, i - 1) : null,
+                    onMoveDown: i + 1 < parts.length ? () => _reorder(i, i + 1) : null,
                     onSetToPlayhead: (start) {
                       _remember();
                       final s = parts[i];
@@ -1005,6 +1024,8 @@ class _PartTile extends StatelessWidget {
     required this.onEditTime,
     required this.onRename,
     required this.onDelete,
+    required this.onMoveUp,
+    required this.onMoveDown,
     required this.onSetToPlayhead,
   });
 
@@ -1012,6 +1033,9 @@ class _PartTile extends StatelessWidget {
   final Segment segment;
   final bool selected;
   final VoidCallback onTap, onPlay, onPlayEnd, onRename, onDelete;
+
+  /// Null for the first and last part.
+  final VoidCallback? onMoveUp, onMoveDown;
   final void Function(bool start, double by) onNudge;
   final void Function(bool start) onEditTime;
   final void Function(bool start) onSetToPlayhead;
@@ -1077,17 +1101,23 @@ class _PartTile extends StatelessWidget {
                             onSetToPlayhead(true);
                           case 'endHere':
                             onSetToPlayhead(false);
+                          case 'up':
+                            onMoveUp?.call();
+                          case 'down':
+                            onMoveDown?.call();
                           case 'delete':
                             onDelete();
                         }
                       },
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(value: 'end', child: Text('Play last 3 seconds')),
-                        PopupMenuItem(value: 'rename', child: Text('Rename')),
-                        PopupMenuItem(value: 'startHere', child: Text('Set start to playhead')),
-                        PopupMenuItem(value: 'endHere', child: Text('Set end to playhead')),
-                        PopupMenuDivider(),
-                        PopupMenuItem(value: 'delete', child: Text('Delete')),
+                      itemBuilder: (_) => [
+                        const PopupMenuItem(value: 'end', child: Text('Play last 3 seconds')),
+                        const PopupMenuItem(value: 'rename', child: Text('Rename')),
+                        const PopupMenuItem(value: 'startHere', child: Text('Set start to playhead')),
+                        const PopupMenuItem(value: 'endHere', child: Text('Set end to playhead')),
+                        PopupMenuItem(value: 'up', enabled: onMoveUp != null, child: const Text('Move up')),
+                        PopupMenuItem(value: 'down', enabled: onMoveDown != null, child: const Text('Move down')),
+                        const PopupMenuDivider(),
+                        const PopupMenuItem(value: 'delete', child: Text('Delete')),
                       ],
                     ),
                   ],
@@ -1238,6 +1268,7 @@ class _HelpSheet extends StatelessWidget {
             row('+ / −', 'Zoom in / out'),
             row('P', 'Preview all parts'),
             row('T', 'Ayah timings'),
+            row('Alt ↑ / ↓', 'Move the selected part up / down'),
             row('Ctrl/⌘ Z', 'Undo'),
             row('Ctrl/⌘ Shift Z', 'Redo'),
             row('Ctrl/⌘ E', 'Export'),

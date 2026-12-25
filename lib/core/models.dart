@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math';
 
 /// One recited part of the source, in seconds.
@@ -131,16 +132,80 @@ class AyahCue {
         'checkedEnd': checkedEnd,
       };
 
-  factory AyahCue.fromJson(Map<String, dynamic> j) => AyahCue(
-        id: j['id'] as String,
-        segmentId: j['segmentId'] as String,
-        sourceTime: (j['sourceTime'] as num).toDouble(),
-        ref: j['surah'] == null && j['ayah'] == null
-            ? null
-            : AyahRef((j['surah'] as num).toInt(), (j['ayah'] as num).toInt()),
-        label: (j['label'] as String?) ?? '',
-        checkedStart: (j['checkedStart'] as num?)?.toDouble(),
-        checkedEnd: (j['checkedEnd'] as num?)?.toDouble(),
+  /// The cues saved as [json], each read on its own, so a damaged one never
+  /// takes the others, or the project, with it.
+  ///
+  /// Anything that can't be right is left out and returned as it was saved,
+  /// for [Project.damagedCues]. Every cue comes back with an id of its own:
+  /// one whose id is missing, or already taken, gets a new one, as nothing
+  /// else refers to it.
+  static ({List<AyahCue> cues, List<Object?> damaged}) decodeAll(Object? json) {
+    final cues = <AyahCue>[], damaged = <Object?>[];
+    final ids = <String>{};
+    for (final entry in json is List ? json : [?json]) {
+      final cue = _decode(entry);
+      if (cue == null) {
+        damaged.add(_savable(entry));
+        continue;
+      }
+      var id = cue.id;
+      while (id.trim().isEmpty || !ids.add(id)) {
+        id = newId();
+      }
+      cues.add(id == cue.id ? cue : cue._withId(id));
+    }
+    return (cues: cues, damaged: damaged);
+  }
+
+  /// Null unless [json] says everything a cue needs. Nothing is guessed or
+  /// rounded: a half-written reference is not a blank, nor 2.5 an ayah.
+  static AyahCue? _decode(Object? json) {
+    if (json is! Map || !json.containsKey('surah') || !json.containsKey('ayah')) return null;
+    final AyahRef? ref;
+    switch ((json['surah'], json['ayah'])) {
+      case (null, null):
+        ref = null;
+      case (final int surah, final int ayah) when AyahRef(surah, ayah).isValid:
+        ref = AyahRef(surah, ayah);
+      default:
+        return null;
+    }
+    bool time(Object? v) => v is num && v.isFinite && v >= 0;
+    final (id, part, label) = (json['id'], json['segmentId'], json['label']);
+    final (at, start, end) = (json['sourceTime'], json['checkedStart'], json['checkedEnd']);
+    if (part is! String || part.isEmpty || !time(at) || label is! String?) return null;
+    final unchecked = start == null && end == null;
+    if (!unchecked && !(time(start) && time(end) && (start as num) < (end as num))) return null;
+    return AyahCue(
+      id: id is String ? id : '',
+      segmentId: part,
+      sourceTime: (at as num).toDouble(),
+      ref: ref,
+      label: label ?? '',
+      checkedStart: (start as num?)?.toDouble(),
+      checkedEnd: (end as num?)?.toDouble(),
+    );
+  }
+
+  /// [entry], or its text if it couldn't be saved again: 1e999 is read as
+  /// infinity, which JSON can't hold.
+  static Object? _savable(Object? entry) {
+    try {
+      jsonEncode(entry);
+      return entry;
+    } catch (_) {
+      return '$entry';
+    }
+  }
+
+  AyahCue _withId(String id) => AyahCue(
+        id: id,
+        segmentId: segmentId,
+        sourceTime: sourceTime,
+        ref: ref,
+        label: label,
+        checkedStart: checkedStart,
+        checkedEnd: checkedEnd,
       );
 }
 
@@ -158,10 +223,12 @@ class Project {
     this.keepOriginal = false,
     List<Segment>? segments,
     List<AyahCue>? cues,
+    List<Object?>? damagedCues,
     DateTime? created,
     DateTime? updated,
   })  : segments = segments ?? [],
         cues = cues ?? [],
+        damagedCues = damagedCues ?? [],
         created = created ?? DateTime.now(),
         updated = updated ?? DateTime.now();
 
@@ -198,6 +265,10 @@ class Project {
   /// The ayah reference track, in no particular order. Cues of a part that
   /// was deleted are kept, to be reviewed or to return with it on undo.
   List<AyahCue> cues;
+
+  /// Saved cues that could not be read, exactly as they were saved. They are
+  /// saved again with the rest until the editor has seen and removed them.
+  List<Object?> damagedCues;
   final DateTime created;
   DateTime updated;
 
@@ -243,31 +314,33 @@ class Project {
         'keepOriginal': keepOriginal,
         'segments': segments.map((s) => s.toJson()).toList(),
         // Left out when there are none, so projects without them stay as they were.
-        if (cues.isNotEmpty) 'cues': cues.map((c) => c.toJson()).toList(),
+        if (cues.isNotEmpty || damagedCues.isNotEmpty) 'cues': [...cues.map((c) => c.toJson()), ...damagedCues],
         'created': created.toIso8601String(),
         'updated': updated.toIso8601String(),
       };
 
-  factory Project.fromJson(Map<String, dynamic> j) => Project(
-        id: j['id'] as String,
-        title: j['title'] as String,
-        audioPath: j['audioPath'] as String,
-        videoPath: j['videoPath'] as String?,
-        videoHeight: (j['videoHeight'] as num?)?.toInt(),
-        videoRequestedHeight: (j['videoRequestedHeight'] as num?)?.toInt(),
-        sourceUrl: j['sourceUrl'] as String?,
-        duration: (j['duration'] as num?)?.toDouble() ?? 0,
-        reverbOnly: j['reverbOnly'] as bool? ?? false,
-        keepOriginal: j['keepOriginal'] as bool? ?? false,
-        segments: ((j['segments'] as List?) ?? [])
-            .map((e) => Segment.fromJson(Map<String, dynamic>.from(e as Map)))
-            .toList(),
-        cues: ((j['cues'] as List?) ?? [])
-            .map((e) => AyahCue.fromJson(Map<String, dynamic>.from(e as Map)))
-            .toList(),
-        created: DateTime.tryParse(j['created'] as String? ?? ''),
-        updated: DateTime.tryParse(j['updated'] as String? ?? ''),
-      );
+  factory Project.fromJson(Map<String, dynamic> j) {
+    final (:cues, :damaged) = AyahCue.decodeAll(j['cues']);
+    return Project(
+      id: j['id'] as String,
+      title: j['title'] as String,
+      audioPath: j['audioPath'] as String,
+      videoPath: j['videoPath'] as String?,
+      videoHeight: (j['videoHeight'] as num?)?.toInt(),
+      videoRequestedHeight: (j['videoRequestedHeight'] as num?)?.toInt(),
+      sourceUrl: j['sourceUrl'] as String?,
+      duration: (j['duration'] as num?)?.toDouble() ?? 0,
+      reverbOnly: j['reverbOnly'] as bool? ?? false,
+      keepOriginal: j['keepOriginal'] as bool? ?? false,
+      segments: ((j['segments'] as List?) ?? [])
+          .map((e) => Segment.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+      cues: cues,
+      damagedCues: damaged,
+      created: DateTime.tryParse(j['created'] as String? ?? ''),
+      updated: DateTime.tryParse(j['updated'] as String? ?? ''),
+    );
+  }
 }
 
 enum AudioFormat {

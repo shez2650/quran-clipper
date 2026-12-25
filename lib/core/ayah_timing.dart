@@ -9,7 +9,8 @@ import 'time_format.dart';
 /// are worked out from the cues and the parts as they are now, so no way of
 /// editing a part can get past them, and undoing the edit clears them.
 
-/// The closest two cues can be, in seconds.
+/// The closest two cues can be placed, in seconds. Only for editing: what is
+/// on the timeline is worked out to the millisecond.
 const double minCueGap = 0.05;
 
 /// Times closer than this are the same moment.
@@ -26,7 +27,7 @@ enum CueIssue {
   /// it covers.
   partChanged,
 
-  /// The next cue starts at the same moment, so it never shows.
+  /// It is in the part, but nothing of it is left to show.
   hidden,
 
   /// It is heard during a crossfade, along with the part on the other side.
@@ -72,19 +73,37 @@ class TimingRow {
   /// Seconds on the final timeline. Null if it isn't on it.
   final double? start, end;
 
-  /// Which time this reference is recited, counting along the final timeline
-  /// from 1. 0 when it has no reference or no place there.
+  /// Which time this reference is recited, counting from 1 in the order they
+  /// start on the final timeline. In a crossfade that can differ from the
+  /// order of the rows. 0 when it has no reference or no place there.
   final int occurrence;
   final List<CueWarning> warnings;
 
   bool has(CueIssue issue) => warnings.any((w) => w.issue == issue);
+
+  TimingRow _numbered(int occurrence) => TimingRow(
+        cue: cue,
+        part: part,
+        sourceStart: sourceStart,
+        sourceEnd: sourceEnd,
+        start: start,
+        end: end,
+        occurrence: occurrence,
+        warnings: warnings,
+      );
 
   /// "2:255", "Blank" or "Not marked".
   String get reference => cue == null ? 'Not marked' : cue!.ref?.toString() ?? 'Blank';
 }
 
 class TimingSheet {
-  const TimingSheet({required this.rows, required this.unplaced, required this.length, required this.partStarts});
+  const TimingSheet({
+    required this.rows,
+    required this.unplaced,
+    required this.length,
+    required this.parts,
+    this.damaged = 0,
+  });
 
   /// What is on the final timeline, part by part in the final order. Rows on
   /// either side of a crossfade overlap; nothing picks between them.
@@ -96,32 +115,42 @@ class TimingSheet {
   /// Length of the finished recitation in seconds.
   final double length;
 
-  /// Where each part starts, in the recording and on the final timeline.
-  final List<({double source, double output})> partStarts;
+  /// What each part is cut to in the recording, and where it starts on the
+  /// final timeline.
+  final List<({double start, double end, double output})> parts;
+
+  /// How many saved cues could not be read ([Project.damagedCues]).
+  final int damaged;
 
   Iterable<TimingRow> get all => rows.followedBy(unplaced);
 
-  /// How many rows have something to look at.
-  int get toReview => all.where((r) => r.warnings.isNotEmpty).length;
+  /// How many rows and unreadable cues there are to look at.
+  int get toReview => damaged + all.where((r) => r.warnings.isNotEmpty).length;
+
+  double _inCut(int part, double sourceTime) => sourceTime.clamp(parts[part].start, parts[part].end).toDouble();
 
   /// [sourceTime] in part [part], on the final timeline.
-  double finalTime(int part, double sourceTime) => partStarts[part].output + sourceTime - partStarts[part].source;
+  double finalTime(int part, double sourceTime) =>
+      parts[part].output + _inCut(part, sourceTime) - parts[part].start;
 
-  /// What is marked at [sourceTime] in part [part].
+  /// The row [sourceTime] falls in, in part [part]. The end of the part still
+  /// counts as its last row.
   TimingRow? rowAt(int part, double sourceTime) {
-    TimingRow? found;
+    final at = _inCut(part, sourceTime);
     for (final r in rows) {
-      if (r.part == part && (found == null || r.sourceStart <= sourceTime)) found = r;
+      if (r.part != part || at < r.sourceStart) continue;
+      if (at < r.sourceEnd! || r.sourceEnd == parts[part].end) return r;
     }
-    return found;
+    return null;
   }
 
   /// The last reference recited up to [sourceTime] in part [part], looking
   /// back past blanks and into earlier parts in the final order.
   AyahRef? refBefore(int part, double sourceTime) {
+    final at = _inCut(part, sourceTime);
     AyahRef? found;
     for (final r in rows) {
-      if (r.part! > part || (r.part == part && r.sourceStart > sourceTime)) break;
+      if (r.part! > part || (r.part == part && r.sourceStart > at)) break;
       found = r.cue?.ref ?? found;
     }
     return found;
@@ -134,14 +163,22 @@ List<AyahCue> cuesIn(List<AyahCue> cues, String segmentId) => [
         if (c.segmentId == segmentId) c,
     ]..sort((a, b) => a.sourceTime.compareTo(b.sourceTime));
 
+/// Where [part] really ends in the recording of [project]: one that runs
+/// past the end is cut there, as exports do ([clampToSource]).
+double partEnd(Project project, Segment part) =>
+    project.duration > 0 ? max(part.start, min(part.end, project.duration)) : part.end;
+
 /// Lays [project]'s cues on the final timeline of an export with [settings].
 TimingSheet buildTimingSheet(Project project, ExportSettings settings) {
   final timeline = finalTimeline(project.segments, settings, sourceDuration: project.duration);
   final rows = <TimingRow>[], unplaced = <TimingRow>[];
-  final times = <AyahRef, int>{};
 
   for (final (i, part) in timeline.parts.indexed) {
+    // [part] is what the export cuts, which with footage is up to half a
+    // frame off the cut that was chosen. Whether a cue is still in the part is
+    // judged by the chosen cut, and one at its edge stays at the edge.
     final cut = project.segments[i];
+    final cutEnd = partEnd(project, cut);
     double output(double t) => timeline.starts[i] + t - part.start;
     void unmarked(double from, double to) => rows.add(TimingRow(
           cue: null,
@@ -158,22 +195,23 @@ TimingSheet buildTimingSheet(Project project, ExportSettings settings) {
     for (final (j, cue) in cues.indexed) {
       final at = cue.sourceTime;
       final next = j + 1 < cues.length ? cues[j + 1].sourceTime : double.infinity;
-      final from = max(at, part.start), to = min(next, part.end);
-      if (to - from < _same) {
-        final outside = at > part.end - _same || next < part.start + _same;
-        unplaced.add(TimingRow(cue: cue, part: i, sourceStart: at, warnings: [
-          outside
-              ? CueWarning(
-                  CueIssue.outsidePart,
-                  'Part ${i + 1} was cut to ${_range(cut.start, cut.end)} in the recording and no longer includes this.')
-              : const CueWarning(
-                  CueIssue.hidden, 'The next cue starts at the same moment, so this one never shows.'),
-        ]));
+      final from = at < cut.start + _same ? part.start : max(at, part.start);
+      final to = next > cutEnd - _same ? part.end : min(next, part.end);
+      final gone = at > cutEnd - _same || next < cut.start + _same
+          ? CueWarning(
+              CueIssue.outsidePart,
+              'Part ${i + 1} was cut to ${_range(cut.start, cutEnd)} in the recording and no longer includes this.')
+          : next - at < _same
+              ? const CueWarning(CueIssue.hidden, 'The next cue starts at the same moment, so this one never shows.')
+              : to - from < _same
+                  ? const CueWarning(CueIssue.hidden, 'This is shorter than a frame of the video, so it never shows.')
+                  : null;
+      if (gone != null) {
+        unplaced.add(TimingRow(cue: cue, part: i, sourceStart: at, warnings: [gone]));
         continue;
       }
-      if (!placed && from - part.start >= minCueGap) unmarked(part.start, from);
+      if (!placed && from - part.start >= _same) unmarked(part.start, from);
       placed = true;
-      final ref = cue.ref;
       rows.add(TimingRow(
         cue: cue,
         part: i,
@@ -181,17 +219,17 @@ TimingSheet buildTimingSheet(Project project, ExportSettings settings) {
         sourceEnd: to,
         start: output(from),
         end: output(to),
-        occurrence: ref == null ? 0 : times.update(ref, (n) => n + 1, ifAbsent: () => 1),
         warnings: [
-          ?_partChanged(cue, next, cut, i),
+          ?_partChanged(project, cue, next, cut, i),
           if (timeline.overlap > 0)
             for (final join in [if (i > 0) i, if (i + 1 < timeline.parts.length) i + 1])
               ?_crossfade(output(from), output(to), timeline.starts[join], timeline.overlap, join),
         ],
       ));
     }
-    if (!placed) unmarked(part.start, part.end);
+    if (!placed && part.length >= _same) unmarked(part.start, part.end);
   }
+  _numberOccurrences(rows);
 
   final ids = {for (final s in project.segments) s.id};
   final deleted = [
@@ -207,19 +245,37 @@ TimingSheet buildTimingSheet(Project project, ExportSettings settings) {
     rows: rows,
     unplaced: unplaced,
     length: timeline.length,
-    partStarts: [
-      for (final (i, p) in timeline.parts.indexed) (source: p.start, output: timeline.starts[i]),
+    parts: [
+      for (final (i, p) in timeline.parts.indexed)
+        (start: p.start, end: max(p.start, p.end), output: timeline.starts[i]),
     ],
+    damaged: project.damagedCues.length,
   );
 }
 
+/// Counts each reference in the order its rows start on the final timeline:
+/// a crossfade can bring in the next part before the last cue of this one.
+/// Rows starting in the same millisecond count in the order of their parts.
+void _numberOccurrences(List<TimingRow> rows) {
+  int at(int i) => (rows[i].start! * 1000).round();
+  final order = [for (var i = 0; i < rows.length; i++) i]
+    ..sort((a, b) => at(a) == at(b) ? a - b : at(a) - at(b));
+  final times = <AyahRef, int>{};
+  for (final i in order) {
+    final ref = rows[i].cue?.ref;
+    if (ref != null) rows[i] = rows[i]._numbered(times.update(ref, (n) => n + 1, ifAbsent: () => 1));
+  }
+}
+
 /// Whether the part being cut differently since [cue] was checked changed
-/// which stretch of the recording it covers.
-CueWarning? _partChanged(AyahCue cue, double next, Segment cut, int part) {
+/// which stretch of the recording it covers. Both cuts stop at the end of the
+/// recording, past which there is nothing to cover.
+CueWarning? _partChanged(Project project, AyahCue cue, double next, Segment cut, int part) {
   final (checkedStart, checkedEnd) = (cue.checkedStart, cue.checkedEnd);
   if (checkedStart == null || checkedEnd == null) return null;
-  final wasFrom = max(cue.sourceTime, checkedStart), wasTo = min(next, checkedEnd);
-  final from = max(cue.sourceTime, cut.start), to = min(next, cut.end);
+  final checked = Segment(id: cut.id, start: checkedStart, end: checkedEnd);
+  final wasFrom = max(cue.sourceTime, checkedStart), wasTo = max(wasFrom, min(next, partEnd(project, checked)));
+  final from = max(cue.sourceTime, cut.start), to = min(next, partEnd(project, cut));
   if ((wasFrom - from).abs() < _same && (wasTo - to).abs() < _same) return null;
   return CueWarning(
       CueIssue.partChanged,
@@ -239,14 +295,16 @@ CueWarning? _crossfade(double start, double end, double at, double overlap, int 
 
 String _range(double from, double to) => '${formatTime(from, decimals: 2)} – ${formatTime(to, decimals: 2)}';
 
-/// How many cues editing the parts has left to review, whatever the export
-/// settings.
-int cuesToReview(Project project) => project.cues.isEmpty
-    ? 0
-    : buildTimingSheet(project, ExportSettings())
-        .all
-        .where((r) => r.warnings.any((w) => w.issue.fromEditing))
-        .length;
+/// How many cues are left to review whatever the export settings: those that
+/// editing the parts affected, and any that could not be read.
+int cuesToReview(Project project) =>
+    project.damagedCues.length +
+    (project.cues.isEmpty
+        ? 0
+        : buildTimingSheet(project, ExportSettings())
+            .all
+            .where((r) => r.warnings.any((w) => w.issue.fromEditing))
+            .length);
 
 /// Where the boundary of [cue] can go without passing the cues next to it or
 /// leaving its part. Null if there is no such place.
@@ -256,7 +314,8 @@ int cuesToReview(Project project) => project.cues.isEmpty
   final cues = cuesIn(project.cues, part.id);
   final i = cues.indexWhere((c) => c.id == cue.id);
   final low = i > 0 ? max(part.start, cues[i - 1].sourceTime + minCueGap) : part.start;
-  final end = i + 1 < cues.length ? min(part.end, cues[i + 1].sourceTime) : part.end;
+  final last = partEnd(project, part);
+  final end = i + 1 < cues.length ? min(last, cues[i + 1].sourceTime) : last;
   return low > end - minCueGap ? null : (min: low, max: end - minCueGap);
 }
 
@@ -264,8 +323,15 @@ int cuesToReview(Project project) => project.cues.isEmpty
 /// per row with its columns separated by tabs, "-" where there is nothing.
 String timingSheetText(Project project, ExportSettings settings) {
   final sheet = buildTimingSheet(project, settings);
-  String line(String text) => text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  String line(String text) => text.replaceAll(RegExp(r'[\s\x00-\x1F\x7F]+'), ' ').trim();
   String cell(String text) => line(text).isEmpty ? '-' : line(text);
+  // A spreadsheet would run a note starting like this as a formula, or for a
+  // quote read on past the tab. A ' in front keeps it as text.
+  String typed(String text) => switch (cell(text)) {
+        '-' => '-',
+        final c when RegExp(r'^[=+\-@"＝＋－＠]').hasMatch(c) => "'$c",
+        final c => c,
+      };
   String time(double? t) => t == null ? '-' : formatTime(t, decimals: 2);
   final join = settings.join == JoinMode.hardCut
       ? settings.join.label
@@ -275,8 +341,9 @@ String timingSheetText(Project project, ExportSettings settings) {
     ..writeln('# Ayah timings: ${line(project.title)}')
     ..writeln('# Between parts: $join')
     ..writeln('# Length: ${time(sheet.length)}, $parts part${parts == 1 ? '' : 's'}')
-    ..writeln('# To review: ${sheet.toReview}')
-    ..writeln(['Start', 'End', 'Reference', 'Occurrence', 'Label', 'Part', 'Recording start', 'Recording end', 'Review']
+    ..writeln('# To review: ${sheet.toReview}');
+  if (sheet.damaged > 0) b.writeln('# Not listed: ${damagedNote(sheet.damaged)}');
+  b.writeln(['Start', 'End', 'Reference', 'Occurrence', 'Label', 'Part', 'Recording start', 'Recording end', 'Review']
         .join('\t'));
   for (final r in sheet.all) {
     b.writeln([
@@ -284,7 +351,7 @@ String timingSheetText(Project project, ExportSettings settings) {
       time(r.end),
       r.reference,
       r.occurrence == 0 ? '-' : '${r.occurrence}',
-      cell(r.cue?.label ?? ''),
+      typed(r.cue?.label ?? ''),
       r.part == null ? '-' : '${r.part! + 1}',
       time(r.sourceStart),
       time(r.sourceEnd),
@@ -293,3 +360,7 @@ String timingSheetText(Project project, ExportSettings settings) {
   }
   return b.toString();
 }
+
+/// Says that [count] saved cues could not be read.
+String damagedNote(int count) =>
+    count == 1 ? '1 saved timing could not be read.' : '$count saved timings could not be read.';

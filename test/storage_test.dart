@@ -190,6 +190,30 @@ void main() {
       expect([for (final s in back.segments) (s.id, s.start, s.end)], [('a', 10.0, 40.0), ('b', 100.0, 120.0)]);
     });
 
+    test('damaged ayah timings never hide a project, and are not lost by saving it', () async {
+      final store = ProjectStore.instance;
+      final file = File(p.join((await store.createDir('ayahs')).path, 'project.json'));
+      final json = ayahFixture().toJson();
+      final bad = [
+        {'id': 'half', 'segmentId': 'a', 'sourceTime': 5, 'surah': 2, 'ayah': null},
+        {'surah': 200, 'ayah': 1},
+        'nonsense',
+      ];
+      await file.writeAsString(jsonEncode({...json, 'cues': [bad[0], ...json['cues'] as List, bad[1], bad[2]]}));
+      await store.load();
+      final project = store.projects.single;
+      expect(project.segments, hasLength(2));
+      expect([for (final c in project.cues) c.id], ['one', 'two', 'pause', 'three', 'next']);
+      expect(project.damagedCues, bad);
+
+      project.title = 'Renamed';
+      await store.save(project);
+      await store.load();
+      expect(store.projects.single.title, 'Renamed');
+      expect(store.projects.single.cues, hasLength(5));
+      expect(store.projects.single.damagedCues, bad);
+    });
+
     test('a project is only loaded from the folder named after it', () async {
       final root = ProjectStore.instance.root;
       Future<void> put(String folder, Project project) async {

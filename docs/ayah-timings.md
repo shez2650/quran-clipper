@@ -17,6 +17,8 @@ A track of which ayah is recited when, tapped in while listening. It holds refer
 
 A cue lasts until the next one in its part, or the end of the part. So a correction moves one boundary and nothing after it, and reordering parts moves their cues along. Marking never changes `Project.segments`.
 
+Each cue is read on its own when a project opens. One that can't be right (half a reference, a surah of 115, a negative time) is set aside in `Project.damagedCues`, and the project and its other cues open as usual. It is saved again as it was, counts as something to review, and is shown on the timing screen until it is removed there. A cue with a missing or repeated `id` is fine otherwise, so it just gets a new one.
+
 ## Review
 
 [ayah_timing.dart](../lib/core/ayah_timing.dart) works out every warning from the cues and parts as they are now. Nothing is stored or dropped when a part is edited, and undoing the edit clears the warning.
@@ -26,13 +28,17 @@ A cue lasts until the next one in its part, or the end of the part. So a correct
 | Cut differently | The part's edges moved since the cue was checked, and that changed what it covers | **It's right**, or move the cue |
 | No longer in the part | None of what it covers is left in the part | Move it back in, or delete it |
 | Part deleted | Its part is gone | Undo in the editor, **Move to part** when another part includes that time, or delete it |
-| Same moment | Another cue starts at the same time | Move or delete one |
+| Never shows | Another cue starts at the same time, or it is shorter than a frame of the video | Move or delete one |
 | Crossfade | It is heard while two parts overlap | Kept on the sheet with both references and both times: the app does not choose |
 | Not marked | A stretch, or a whole part, before any cue | Mark it, or make it a blank |
+
+A part that runs past the end of the recording is judged by where the recording ends, as that is where it is cut. Lining parts up with video frames is not an edit, and never asks for a review.
 
 ## Timing sheet
 
 Plain text with tab-separated columns. Times are on the final timeline, from the same calculation as YouTube chapters (`finalTimeline` in [render.dart](../lib/core/render.dart)), for the order of the parts and the join chosen on the sheet. The join starts from the export defaults and is not tied to a later export, so choose the same one there.
+
+Rows are listed part by part. Occurrences are counted by when each one starts, which in a crossfade can be before the last row of the part above. A note that a spreadsheet would run as a formula, such as `=1+1`, gets a `'` in front.
 
 ```
 # Ayah timings: Fixture

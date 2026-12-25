@@ -56,7 +56,7 @@ class _TimingSheetScreenState extends State<TimingSheetScreen> {
   Widget build(BuildContext context) {
     final t = Theme.of(context);
     final sheet = buildTimingSheet(widget.project, s);
-    final toReview = sheet.toReview;
+    final lines = sheet.toReview - sheet.damaged;
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.keyC, control: true): _copy,
@@ -132,14 +132,17 @@ class _TimingSheetScreenState extends State<TimingSheetScreen> {
                   const SizedBox(height: 8),
                   Row(
                     children: [
-                      Icon(toReview == 0 ? Icons.check_circle_outline : Icons.flag_outlined, color: t.colorScheme.primary),
+                      Icon(sheet.toReview == 0 ? Icons.check_circle_outline : Icons.flag_outlined, color: t.colorScheme.primary),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          toReview == 0
-                              ? 'Nothing left to review.'
-                              : '$toReview ${toReview == 1 ? 'line' : 'lines'} to review. '
+                          [
+                            if (sheet.toReview == 0) 'Nothing left to review.',
+                            if (lines > 0)
+                              '$lines ${lines == 1 ? 'line' : 'lines'} to review. '
                                   'The notes below are exported with the sheet.',
+                            if (sheet.damaged > 0) '${damagedNote(sheet.damaged)} See the screen before this one.',
+                          ].join(' '),
                         ),
                       ),
                     ],
