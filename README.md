@@ -22,7 +22,7 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
    - **On Windows:** copy the video URL from your browser, click **Paste a YouTube link**, check the prefilled URL and click **Import**. No separate yt-dlp installation, PATH setup or browser extension is needed. **Also download the video** enables footage while marking; otherwise you can fetch it later by choosing **Original footage** on export.
    - YouTube can refuse private, unavailable, restricted or bot-blocked videos. The app shows the reason; try later or open a local file. The macOS app and Android APK include their YouTube download runtimes; no separate yt-dlp installation is needed. See [platform dependencies](docs/macos-android-downloader.md).
 2. **Mark the recitations.** Play until a recitation begins, press **Mark start**, then press **Mark end** when it stops. Repeat for each recitation.
-   - Drag a part's edges on the waveform, nudge them with **− / +** (hold for 1 second steps), or tap a time to type it.
+   - Drag a part's edges on the waveform, nudge them by 0.1 or 1 second with the **− / +** buttons, or tap a time to type it.
    - Reorder parts by dragging the handle. Rename them from the ⋮ menu.
    - **Preview all** plays the parts back to back.
    - On a computer: `Space` play/pause, `I`/`O` mark start/end, `←`/`→` seek, `,`/`.` fine seek, `+`/`−` zoom, `P` preview, `Ctrl/⌘ Z` undo.

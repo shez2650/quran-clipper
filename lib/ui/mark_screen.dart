@@ -21,12 +21,28 @@ import 'project_saver.dart';
 import 'waveform_view.dart';
 
 class MarkScreen extends StatefulWidget {
-  const MarkScreen({super.key, required this.project, this.playback = true, this.waveform, this.save});
+  const MarkScreen({
+    super.key,
+    required this.project,
+    this.playback = true,
+    this.player,
+    this.video,
+    this.waveform,
+    this.save,
+  });
   final Project project;
 
   /// Tests turn this off: playback needs the native media player.
   @visibleForTesting
   final bool playback;
+
+  /// Used instead of the native media player (for tests).
+  @visibleForTesting
+  final Player? player;
+
+  /// Shown as the recording's video (for tests).
+  @visibleForTesting
+  final Widget? video;
 
   /// Used instead of reading the waveform from the recording (for tests).
   @visibleForTesting
@@ -46,12 +62,17 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   /// Created on first use, so a screen that never plays (no recording, or a
   /// test) never starts the native player.
   Player? _playerInstance;
-  Player get _player => _playerInstance ??= Player(configuration: const PlayerConfiguration(title: 'Quran Clipper'));
+  Player get _player => _playerInstance ??=
+      widget.player ?? Player(configuration: const PlayerConfiguration(title: 'Quran Clipper'));
 
   /// The player, when there's something it can play.
   Player? get _activePlayer => widget.playback && _playerError == null ? _player : null;
   VideoController? _video;
   final _waveKey = GlobalKey<WaveformViewState>();
+
+  /// These move between layouts when the screen is rotated or resized, and
+  /// keep their state (the place in the parts list, say) as they do.
+  final _editorKey = GlobalKey(), _partsKey = GlobalKey(), _videoKey = GlobalKey();
   final _focus = FocusNode();
 
   Waveform? _waveform;
@@ -412,6 +433,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       builder: (_) => _TextDialog(
         text: formatTime(start ? s.start : s.end, decimals: 2),
         builder: (c, ctrl) => AlertDialog(
+          // A phone on its side has little room above the keyboard.
+          scrollable: true,
           title: Text(start ? 'Start time' : 'End time'),
           content: TextField(
             controller: ctrl,
@@ -444,6 +467,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       builder: (_) => _TextDialog(
         text: s.label,
         builder: (c, ctrl) => AlertDialog(
+          // A phone on its side has little room above the keyboard.
+          scrollable: true,
           title: const Text('Name this part'),
           content: TextField(
             controller: ctrl,
@@ -473,6 +498,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       builder: (_) => _TextDialog(
         text: project.title,
         builder: (c, ctrl) => AlertDialog(
+          // A phone on its side has little room above the keyboard.
+          scrollable: true,
           title: const Text('Title'),
           content: TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
           actions: [
@@ -609,7 +636,20 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
-    final wide = MediaQuery.sizeOf(context).width >= 900;
+    final screen = MediaQuery.sizeOf(context);
+    final insets = MediaQuery.paddingOf(context);
+    final width = screen.width - insets.horizontal;
+    // A phone on its side, or a very low window.
+    final short = screen.height < 500;
+    final sideBySide = screen.width >= 900 || (screen.width >= 560 && screen.height < 600);
+    final toolbarHeight = short ? kMinInteractiveDimension : kToolbarHeight;
+    final bodyHeight = screen.height - insets.vertical - toolbarHeight;
+    // With large text on a narrow phone, "Export" would run into the buttons
+    // beside it.
+    final exportWord = width >= 244 + 64 * _textScale(context);
+    final onExport = project.segments.isEmpty ? null : _export;
+    final editor = KeyedSubtree(key: _editorKey, child: _editor(t, sideBySide: sideBySide, short: short));
+    final parts = KeyedSubtree(key: _partsKey, child: _partsPanel(t, short: short));
     return PopScope<Object?>(
       canPop: !_saver.unsaved && !_saver.saving,
       onPopInvokedWithResult: (didPop, _) {
@@ -619,7 +659,10 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
         focusNode: _focus,
         autofocus: true,
         child: Scaffold(
+          // Text is only typed in dialogs, which avoid the keyboard themselves.
+          resizeToAvoidBottomInset: false,
           appBar: AppBar(
+            toolbarHeight: toolbarHeight,
             title: GestureDetector(
               onTap: _renameProject,
               child: Text(_leaving ? 'Saving…' : project.title, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -629,30 +672,42 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
               IconButton(tooltip: 'Undo', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoLast),
               IconButton(tooltip: 'Redo', icon: const Icon(Icons.redo), onPressed: _redo.isEmpty ? null : _redoLast),
               Padding(
-                padding: const EdgeInsets.only(right: 8, left: 4),
-                child: FilledButton.icon(
-                  onPressed: project.segments.isEmpty ? null : _export,
-                  icon: const Icon(Icons.ios_share, size: 18),
-                  label: const Text('Export'),
-                ),
+                padding: const EdgeInsetsDirectional.only(end: 8, start: 4),
+                child: exportWord
+                    ? FilledButton.icon(
+                        onPressed: onExport,
+                        icon: const Icon(Icons.ios_share, size: 18),
+                        label: const Text('Export'),
+                      )
+                    : IconButton.filled(
+                        tooltip: 'Export',
+                        // The app bar would give it the colour of its plain icons.
+                        color: t.colorScheme.onPrimary,
+                        onPressed: onExport,
+                        icon: const Icon(Icons.ios_share),
+                      ),
               ),
             ],
           ),
           body: SafeArea(
-            child: wide
+            child: sideBySide
                 ? Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(child: _editor(t, wide)),
+                      Expanded(child: editor),
                       VerticalDivider(width: 1, color: t.colorScheme.outlineVariant),
-                      SizedBox(width: 400, child: _partsPanel(t)),
+                      SizedBox(width: min(width / 2, (width * 0.45).clamp(320.0, 400.0)), child: parts),
                     ],
                   )
                 : Column(
                     children: [
-                      _editor(t, wide),
+                      ConstrainedBox(
+                        // Large text or a video must not push the parts away.
+                        constraints: BoxConstraints(maxHeight: max(0, bodyHeight - min(200, bodyHeight * 0.4))),
+                        child: editor,
+                      ),
                       Divider(height: 1, color: t.colorScheme.outlineVariant),
-                      Expanded(child: _partsPanel(t)),
+                      Expanded(child: parts),
                     ],
                   ),
           ),
@@ -660,6 +715,9 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
       ),
     );
   }
+
+  /// How much larger than usual the user has asked for button text to be.
+  static double _textScale(BuildContext context) => MediaQuery.textScalerOf(context).scale(14) / 14;
 
   /// Shown until the latest edits are saved, once saving them has failed.
   Widget _saveProblem(ThemeData t, Object error) {
@@ -698,123 +756,204 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     );
   }
 
-  Widget _editor(ThemeData t, bool wide) {
-    final screenH = MediaQuery.sizeOf(context).height;
-    final hasVideo = _video != null;
-    final videoBox = hasVideo && _showVideo
-        ? ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: wide ? screenH * 0.42 : screenH * 0.22),
-            child: AspectRatio(
-              aspectRatio: 16 / 9,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Video(controller: _video!, controls: NoVideoControls, fill: Colors.black),
-              ),
-            ),
-          )
-        : null;
-
+  /// The video and waveform, above the playback and marking buttons.
+  ///
+  /// The buttons always stay in view: the waveform gives up its room first,
+  /// and past its smallest height it scrolls (with the video and messages).
+  Widget _editor(ThemeData t, {required bool sideBySide, required bool short}) {
+    final hasVideo = _video != null || widget.video != null;
     final saveError = _saver.unsaved ? _saver.error : null;
-    // On a phone the save problem takes its room from the waveform.
-    final waveHeight = wide
-        ? max(160.0, screenH * 0.28)
-        : saveError != null
-        ? 90.0
-        : hasVideo && _showVideo
-        ? 120.0
-        : 170.0;
-    final column = Column(
-      mainAxisSize: wide ? MainAxisSize.max : MainAxisSize.min,
-      children: [
-        if (saveError != null) _saveProblem(t, saveError),
-        if (videoBox != null) ...[Center(child: videoBox), const SizedBox(height: 10)],
-        if ((_playerError ?? _playerNotice) != null)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(color: t.colorScheme.errorContainer, borderRadius: BorderRadius.circular(12)),
-              child: Text((_playerError ?? _playerNotice)!, style: TextStyle(color: t.colorScheme.onErrorContainer)),
-            ),
-          ),
-        SizedBox(
-          height: waveHeight + 28,
-          child: _waveform == null && _waveError == null
-              ? _WaveLoading(theme: t)
-              : _waveError != null
-              ? Center(child: Text('Waveform unavailable: $_waveError', textAlign: TextAlign.center))
-              : WaveformView(
-                  key: _waveKey,
-                  waveform: _waveform,
-                  duration: _duration,
-                  position: position,
-                  segments: project.segments,
-                  pendingStart: _pendingStart,
-                  selectedId: _selectedId,
-                  onSeek: _userSeek,
-                  onSegmentEdited: () => setState(() {}),
-                  // Keep the parts as they were before the drag, for undo.
-                  onEditStart: _remember,
-                  onEditEnd: _changed,
-                  follow: _playing,
-                ),
-        ),
-        const SizedBox(height: 8),
-        _transport(t, hasVideo),
-        const SizedBox(height: 10),
-        _markButtons(t),
-        if (wide) const Spacer(),
-      ],
-    );
-    return Padding(padding: const EdgeInsets.fromLTRB(12, 8, 12, 12), child: column);
-  }
-
-  Widget _transport(ThemeData t, bool hasVideo) => LayoutBuilder(builder: (context, c) {
-        // Narrow phones drop the 5-second buttons and put the time above.
-        final compact = c.maxWidth < 420;
-        final time = ValueListenableBuilder<double>(
-          valueListenable: position,
-          builder: (context, pos, _) => Text(
-            '${formatTime(pos)} / ${formatTime(_duration, decimals: 0)}',
-            maxLines: 1,
-            overflow: TextOverflow.fade,
-            softWrap: false,
-            style: t.textTheme.labelLarge?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
-          ),
-        );
-        final controls = Row(
+    final playerProblem = _playerError ?? _playerNotice;
+    return Padding(
+      padding: short ? const EdgeInsets.fromLTRB(12, 4, 12, 8) : const EdgeInsets.fromLTRB(12, 8, 12, 12),
+      child: LayoutBuilder(
+        builder: (context, c) => Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (!compact) IconButton(tooltip: 'Back 5s', icon: const Icon(Icons.replay_5), onPressed: () => _skip(-5)),
-            IconButton(tooltip: 'Back 1s', icon: const Icon(Icons.keyboard_arrow_left), onPressed: () => _skip(-1)),
-            IconButton.filled(
-              iconSize: 30,
-              tooltip: _playing ? 'Pause (Space)' : 'Play (Space)',
-              icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
-              onPressed: _playerError == null ? _toggle : null,
+            Flexible(
+              child: CustomScrollView(
+                shrinkWrap: true,
+                primary: false,
+                slivers: [
+                  if (saveError != null) SliverToBoxAdapter(child: _saveProblem(t, saveError)),
+                  if (playerProblem != null)
+                    SliverToBoxAdapter(
+                      child: Container(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.all(12),
+                        decoration:
+                            BoxDecoration(color: t.colorScheme.errorContainer, borderRadius: BorderRadius.circular(12)),
+                        child: Text(playerProblem, style: TextStyle(color: t.colorScheme.onErrorContainer)),
+                      ),
+                    ),
+                  SliverLayoutBuilder(
+                    builder: (context, s) => SliverToBoxAdapter(
+                      child: _media(
+                        Size(s.crossAxisExtent, s.viewportMainAxisExtent - s.precedingScrollExtent),
+                        video: hasVideo && _showVideo,
+                        saveFailed: saveError != null,
+                        sideBySide: sideBySide,
+                        short: short,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
-            IconButton(tooltip: 'Forward 1s', icon: const Icon(Icons.keyboard_arrow_right), onPressed: () => _skip(1)),
-            if (!compact) IconButton(tooltip: 'Forward 5s', icon: const Icon(Icons.forward_5), onPressed: () => _skip(5)),
+            const SizedBox(height: 8),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: max(c.maxHeight * 0.65, c.maxHeight - _minWaveHeight - 8)),
+              child: SingleChildScrollView(
+                primary: false,
+                // Where not even these fit, the buttons are what shows.
+                reverse: short,
+                child: Column(
+                  children: [
+                    // Below, it would push the buttons up as it appears.
+                    if (short) _pendingMark(t, const EdgeInsets.only(bottom: 4)),
+                    _transport(t, hasVideo),
+                    SizedBox(height: short ? 6 : 10),
+                    _markButtons(t, height: short ? kMinInteractiveDimension : 54),
+                    if (!short) _pendingMark(t, const EdgeInsets.only(top: 8)),
+                  ],
+                ),
+              ),
+            ),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// Like the other heights here, with the 28 px of the overview strip.
+  static const _minWaveHeight = 90.0;
+
+  /// The video, if shown, and the waveform, which takes what is left of
+  /// [room] up to its usual height.
+  Widget _media(
+    Size room, {
+    required bool video,
+    required bool saveFailed,
+    required bool sideBySide,
+    required bool short,
+  }) {
+    final screenH = MediaQuery.sizeOf(context).height;
+    final usual = short
+        ? double.infinity
+        : sideBySide
+        ? max(160.0, screenH * 0.28) + 28
+        // On a phone the save problem takes its room from the waveform.
+        : saveFailed
+        ? 118.0
+        : video
+        ? 148.0
+        : 198.0;
+    double waveHeight(double left) => left.clamp(_minWaveHeight, usual).toDouble();
+    if (!video) return SizedBox(height: waveHeight(room.height), child: _wave());
+
+    const gap = 10.0;
+    final picture = AspectRatio(
+      aspectRatio: 16 / 9,
+      child: ClipRRect(
+        key: _videoKey,
+        borderRadius: BorderRadius.circular(12),
+        child: widget.video ?? Video(controller: _video!, controls: NoVideoControls, fill: Colors.black),
+      ),
+    );
+    if (short) {
+      final height = waveHeight(room.height);
+      return SizedBox(
+        height: height,
+        child: Row(
+          children: [
+            SizedBox(width: min(height * 16 / 9, room.width * 0.45), child: Center(child: picture)),
+            const SizedBox(width: gap),
+            Expanded(child: _wave()),
+          ],
+        ),
+      );
+    }
+    final videoHeight = min(screenH * (sideBySide ? 0.42 : 0.22), room.width * 9 / 16);
+    return Column(
+      children: [
+        SizedBox(height: videoHeight, child: picture),
+        const SizedBox(height: gap),
+        SizedBox(height: waveHeight(room.height - videoHeight - gap), child: _wave()),
+      ],
+    );
+  }
+
+  Widget _wave() => _waveform == null && _waveError == null
+      ? _WaveLoading(theme: Theme.of(context))
+      : _waveError != null
+      ? Center(child: Text('Waveform unavailable: $_waveError', textAlign: TextAlign.center))
+      : WaveformView(
+          key: _waveKey,
+          waveform: _waveform,
+          duration: _duration,
+          position: position,
+          segments: project.segments,
+          pendingStart: _pendingStart,
+          selectedId: _selectedId,
+          onSeek: _userSeek,
+          onSegmentEdited: () => setState(() {}),
+          // Keep the parts as they were before the drag, for undo.
+          onEditStart: _remember,
+          onEditEnd: _changed,
+          follow: _playing,
         );
-        final menu = _moreMenu(hasVideo);
-        if (compact) {
-          return Column(
+
+  Widget _transport(ThemeData t, bool hasVideo) => LayoutBuilder(builder: (context, c) {
+        final style = t.textTheme.labelLarge?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]);
+        final total = formatTime(_duration, decimals: 0);
+        final time = ValueListenableBuilder<double>(
+          valueListenable: position,
+          // Left to right even in a right-to-left layout, which would swap the
+          // two times.
+          builder: (context, pos, _) =>
+              Text('${formatTime(pos)} / $total', textDirection: TextDirection.ltr, style: style),
+        );
+        // Earlier is on the left, as on the waveform.
+        final controls = Directionality(
+          textDirection: TextDirection.ltr,
+          child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Align(alignment: Alignment.centerLeft, child: time),
-              Row(children: [const Spacer(), controls, const Spacer(), menu]),
+              IconButton(tooltip: 'Back 5s', icon: const Icon(Icons.replay_5), onPressed: () => _skip(-5)),
+              IconButton(tooltip: 'Back 1s', icon: const Icon(Icons.keyboard_arrow_left), onPressed: () => _skip(-1)),
+              IconButton.filled(
+                iconSize: 30,
+                tooltip: _playing ? 'Pause (Space)' : 'Play (Space)',
+                icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
+                onPressed: _playerError == null ? _toggle : null,
+              ),
+              IconButton(tooltip: 'Forward 1s', icon: const Icon(Icons.keyboard_arrow_right), onPressed: () => _skip(1)),
+              IconButton(tooltip: 'Forward 5s', icon: const Icon(Icons.forward_5), onPressed: () => _skip(5)),
             ],
-          );
-        }
-        return Row(
+          ),
+        );
+        final menu = _moreMenu(hasVideo);
+        const buttons = kMinInteractiveDimension * 6;
+        // Measured at its longest, so nothing moves while playing.
+        final widest = TextPainter(
+          text: TextSpan(text: '${formatTime(_duration)} / $total', style: style),
+          textDirection: TextDirection.ltr,
+          textScaler: MediaQuery.textScalerOf(context),
+        )..layout();
+        final oneRow = c.maxWidth >= widest.width + 16 + buttons;
+        widest.dispose();
+        if (oneRow) return Row(children: [time, Expanded(child: Center(child: controls)), menu]);
+        // The menu moves up too where all six buttons don't fit in a row.
+        final menuBelow = c.maxWidth >= buttons;
+        return Column(
           children: [
-            Flexible(child: time),
-            const Spacer(),
-            controls,
-            const Spacer(),
-            menu,
+            Row(
+              children: [
+                Expanded(child: Align(alignment: AlignmentDirectional.centerStart, child: time)),
+                if (!menuBelow) menu,
+              ],
+            ),
+            Row(children: [Expanded(child: Center(child: controls)), if (menuBelow) menu]),
           ],
         );
       });
@@ -861,68 +1000,69 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
         ],
       );
 
-  Widget _markButtons(ThemeData t) {
+  Widget _markButtons(ThemeData t, {required double height}) {
     final pending = _pendingStart;
-    return Column(
+    return Row(
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: FilledButton.tonalIcon(
-                onPressed: _markStart,
-                icon: const Icon(Icons.flag_outlined),
-                label: const Text('Mark start'),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size.fromHeight(54),
-                  backgroundColor: pending != null ? t.colorScheme.tertiaryContainer : null,
-                ),
-              ),
+        Expanded(
+          child: FilledButton.tonalIcon(
+            onPressed: _markStart,
+            icon: const Icon(Icons.flag_outlined),
+            label: const Text('Mark start'),
+            style: FilledButton.styleFrom(
+              minimumSize: Size.fromHeight(height),
+              backgroundColor: pending != null ? t.colorScheme.tertiaryContainer : null,
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: FilledButton.icon(
-                onPressed: pending == null ? null : _markEnd,
-                icon: const Icon(Icons.sports_score),
-                label: const Text('Mark end'),
-                style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(54)),
-              ),
-            ),
-          ],
+          ),
         ),
-        AnimatedSize(
-          duration: const Duration(milliseconds: 180),
-          child: pending == null
-              ? const SizedBox(width: double.infinity)
-              : Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Row(
-                    children: [
-                      Icon(Icons.radio_button_checked, size: 16, color: t.colorScheme.tertiary),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          'Started at ${formatTime(pending)} — play on and press Mark end when the recitation stops.',
-                          // Leaves room for the parts on the smallest phones.
-                          maxLines: MediaQuery.sizeOf(context).height < 600 ? 2 : 4,
-                          overflow: TextOverflow.ellipsis,
-                          style: t.textTheme.bodySmall,
-                        ),
-                      ),
-                      TextButton(onPressed: () => setState(() => _pendingStart = null), child: const Text('Clear')),
-                    ],
-                  ),
-                ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: FilledButton.icon(
+            onPressed: pending == null ? null : _markEnd,
+            icon: const Icon(Icons.sports_score),
+            label: const Text('Mark end'),
+            style: FilledButton.styleFrom(minimumSize: Size.fromHeight(height)),
+          ),
         ),
       ],
     );
   }
 
-  Widget _partsPanel(ThemeData t) {
+  /// Says where the part being marked started, once it has.
+  Widget _pendingMark(ThemeData t, EdgeInsets padding) {
+    final pending = _pendingStart;
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 180),
+      child: pending == null
+          ? const SizedBox(width: double.infinity)
+          : Padding(
+              padding: padding,
+              child: Row(
+                children: [
+                  Icon(Icons.radio_button_checked, size: 16, color: t.colorScheme.tertiary),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Started at ${formatTime(pending)} — play on and press Mark end when the recitation stops.',
+                      // Leaves room for the parts on the smallest phones.
+                      maxLines: MediaQuery.sizeOf(context).height < 600 ? 2 : 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: t.textTheme.bodySmall,
+                    ),
+                  ),
+                  TextButton(onPressed: () => setState(() => _pendingStart = null), child: const Text('Clear')),
+                ],
+              ),
+            ),
+    );
+  }
+
+  Widget _partsPanel(ThemeData t, {required bool short}) {
     final parts = project.segments;
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
+          padding: EdgeInsetsDirectional.fromSTEB(16, short ? 2 : 10, 8, short ? 2 : 4),
           child: LayoutBuilder(builder: (context, c) => Row(
             children: [
               Text('Parts', style: t.textTheme.titleMedium),
@@ -930,17 +1070,21 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
               Expanded(
                 child: parts.isEmpty
                     ? const SizedBox.shrink()
-                    : Text(
-                        '${parts.length} · ${formatLength(project.stitchedLength)}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+                    : Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Text(
+                          '${parts.length} · ${formatLength(project.stitchedLength)}',
+                          textDirection: TextDirection.ltr,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+                        ),
                       ),
               ),
               if (parts.length > 1 && !_isSorted())
                 IconButton(tooltip: 'Sort by time', icon: const Icon(Icons.sort), onPressed: _sortByTime),
               // Just the icon where there's no room for the words.
-              if (c.maxWidth < 340)
+              if (c.maxWidth < 340 * _textScale(context))
                 IconButton(
                   tooltip: 'Preview all',
                   onPressed: parts.isEmpty ? null : () => _playQueue(parts),
@@ -958,7 +1102,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
         Expanded(
           child: parts.isEmpty
               ? Center(
-                  child: Padding(
+                  child: SingleChildScrollView(
+                    primary: false,
                     padding: const EdgeInsets.all(24),
                     child: Text(
                       'No parts yet.\nPlay until a recitation begins, press Mark start, '
@@ -1063,6 +1208,15 @@ class _PartTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context);
     final s = segment;
+    final number = 'Part ${index + 1}';
+    Widget edge({required bool start}) => _EdgeEditor(
+          // The number too, as two parts may have the same name.
+          part: s.label.isEmpty ? number : '$number (${s.label})',
+          edge: start ? 'Start' : 'End',
+          time: start ? s.start : s.end,
+          onNudge: (by) => onNudge(start, by),
+          onEdit: () => onEditTime(start),
+        );
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Card(
@@ -1095,12 +1249,12 @@ class _PartTile extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            s.label.isEmpty ? 'Part ${index + 1}' : s.label,
+                            s.label.isEmpty ? number : s.label,
                             style: t.textTheme.titleSmall,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          Text(formatLength(s.length), style: t.textTheme.bodySmall),
+                          Text(formatLength(s.length), textDirection: TextDirection.ltr, style: t.textTheme.bodySmall),
                         ],
                       ),
                     ),
@@ -1136,24 +1290,17 @@ class _PartTile extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 4),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 4,
-                  children: [
-                    _EdgeEditor(
-                      label: 'Start',
-                      time: s.start,
-                      onNudge: (by) => onNudge(true, by),
-                      onEdit: () => onEditTime(true),
-                    ),
-                    _EdgeEditor(
-                      label: 'End',
-                      time: s.end,
-                      onNudge: (by) => onNudge(false, by),
-                      onEdit: () => onEditTime(false),
-                    ),
-                  ],
-                ),
+                LayoutBuilder(builder: (context, c) {
+                  final width = c.maxWidth < 600 ? c.maxWidth : (c.maxWidth - 8) / 2;
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      SizedBox(width: width, child: edge(start: true)),
+                      SizedBox(width: width, child: edge(start: false)),
+                    ],
+                  );
+                }),
               ],
             ),
           ),
@@ -1163,10 +1310,20 @@ class _PartTile extends StatelessWidget {
   }
 }
 
-/// "Start  [-]  1:23.4  [+]" with tap-to-type and long-press for 1s steps.
+/// One edge of a part: its time, which can be tapped to type another, and
+/// buttons to move it by 0.1 or 1 second.
 class _EdgeEditor extends StatelessWidget {
-  const _EdgeEditor({required this.label, required this.time, required this.onNudge, required this.onEdit});
-  final String label;
+  const _EdgeEditor({
+    required this.part,
+    required this.edge,
+    required this.time,
+    required this.onNudge,
+    required this.onEdit,
+  });
+
+  /// Names the part to screen readers: every part has the same buttons.
+  final String part;
+  final String edge;
   final double time;
   final ValueChanged<double> onNudge;
   final VoidCallback onEdit;
@@ -1174,36 +1331,74 @@ class _EdgeEditor extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
-    Widget nudge(IconData icon, double by, String tip) => Tooltip(
-      message: '$tip (hold for 1s)',
-      child: InkWell(
-        borderRadius: BorderRadius.circular(20),
-        onTap: () => onNudge(by),
-        onLongPress: () => onNudge(by * 10),
-        child: Padding(padding: const EdgeInsets.all(6), child: Icon(icon, size: 18)),
-      ),
-    );
-    return Container(
+    final name = '$part ${edge.toLowerCase()}';
+    final timeText = formatTime(time, decimals: 2);
+    const digits = [FontFeature.tabularFigures()];
+
+    // The theme makes these at least 48 px to the touch on phones.
+    Widget nudge(String sign, String amount) {
+      final by = double.parse('$sign$amount');
+      final tip = '$name, $sign$amount s';
+      return Tooltip(
+        message: tip,
+        excludeFromSemantics: true,
+        child: TextButton(
+          style: TextButton.styleFrom(
+            minimumSize: const Size(40, 40),
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            textStyle: t.textTheme.labelLarge?.copyWith(fontFeatures: digits),
+          ),
+          onPressed: () => onNudge(by),
+          // Holding a 0.1 s button moves by a second too.
+          onLongPress: by.abs() < 1 ? () => onNudge(by * 10) : null,
+          child: Text(
+            '${sign == '-' ? '−' : sign}${amount}s',
+            semanticsLabel: tip,
+            textDirection: TextDirection.ltr,
+            softWrap: false,
+          ),
+        ),
+      );
+    }
+
+    return DecoratedBox(
       decoration: BoxDecoration(
         border: Border.all(color: t.colorScheme.outlineVariant),
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(12),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
+      // The buttons go under the time where they don't fit beside it.
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 10),
-            child: Text(label, style: t.textTheme.labelSmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
-          ),
-          nudge(Icons.remove, -0.1, '-0.1s'),
-          InkWell(
-            onTap: onEdit,
-            child: Text(
-              formatTime(time, decimals: 2),
-              style: t.textTheme.labelLarge?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
+          TextButton(
+            style: TextButton.styleFrom(
+              minimumSize: const Size(48, 40),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              foregroundColor: t.colorScheme.onSurface,
+            ),
+            onPressed: onEdit,
+            child: Semantics(
+              label: '$name time, $timeText',
+              excludeSemantics: true,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(edge, style: t.textTheme.labelSmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+                  Text(
+                    timeText,
+                    textDirection: TextDirection.ltr,
+                    style: t.textTheme.labelLarge?.copyWith(fontFeatures: digits),
+                  ),
+                ],
+              ),
             ),
           ),
-          nudge(Icons.add, 0.1, '+0.1s'),
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Wrap(children: [nudge('-', '1'), nudge('-', '0.1'), nudge('+', '0.1'), nudge('+', '1')]),
+          ),
         ],
       ),
     );
@@ -1259,7 +1454,7 @@ class _HelpSheet extends StatelessWidget {
               '1. Play until a recitation begins and press Mark start.\n'
               '2. Let it play. When the recitation stops, press Mark end.\n'
               '3. Repeat for every recitation. Talking parts are simply skipped.\n'
-              '4. Fine-tune: drag the edges on the waveform, use −/+ (hold for 1s), or tap a time to type it.\n'
+              '4. Fine-tune: drag the edges on the waveform, use the −/+ buttons, or tap a time to type it.\n'
               '5. Press Preview all to hear the joins, then Export.',
             ),
             const SizedBox(height: 16),
