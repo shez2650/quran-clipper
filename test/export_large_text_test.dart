@@ -33,23 +33,48 @@ void main() {
   });
   tearDown(() => dir.delete(recursive: true));
 
-  Future<void> show(WidgetTester t, Size size, double scale, {bool wholeFile = false, String? picture}) async {
+  /// Opens the export screen from another one, so that it has a back button.
+  /// With [footage], the project has a 720p video and keeps it.
+  Future<void> show(
+    WidgetTester t,
+    Size size,
+    double scale, {
+    bool wholeFile = false,
+    String? picture,
+    bool footage = false,
+    String? fontFamily,
+  }) async {
     t.view.physicalSize = size;
     t.view.devicePixelRatio = 1;
     t.platformDispatcher.textScaleFactorTestValue = scale;
     addTearDown(t.view.reset);
     addTearDown(t.platformDispatcher.clearAllTestValues);
-    SettingsStore.instance.exportDefaults =
-        ExportSettings(join: JoinMode.gap, video: VideoMode.stillImage, masjidReverb: true, imagePath: picture);
+    SettingsStore.instance.exportDefaults = ExportSettings(
+      join: JoinMode.gap,
+      video: footage ? VideoMode.original : VideoMode.stillImage,
+      masjidReverb: true,
+      imagePath: picture,
+    );
     final project = Project(
       id: 'p',
       title: 'Al-Mulk',
       audioPath: '/source.m4a',
+      videoPath: footage ? '/source.mp4' : null,
+      videoHeight: footage ? 720 : null,
       duration: 60,
       segments: [Segment(id: 'a', start: 1, end: 5)],
     );
     if (wholeFile) project.useWholeFile();
-    await t.pumpWidget(MaterialApp(home: ExportScreen(project: project)));
+    final navigator = GlobalKey<NavigatorState>();
+    await t.pumpWidget(MaterialApp(
+      key: UniqueKey(),
+      navigatorKey: navigator,
+      theme: ThemeData(fontFamily: fontFamily),
+      home: const SizedBox(),
+    ));
+    navigator.currentState!.push(MaterialPageRoute<void>(builder: (_) => ExportScreen(project: project)));
+    await t.pumpAndSettle();
+    expect(find.byType(BackButton), findsOneWidget);
   }
 
   /// Scrolls from the top until [f] is in the middle of the screen.
@@ -162,6 +187,53 @@ void main() {
       }
     }
   }
+
+  for (final wholeFile in [false, true]) {
+    final where = wholeFile ? 'whole-file reverb' : 'clipping';
+    testWidgets('original footage and its resolution hint can be read at the largest text: $where', (t) async {
+      final hint = find.text('This video is 720p, so the export will be too.');
+      await show(t, const Size(360, 640), 2, wholeFile: wholeFile, footage: true);
+      await change(t, from: '720p', to: '1080p', choices: ['480p', '720p', '1080p']);
+      await bring(t, hint);
+      expectReadable(t, hint);
+
+      await change(t, from: '1080p', to: '480p', choices: ['480p', '720p', '1080p']);
+      expect(hint, findsNothing);
+      await bring(t, find.text('Export and upload to YouTube'));
+    });
+  }
+
+  group('Clip instead', () {
+    final words = find.text('Clip instead');
+    final icon = find.widgetWithIcon(IconButton, Icons.content_cut);
+
+    for (final size in const [Size(360, 640), Size(390, 844)]) {
+      testWidgets('shows its words at ${size.width.toInt()} wide unless the text is very large', (t) async {
+        for (final scale in const [1.0, 1.3]) {
+          await show(t, size, scale, wholeFile: true);
+          expectReadable(t, words);
+          expect(icon, findsNothing);
+        }
+      });
+
+      // The second is the test font, wider than any a phone would have.
+      for (final font in const ['Roboto', 'FlutterTest']) {
+        testWidgets('is an icon that says what it does at ${size.width.toInt()} wide with the largest text in $font', (t) async {
+          final semantics = t.ensureSemantics();
+          await show(t, size, 2, wholeFile: true, fontFamily: font);
+          expect(words, findsNothing);
+          expect(icon.hitTestable(), findsOneWidget);
+          expect(t.widget<IconButton>(icon).onPressed, isNotNull);
+          expect(t.getSemantics(icon), isSemantics(tooltip: 'Clip instead', isButton: true, isEnabled: true, hasTapAction: true));
+          if (font == 'Roboto') {
+            final title = t.renderObject<RenderParagraph>(find.text('Masjid reverb'));
+            expect(title.didExceedMaxLines, isFalse, reason: 'the title is no longer cut short');
+          }
+          semantics.dispose();
+        });
+      }
+    }
+  });
 
   testWidgets('labels stay beside their controls when there is room', (t) async {
     void expectSameLine(String label, String control) =>

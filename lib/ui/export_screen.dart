@@ -226,16 +226,28 @@ class _ExportScreenState extends State<ExportScreen> {
   Widget build(BuildContext context) {
     final t = Theme.of(context);
     final total = _keepOriginal ? project.duration : stitchedDuration(project.segments, s);
+    // With large text on a phone, the words of the button at the top would
+    // squeeze out the title. (Measured at the button's own text size, as
+    // Android enlarges small text more than big text.)
+    final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final roomForWords = MediaQuery.sizeOf(context).width / textScale >= 240;
     return Scaffold(
       appBar: AppBar(
         title: Text(_keepOriginal ? 'Keep recording as is' : _reverbOnly ? 'Masjid reverb' : 'Export'),
         actions: [
           if (_reverbOnly || _keepOriginal)
-            TextButton.icon(
-              onPressed: _running ? null : _clipInstead,
-              icon: const Icon(Icons.content_cut),
-              label: const Text('Clip instead'),
-            ),
+            if (roomForWords)
+              TextButton.icon(
+                onPressed: _running ? null : _clipInstead,
+                icon: const Icon(Icons.content_cut),
+                label: const Text('Clip instead'),
+              )
+            else
+              IconButton(
+                tooltip: 'Clip instead',
+                onPressed: _running ? null : _clipInstead,
+                icon: const Icon(Icons.content_cut),
+              ),
         ],
       ),
       body: Center(
