@@ -47,8 +47,10 @@ class _ExportScreenState extends State<ExportScreen> {
   /// Finished audio from an export whose video then failed or was cancelled.
   String? _partialAudio;
 
-  /// The settings of the last export, for its upload description.
-  ExportSettings? _lastSettings;
+  /// The YouTube description of the finished export in [_result]. Written
+  /// from the parts and settings it was made with, so that changing either
+  /// afterwards can't make it describe a different video.
+  String _description = '';
   Timer? _stallTimer;
   bool _stalled = false;
 
@@ -93,11 +95,12 @@ class _ExportScreenState extends State<ExportScreen> {
     final settings = s.copy();
     if (thenUpload && settings.video == VideoMode.none) settings.video = VideoMode.stillImage;
     final cancel = _cancel = CancelHandle();
-    _lastSettings = settings;
+    final description = uploadDescription(project, settings);
     setState(() {
       _running = true;
       _error = null;
       _result = null;
+      _description = '';
       _cancelled = false;
       _partialAudio = null;
       _progress = 0;
@@ -124,7 +127,10 @@ class _ExportScreenState extends State<ExportScreen> {
         ).run(project, settings),
       );
       if (!mounted) return;
-      setState(() => _result = r);
+      setState(() {
+        _result = r;
+        _description = description;
+      });
       if (thenUpload && r.videoPath != null) _upload(r.videoPath!);
     } on ExportIncomplete catch (e) {
       // The audio was saved; only the video is missing.
@@ -209,8 +215,25 @@ class _ExportScreenState extends State<ExportScreen> {
         context,
         videoPath: videoPath,
         title: project.title,
-        description: uploadDescription(project, _lastSettings ?? s),
+        description: _description,
       );
+
+  /// Copies the finished video's description, for publishing it without this
+  /// app. Needs no connection or sign-in, and touches nothing else.
+  Future<void> _copyDescription() async {
+    final messenger = ScaffoldMessenger.of(context);
+    String said;
+    try {
+      await Clipboard.setData(ClipboardData(text: _description));
+      said = 'Description copied. You can paste it into YouTube Studio.';
+    } catch (e) {
+      said = 'Could not copy the description, please try again: ${e is PlatformException ? e.message ?? e.code : e}';
+    }
+    // Straight away, not after what an earlier try had to say.
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(said)));
+  }
 
   /// "→ 10:09 long", or nothing to say when the length isn't known.
   String _lengthText(double total) {
@@ -605,6 +628,8 @@ class _ExportScreenState extends State<ExportScreen> {
       );
     }
     final r = _result!;
+    // An unchanged copy of a video from this device has nothing to say.
+    final hasDescription = _description.trim().isNotEmpty;
     return Card(
       color: t.colorScheme.primaryContainer,
       child: Padding(
@@ -636,12 +661,31 @@ class _ExportScreenState extends State<ExportScreen> {
             if (r.videoPath != null) ...[
               if (r.videoPath != r.audioPath) _FileRow(path: r.videoPath!),
               const SizedBox(height: 8),
-              if (!_keepOriginal || project.videoPath == project.audioPath)
-                FilledButton.icon(
-                  onPressed: () => _upload(r.videoPath!),
-                  icon: const Icon(Icons.smart_display_outlined),
-                  label: const Text('Upload video to YouTube'),
-                ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (!_keepOriginal || project.videoPath == project.audioPath)
+                    FilledButton.icon(
+                      onPressed: () => _upload(r.videoPath!),
+                      icon: const Icon(Icons.smart_display_outlined),
+                      label: const Text('Upload video to YouTube'),
+                    ),
+                  if (hasDescription)
+                    OutlinedButton.icon(
+                      onPressed: _copyDescription,
+                      icon: const Icon(Icons.copy),
+                      label: const Text('Copy YouTube description'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                hasDescription
+                    ? 'Publishing it yourself? Copy the description and paste it into YouTube Studio. No sign-in needed.'
+                    : 'There is no YouTube description to copy: this video has no chapters and no source link to credit.',
+                style: t.textTheme.bodySmall,
+              ),
             ],
           ],
         ),

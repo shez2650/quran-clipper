@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:googleapis/youtube/v3.dart' as yt;
 import 'package:googleapis_auth/googleapis_auth.dart';
@@ -54,7 +57,13 @@ class _FakeFfmpeg extends FfmpegRunner {
     final script = args.indexOf(filterScriptOption);
     if (script >= 0) scripts.add(File(args[script + 1]).readAsStringSync());
     await onRun?.call(args);
-    await File(args.last).writeAsString('rendered ${runs.length}: ${args.join(' ')}');
+    if (args.last.endsWith('reverb_check.raw')) {
+      // The reverb is measured before it's used: give it the level it wants.
+      final level = 0.5 * pow(10, reverbWetTargetDb / 20);
+      await File(args.last).writeAsBytes(Float32List.fromList([level, level]).buffer.asUint8List());
+    } else if (args.last != '-') {
+      await File(args.last).writeAsString('rendered ${runs.length}: ${args.join(' ')}');
+    }
     onProgress?.call(1);
   }
 
@@ -716,6 +725,205 @@ void main() {
       await show(t, Project(id: 'orig', title: 'Recording', audioPath: audio)..useOriginal());
       expect(find.text('Original recording'), findsOneWidget);
       expect(find.textContaining('0:00'), findsNothing);
+    });
+
+    group('copying the description of a finished video', () {
+      const copy = 'Copy YouTube description';
+      const copiedNotice = 'Description copied. You can paste it into YouTube Studio.';
+
+      /// Everything put on the clipboard, or tried while [refuse] is set.
+      late List<String> clipboard;
+      Object? refuse;
+
+      setUp(() {
+        clipboard = [];
+        refuse = null;
+        final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+          if (call.method != 'Clipboard.setData') return null;
+          if (refuse case final e?) throw e;
+          clipboard.add((call.arguments as Map)['text'] as String);
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      });
+
+      /// 62 s, 30 s and 45 s long, the first taken from last in the source.
+      List<Segment> reordered() => [
+            Segment(id: 'c', start: 1000, end: 1062, label: 'An-Nas'),
+            Segment(id: 'a', start: 100, end: 130, label: ' Al-Fatiha '),
+            Segment(id: 'b', start: 300, end: 345),
+          ];
+
+      Project clips({List<Segment>? parts, String? sourceUrl = 'https://youtu.be/BaW_jenozKc'}) => Project(
+            id: newId(),
+            title: 'Private working title',
+            audioPath: audio,
+            videoPath: audio,
+            videoHeight: 1080,
+            sourceUrl: sourceUrl,
+            duration: 3600,
+            segments: parts ?? reordered(),
+          );
+
+      /// Presses [button] and waits for the export. It works on real files and
+      /// queues for its names behind other exports, so it starts outside the
+      /// test's own time.
+      Future<void> export(WidgetTester t, String button) async {
+        await t.runAsync(() => t.tap(find.text(button)));
+        await t.pump();
+        for (var i = 0; i < 300 && find.textContaining('took ').evaluate().isEmpty; i++) {
+          await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await t.pump();
+        }
+        await t.pumpAndSettle();
+        expect(find.textContaining('took '), findsOneWidget);
+      }
+
+      List<String> exported() => [
+            for (final f in Directory(p.join(dir.path, 'Downloads')).listSync(recursive: true).whereType<File>()) f.path,
+          ];
+
+      /// Presses Copy, and checks that copying is all it did.
+      Future<void> pressCopy(WidgetTester t) async {
+        expect(YouTubeService.instance.isConfigured, isFalse);
+        final renders = ffmpeg.runs.length;
+        final files = exported();
+        expect(files, isNotEmpty);
+        await t.tap(find.text(copy));
+        await t.pumpAndSettle();
+        expect(ffmpeg.runs, hasLength(renders));
+        expect(exported(), files);
+        expect(find.text('Upload to YouTube'), findsNothing);
+        expect(find.textContaining('took '), findsOneWidget, reason: 'the result stays');
+      }
+
+      testWidgets('gives the parts, gaps and source it was exported with, whatever is changed afterwards', (t) async {
+        SettingsStore.instance.exportDefaults =
+            ExportSettings(join: JoinMode.gap, joinSeconds: 2, video: VideoMode.original);
+        final pr = clips();
+        await show(t, pr);
+        expect(find.text(copy), findsNothing, reason: 'nothing is finished yet');
+        await export(t, 'Export MP3 + video');
+
+        await t.tap(find.text('Hard cut'));
+        await t.tap(find.text('Masjid reverb'));
+        await t.tap(find.text('Even out the volume'));
+        await t.tap(find.text('Audio only'));
+        await t.pumpAndSettle();
+        expect(find.text('Export MP3'), findsOneWidget);
+        pr
+          ..title = 'Another title'
+          ..sourceUrl = 'https://youtu.be/another'
+          ..duration = 50
+          ..segments.first.label = 'Renamed'
+          ..segments.removeLast();
+
+        await pressCopy(t);
+        expect(clipboard, [
+          'Source: https://youtu.be/BaW_jenozKc\n'
+              '\n'
+              'Chapters:\n'
+              '0:00 An-Nas\n'
+              '1:04 Al-Fatiha\n'
+              '1:36 Part 3\n'
+              '\n'
+              'Stitched with Quran Clipper.\n',
+        ]);
+        expect(find.text(copiedNotice), findsOneWidget);
+      });
+
+      testWidgets('follows crossfades, and the latest export rather than an earlier one', (t) async {
+        SettingsStore.instance.exportDefaults =
+            ExportSettings(join: JoinMode.crossfade, joinSeconds: 1, video: VideoMode.original);
+        await show(t, clips(sourceUrl: null));
+        await export(t, 'Export MP3 + video');
+        await pressCopy(t);
+        expect(clipboard.single, 'Chapters:\n0:00 An-Nas\n1:01 Al-Fatiha\n1:30 Part 3\n\nStitched with Quran Clipper.\n');
+
+        await t.tap(find.text('Hard cut'));
+        await t.pump();
+        await export(t, 'Export MP3 + video');
+        await pressCopy(t);
+        expect(clipboard.last, 'Chapters:\n0:00 An-Nas\n1:02 Al-Fatiha\n1:32 Part 3\n\nStitched with Quran Clipper.\n');
+      });
+
+      testWidgets('invents no chapters when too few are long enough', (t) async {
+        SettingsStore.instance.exportDefaults = ExportSettings(video: VideoMode.original);
+        await show(t, clips(parts: [
+          Segment(id: 'a', start: 100, end: 130, label: 'Al-Fatiha'),
+          Segment(id: 'b', start: 200, end: 204, label: 'Short'),
+          Segment(id: 'c', start: 300, end: 345, label: 'An-Nas'),
+        ]));
+        await export(t, 'Export MP3 + video');
+        await pressCopy(t);
+        expect(clipboard.single, 'Source: https://youtu.be/BaW_jenozKc\n\nStitched with Quran Clipper.\n');
+      });
+
+      testWidgets('credits the reverb on a whole file', (t) async {
+        // Long enough for the echo to ring out after the hour of sound.
+        ffmpeg.onProbe = (_) =>
+            const MediaInfo(duration: 3609, hasAudio: true, hasVideo: true, videoDuration: 3609, videoHeight: 1080);
+        SettingsStore.instance.exportDefaults = ExportSettings(video: VideoMode.original);
+        await show(t, clips()..useWholeFile());
+        await export(t, 'Export MP3 + video');
+        await pressCopy(t);
+        expect(clipboard.single, 'Source: https://youtu.be/BaW_jenozKc\n\nMasjid reverb added with Quran Clipper.\n');
+      });
+
+      testWidgets('credits only the source of an unchanged video', (t) async {
+        await show(t, clips()..useOriginal());
+        await export(t, 'Save unchanged copy');
+        await pressCopy(t);
+        expect(clipboard.single.trim(), 'Source: https://youtu.be/BaW_jenozKc');
+        expect(ffmpeg.runs, isEmpty);
+      });
+
+      testWidgets('says so when an unchanged video has nothing to copy', (t) async {
+        await show(t, clips(sourceUrl: null)..useOriginal());
+        await export(t, 'Save unchanged copy');
+        expect(find.text(copy), findsNothing);
+        expect(find.textContaining('There is no YouTube description to copy'), findsOneWidget);
+        expect(find.text('Upload video to YouTube'), findsOneWidget);
+      });
+
+      testWidgets('is not offered for sound alone', (t) async {
+        SettingsStore.instance.exportDefaults = ExportSettings();
+        await show(t, clips());
+        await export(t, 'Export MP3');
+        expect(find.text(copy), findsNothing);
+        expect(find.textContaining('YouTube description'), findsNothing);
+      });
+
+      testWidgets('is still there after giving up on the upload for want of an account', (t) async {
+        SettingsStore.instance.exportDefaults = ExportSettings();
+        await show(t, clips());
+        await export(t, 'Export and upload to YouTube');
+        expect(find.textContaining('the app needs your own Google API client'), findsOneWidget);
+        await t.tap(find.byTooltip('Close'));
+        await t.pumpAndSettle();
+        await pressCopy(t);
+        expect(clipboard.single, contains('Chapters:\n0:00 An-Nas\n1:02 Al-Fatiha\n1:32 Part 3\n'));
+      });
+
+      testWidgets('a clipboard that fails is reported, and trying again works', (t) async {
+        SettingsStore.instance.exportDefaults = ExportSettings(video: VideoMode.original);
+        await show(t, clips());
+        await export(t, 'Export MP3 + video');
+
+        refuse = PlatformException(code: 'Clipboard error', message: 'Unable to open clipboard');
+        await pressCopy(t);
+        expect(clipboard, isEmpty);
+        expect(find.text('Could not copy the description, please try again: Unable to open clipboard'), findsOneWidget);
+        expect(find.text(copiedNotice), findsNothing);
+
+        // While that is still on screen: what happened now replaces it.
+        refuse = null;
+        await pressCopy(t);
+        expect(clipboard, hasLength(1));
+        expect(find.text(copiedNotice), findsOneWidget);
+        expect(find.textContaining('Could not copy'), findsNothing);
+      });
     });
   });
 }
