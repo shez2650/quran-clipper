@@ -242,6 +242,16 @@ class ExportSettings {
     ..join = saved.join
     ..joinSeconds = saved.joinSeconds;
 
+  /// What "make these my defaults" saves for separate files. How parts are
+  /// joined and the picture aren't shown then, so they stay as they were in
+  /// [saved], whatever has happened to them out of sight.
+  ExportSettings separateDefaultsKeeping(ExportSettings saved) => copy()
+    ..join = saved.join
+    ..joinSeconds = saved.joinSeconds
+    ..video = saved.video
+    ..imagePath = saved.imagePath
+    ..videoHeight = saved.videoHeight;
+
   Map<String, dynamic> toJson() => {
         'format': format.name,
         'bitrateKbps': bitrateKbps,

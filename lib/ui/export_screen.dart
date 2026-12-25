@@ -38,8 +38,9 @@ class _ExportScreenState extends State<ExportScreen> {
   late ExportSettings s = SettingsStore.instance.exportDefaults;
 
   bool _running = false;
-  String _status = '';
-  double _progress = 0;
+  final _progress = ValueNotifier(('', 0.0));
+  // The marking screen is closed to edits while this route is open.
+  final _plans = <bool, List<Track>>{};
   CancelHandle? _cancel;
   final _scroll = ScrollController();
   ExportResult? _result;
@@ -99,6 +100,7 @@ class _ExportScreenState extends State<ExportScreen> {
     _cancel?.cancel();
     _stallTimer?.cancel();
     _scroll.dispose();
+    _progress.dispose();
     super.dispose();
   }
 
@@ -114,7 +116,7 @@ class _ExportScreenState extends State<ExportScreen> {
   /// Exports each part on its own. With [resume], makes only the files that
   /// one didn't get to, with the settings it had.
   Future<void> _runSeparate({SeparateIncomplete? resume}) {
-    final settings = resume == null ? s.copy() : _lastSettings!;
+    final settings = resume?.batch.settings ?? s.copy();
     return _export(settings, (e) => e.runSeparate(project, settings, resume: resume), (r) => setState(() => _tracks = r));
   }
 
@@ -131,12 +133,12 @@ class _ExportScreenState extends State<ExportScreen> {
       _partialAudio = null;
       _tracks = null;
       _someTracks = null;
-      _progress = 0;
+      _progress.value = ('', 0.0);
       _stalled = false;
     });
     _stallTimer?.cancel();
     _stallTimer = Timer(stallHintAfter, () {
-      if (mounted && _running && _progress == 0) setState(() => _stalled = true);
+      if (mounted && _running && _progress.value.$2 == 0) setState(() => _stalled = true);
     });
     // The progress card sits at the top, so bring it into view.
     _scroll.animateTo(0, duration: const Duration(milliseconds: 300), curve: Curves.easeOut);
@@ -145,13 +147,12 @@ class _ExportScreenState extends State<ExportScreen> {
         'Exporting ${project.title}…',
         () => work(Exporter(
           cancel: cancel,
-          onStatus: (v) => mounted ? setState(() => _status = v) : null,
-          onProgress: (v) => mounted
-              ? setState(() {
-                  _progress = v;
-                  if (v > 0) _stalled = false;
-                })
-              : null,
+          onStatus: (v) {
+            if (mounted) _progress.value = (v, _progress.value.$2);
+          },
+          onProgress: (v) {
+            if (mounted) _progress.value = (_progress.value.$1, v);
+          },
         )),
       );
       if (!mounted) return;
@@ -195,7 +196,9 @@ class _ExportScreenState extends State<ExportScreen> {
 
   void _saveDefaults() {
     final store = SettingsStore.instance;
-    store.exportDefaults = _reverbOnly ? s.defaultsKeeping(store.exportDefaults) : s.copy();
+    store.exportDefaults = _separate
+        ? s.separateDefaultsKeeping(store.exportDefaults)
+        : _reverbOnly ? s.defaultsKeeping(store.exportDefaults) : s.copy();
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(_separate
             ? 'Saved as your default settings. Exports still start as one joined file.'
@@ -262,7 +265,7 @@ class _ExportScreenState extends State<ExportScreen> {
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
-    final tracks = _separate ? planTracks(project, s) : const <Track>[];
+    final tracks = _separate ? _plans.putIfAbsent(s.masjidReverb, () => planTracks(project, s)) : const <Track>[];
     final total = _keepOriginal
         ? project.duration
         : _separate
@@ -366,11 +369,14 @@ class _ExportScreenState extends State<ExportScreen> {
                 ),
                 if (s.format.lossy) ...[
                   const SizedBox(height: 12),
-                  Row(
+                  Wrap(
+                    spacing: 16,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       const Text('Quality'),
-                      const SizedBox(width: 16),
                       DropdownButton<int>(
+                        isExpanded: MediaQuery.textScalerOf(context).scale(16) > 18 || MediaQuery.sizeOf(context).width < 400,
+                        itemHeight: null,
                         value: s.bitrateKbps,
                         onChanged: _running ? null : (v) => setState(() => s.bitrateKbps = v!),
                         items: [
@@ -607,7 +613,16 @@ class _ExportScreenState extends State<ExportScreen> {
           value: s.reverbSparkle,
           onChanged: _running ? null : (v) => setState(() => s.reverbSparkle = v),
         ),
-        ReverbPreview(project: project, settings: s, enabled: !_running),
+        ReverbPreview(
+          key: ValueKey(_separate),
+          project: _separate
+              ? Project(id: project.id, title: project.title, audioPath: project.audioPath, duration: project.duration,
+                  segments: project.segments.take(1).toList())
+              : project,
+          settings: _separate ? s.forSeparateFiles() : s,
+          caption: _separate ? 'Previewing part 1 on its own' : null,
+          enabled: !_running,
+        ),
       ];
 
   /// Everything to check before making separate files: their names and order,
@@ -622,18 +637,17 @@ class _ExportScreenState extends State<ExportScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            for (final track in tracks)
-              Padding(
+            _trackRows(tracks.length, (context, i) => Padding(
                 padding: const EdgeInsets.symmetric(vertical: 3),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(child: Text(track.fileName(s.format), style: t.textTheme.bodyMedium)),
+                    Expanded(child: Text(tracks[i].fileName(s.format), style: t.textTheme.bodyMedium)),
                     const SizedBox(width: 12),
-                    Text(formatTime(track.duration, decimals: 0), style: t.textTheme.bodyMedium),
+                    Text(formatTime(tracks[i].duration, decimals: 0), style: t.textTheme.bodyMedium),
                   ],
                 ),
-              ),
+              )),
             const SizedBox(height: 8),
             Text('Every file: ${_perTrackEffects()}.', style: quiet),
             const SizedBox(height: 4),
@@ -652,9 +666,9 @@ class _ExportScreenState extends State<ExportScreen> {
     );
   }
 
-  Widget _trackSet(String folder, List<ExportedTrack> tracks) => TrackSet(
+  Widget _trackSet(SeparateBatch batch, String folder, List<ExportedTrack> tracks) => TrackSet(
         folder: folder,
-        folderName: exportBaseName(project, _lastSettings ?? s),
+        folderName: batch.folderName,
         paths: [for (final t in tracks) t.path],
       );
 
@@ -662,7 +676,7 @@ class _ExportScreenState extends State<ExportScreen> {
   String _perTrackEffects() => [
         s.format.lossy ? '${s.format.label} at ${s.bitrateKbps} kbps' : s.format.label,
         if (s.normalize) 'volume evened out',
-        if (s.fadeEdges) 'faded in and out',
+        if (s.fadeEdges) 'faded in and out on files longer than one second',
         if (s.masjidReverb) 'masjid reverb (${reverbTailSeconds.toStringAsFixed(0)} seconds longer)',
         if (!s.normalize && !s.fadeEdges && !s.masjidReverb) 'no extras',
       ].join(', ');
@@ -674,26 +688,29 @@ class _ExportScreenState extends State<ExportScreen> {
 
   Widget _statusCard(ThemeData t) {
     if (_running) {
-      return Card(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Expanded(child: Text(_status, style: t.textTheme.titleSmall)),
-                  Text('${(_progress * 100).toStringAsFixed(0)}%'),
-                ],
-              ),
-              const SizedBox(height: 10),
-              LinearProgressIndicator(value: _progress, minHeight: 6, borderRadius: BorderRadius.circular(3)),
-              if (_stalled) const StallHint(),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(onPressed: () => _cancel?.cancel(), child: const Text('Cancel')),
-              ),
-            ],
+      return ValueListenableBuilder(
+        valueListenable: _progress,
+        builder: (context, value, _) => Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(child: Text(value.$1, style: t.textTheme.titleSmall)),
+                    Text('${(value.$2 * 100).toStringAsFixed(0)}%'),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                LinearProgressIndicator(value: value.$2, minHeight: 6, borderRadius: BorderRadius.circular(3)),
+                if (_stalled && value.$2 == 0) const StallHint(),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(onPressed: () => _cancel?.cancel(), child: const Text('Cancel')),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -767,7 +784,7 @@ class _ExportScreenState extends State<ExportScreen> {
                 label: Text(left == 1 ? 'Make the missing file' : 'Make the $left missing files'),
               ),
               const SizedBox(height: 8),
-              _trackSet(some.folder, some.tracks),
+              _trackSet(some.batch, some.folder, some.tracks),
             ],
           ),
         ),
@@ -795,7 +812,7 @@ class _ExportScreenState extends State<ExportScreen> {
                 ],
               ),
               const SizedBox(height: 12),
-              _trackSet(r.folder, r.tracks),
+              _trackSet(r.batch, r.folder, r.tracks),
             ],
           ),
         ),
@@ -847,6 +864,14 @@ class _ExportScreenState extends State<ExportScreen> {
   }
 }
 
+Widget _trackRows(int count, IndexedWidgetBuilder build) {
+  if (count <= 8) return Builder(builder: (context) => Column(children: [for (var i = 0; i < count; i++) build(context, i)]));
+  return SizedBox(
+    height: 320,
+    child: ListView.builder(primary: false, itemCount: count, itemBuilder: build),
+  );
+}
+
 /// The finished files of a separate-files export: actions for all of them
 /// together, then each on its own.
 class TrackSet extends StatefulWidget {
@@ -870,7 +895,9 @@ class TrackSet extends StatefulWidget {
 class _TrackSetState extends State<TrackSet> {
   bool _saving = false;
 
-  void _say(ScaffoldMessengerState messenger, String text) => messenger.showSnackBar(SnackBar(content: Text(text)));
+  void _say(ScaffoldMessengerState messenger, String text) {
+    if (mounted && messenger.mounted) messenger.showSnackBar(SnackBar(content: Text(text)));
+  }
 
   Future<void> _openFolder() async {
     final messenger = ScaffoldMessenger.of(context);
@@ -892,6 +919,8 @@ class _TrackSetState extends State<TrackSet> {
       final folder = await StayAwake.during(
           'Saving $count…', () => NativeFileSave().saveAll(widget.paths, folderName: widget.folderName));
       if (folder != null) _say(messenger, 'Saved $count in "$folder"');
+    } on PartlySaved catch (e) {
+      _say(messenger, e.toString());
     } catch (e) {
       _say(messenger, 'Could not save them, so none were: ${e is PlatformException ? e.message ?? e.code : e}');
     } finally {
@@ -929,7 +958,8 @@ class _TrackSetState extends State<TrackSet> {
             ],
           ),
           const SizedBox(height: 8),
-          for (final path in widget.paths) _FileRow(key: ValueKey(path), path: path),
+          _trackRows(widget.paths.length, (context, i) =>
+              _FileRow(key: ValueKey(widget.paths[i]), path: widget.paths[i])),
         ],
       );
 }

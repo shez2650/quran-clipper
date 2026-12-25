@@ -18,6 +18,7 @@ import 'package:quran_clipper/services/exporter.dart';
 import 'package:quran_clipper/services/storage.dart';
 import 'package:quran_clipper/services/tracks.dart';
 import 'package:quran_clipper/ui/export_screen.dart';
+import 'package:quran_clipper/ui/reverb_preview.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Paths extends Fake with MockPlatformInterfaceMixin implements PathProviderPlatform {
@@ -331,6 +332,59 @@ void main() {
       expect(fresh.tracks, hasLength(3));
     });
 
+    test('resume rejects a different timeline, audio settings or recording and retains finished files', () async {
+      final pr = project(threeParts());
+      final cancel = CancelHandle();
+      cancelDuring(2, cancel);
+      final first = await stopped(exporter(cancel: cancel).runSeparate(pr, ExportSettings()));
+      for (final settings in [
+        ExportSettings(format: AudioFormat.wav),
+        ExportSettings(normalize: true),
+        ExportSettings(bitrateKbps: 128),
+        ExportSettings(masjidReverb: true),
+      ]) {
+        final retry = await stopped(exporter().runSeparate(pr, settings, resume: first));
+        expect(retry.cause, isA<BatchChanged>());
+        expect(retry.tracks.single.path, first.tracks.single.path);
+      }
+      pr.segments = pr.segments.reversed.toList();
+      expect((await stopped(exporter().runSeparate(pr, ExportSettings(), resume: first))).cause, isA<BatchChanged>());
+      pr.segments = threeParts();
+      File(audio).writeAsStringSync('different recording');
+      expect((await stopped(exporter().runSeparate(pr, ExportSettings(), resume: first))).cause, isA<BatchChanged>());
+      expect(ffmpeg.runs, hasLength(2));
+    });
+
+    test('a replacement with identical size and timestamp survives and is not reused', () async {
+      final pr = project(threeParts());
+      final cancel = CancelHandle();
+      cancelDuring(3, cancel);
+      final first = await stopped(exporter(cancel: cancel).runSeparate(pr, ExportSettings()));
+      final track = first.tracks.first;
+      final file = File(track.path)..writeAsStringSync('x' * track.size)..setLastModifiedSync(track.modified);
+      final result = await exporter().runSeparate(pr, ExportSettings(), resume: first);
+      expect(result.tracks.first.path, endsWith('01 - Al-Fatiha (2).mp3'));
+      expect(file.readAsStringSync(), 'x' * track.size);
+      expect(result.tracks[1].path, first.tracks[1].path);
+    });
+
+    test('the running batch owns its source, cuts and settings', () async {
+      final pr = project(threeParts());
+      final settings = ExportSettings();
+      final running = exporter().runSeparate(pr, settings);
+      pr.audioPath = 'another.wav';
+      pr.segments.clear();
+      settings.format = AudioFormat.wav;
+      final result = await running;
+      expect(result.tracks, hasLength(3));
+      for (final args in ffmpeg.runs) {
+        expect(args, contains(audio));
+        expect(args.last, endsWith('.mp3'));
+      }
+      result.batch.tracks.first.segment.start = 99;
+      expect(result.batch.tracks.first.segment.start, 1);
+    });
+
     test('trying again and cancelling at once still has the first', () async {
       final cancel = CancelHandle();
       cancelDuring(2, cancel);
@@ -475,6 +529,45 @@ void main() {
         expect(find.text('Choose picture'), findsOneWidget);
       });
 
+      testWidgets('preview uses only part one and defaults keep hidden video and join choices', (t) async {
+        final saved = ExportSettings(video: VideoMode.original, imagePath: 'missing.jpg', videoHeight: 720,
+            join: JoinMode.gap, joinSeconds: 2, masjidReverb: true, fadeEdges: true);
+        SettingsStore.instance.exportDefaults = saved;
+        await show(t, project(threeParts()));
+        final joined = t.state(find.byType(ReverbPreview));
+        await t.tap(find.text('Separate files'));
+        await t.pump();
+        expect(joined.mounted, isFalse);
+        final preview = t.widget<ReverbPreview>(find.byType(ReverbPreview));
+        expect(preview.project.segments.single.id, 'a');
+        expect(preview.settings.join, JoinMode.hardCut);
+        expect(preview.settings.video, VideoMode.none);
+        expect(find.textContaining('faded in and out on files longer than one second'), findsOneWidget);
+        await t.tap(find.text('WAV'));
+        await t.pump();
+        await t.tap(find.text('Make these my defaults'));
+        await t.pump();
+        saved.format = AudioFormat.wav;
+        expect(SettingsStore.instance.exportDefaults.toJson(), saved.toJson());
+      });
+
+      testWidgets('a narrow screen with double text size builds long track names lazily', (t) async {
+        t.view.physicalSize = const Size(360, 3000);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+        final pr = project([for (var i = 0; i < 500; i++)
+          Segment(id: '$i', start: 1, end: 4, label: 'سورة الملك 🕌 English ' * 10)]);
+        await t.pumpWidget(MaterialApp(home: MediaQuery(
+          data: const MediaQueryData(size: Size(360, 3000), textScaler: TextScaler.linear(2)),
+          child: ExportScreen(project: pr),
+        )));
+        await t.tap(find.text('Separate files'));
+        await t.pumpAndSettle();
+        expect(find.textContaining('001 - '), findsOneWidget);
+        expect(find.textContaining('500 - '), findsNothing);
+        expect(t.takeException(), isNull);
+      });
+
       testWidgets('cancelled during the second, the first is there to use, and the rest can be made', (t) async {
         ffmpeg.onRun = (args, cancel) async {
           if (ffmpeg.runs.length != 2) return;
@@ -496,6 +589,14 @@ void main() {
         expect(names(p.join(outDir().path, 'Al-Mulk')), ['01 - Al-Fatiha.mp3']);
         expect(leftovers(), isEmpty);
 
+        await t.tap(find.text('WAV'));
+        await t.pump();
+        final source = File(audio);
+        source.renameSync('$audio.moved');
+        await tapUntil(t, 'Make the 2 missing files', find.textContaining('The export stopped'));
+        expect(find.text('Share all'), findsOneWidget);
+        expect(find.byType(TrackSet), findsOneWidget);
+        File('$audio.moved').renameSync(audio);
         await tapUntil(t, 'Make the 2 missing files', find.textContaining('Done: 3 separate files in "Al-Mulk"'));
         for (final name in ['01 - Al-Fatiha.mp3', '02 - Al-Fatiha.mp3', '03 - Part 3.mp3']) {
           expect(find.descendant(of: find.byType(TrackSet), matching: find.text(name)), findsOneWidget);
@@ -554,6 +655,16 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text('Could not save them, so none were: No space left'), findsOneWidget);
       expect(find.text('Save all to a folder'), findsOneWidget);
+    });
+
+    testWidgets('failed cleanup identifies the actual folder and unfinished copy', (t) async {
+      await show(t);
+      answer = () => throw PlatformException(code: 'partly_saved', message: 'Full',
+          details: {'folder': 'Provider folder', 'files': ['one.mp3']});
+      await t.tap(find.text('Save all to a folder'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('"one.mp3" may have been left in the new folder "Provider folder"'), findsOneWidget);
+      expect(find.textContaining('none were'), findsNothing);
     });
 
     testWidgets('sharing hands every file over together', (t) async {

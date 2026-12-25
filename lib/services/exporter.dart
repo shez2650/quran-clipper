@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../core/models.dart';
@@ -52,17 +53,44 @@ class ExportIncomplete implements Exception {
 
 /// A finished file of a separate-files export.
 class ExportedTrack {
-  const ExportedTrack({required this.number, required this.path, required this.duration});
+  const ExportedTrack({
+    required this.number,
+    required this.path,
+    required this.duration,
+    required this.size,
+    required this.modified,
+    required this.digest,
+  });
 
   /// Which part it is, from 1 (see [Track.number]).
   final int number;
   final String path;
   final double duration;
+
+  /// The file as it was when it was finished.
+  final int size;
+  final DateTime modified;
+  final Digest digest;
+
+  /// Whether the file is still there, and still the one that was made: not
+  /// moved away, edited, or replaced by something else of the same name.
+  Future<bool> get intact async {
+    try {
+      if (await FileSystemEntity.isLink(p.dirname(path))) return false;
+      if (await FileSystemEntity.type(path, followLinks: false) != FileSystemEntityType.file) return false;
+      final now = await FileStat.stat(path);
+      return now.size == size && now.modified == modified && await sha256.bind(File(path).openRead()).single == digest;
+    } on FileSystemException {
+      return false;
+    }
+  }
 }
 
 /// Every part of a project, each in its own file.
 class SeparateResult {
-  SeparateResult({required this.folder, required this.tracks, required this.took});
+  SeparateResult({required this.batch, required this.folder, required this.tracks, required this.took});
+
+  final SeparateBatch batch;
 
   /// Holds these [tracks] and was made for them.
   final String folder;
@@ -73,26 +101,25 @@ class SeparateResult {
 /// A separate-files export that was stopped or failed part-way. The finished
 /// [tracks] are kept, and [Exporter.runSeparate] can carry on from here.
 class SeparateIncomplete implements Exception {
-  SeparateIncomplete({required this.folder, required this.tracks, required this.total, required this.cause});
+  SeparateIncomplete({required this.batch, required this.folder, required this.tracks, required this.cause});
+
+  /// All that should have been made. Only the same batch can be carried on.
+  final SeparateBatch batch;
   final String folder;
 
   /// The finished ones, at least one.
   final List<ExportedTrack> tracks;
 
-  /// How many there should have been.
-  final int total;
   final Object cause;
+
+  /// How many there should have been.
+  int get total => batch.tracks.length;
 
   bool get cancelled => cause is CancelledException;
 
   @override
   String toString() => cancelled ? 'Cancelled' : 'Only ${tracks.length} of $total tracks could be made: $cause';
 }
-
-/// What exports of [project] made with [s] are called, before the extension
-/// or, for separate files, the name of their folder.
-String exportBaseName(Project project, ExportSettings s) =>
-    '${safeFileName(project.title)}${s.masjidReverb ? ' (masjid reverb)' : ''}';
 
 /// Turns a project's marked parts into finished files.
 ///
@@ -282,30 +309,46 @@ class Exporter {
   /// don't apply; everything else is done to each file separately.
   ///
   /// Each file appears under its real name as soon as it's finished. Stopping
-  /// or failing after that throws [SeparateIncomplete] and keeps them. Pass
-  /// that as [resume], with the same project and settings, to make only the
-  /// missing files, in the same folder.
+  /// or failing after that throws [SeparateIncomplete] and keeps them.
+  ///
+  /// Pass that as [resume] to make only the missing files, in the same
+  /// folder. [project] and [settings] have to be what it was started with, or
+  /// it fails with [BatchChanged] as the cause. Finished files that have been
+  /// moved, edited or replaced since are made again next to whatever is there
+  /// now. However it fails, the finished files are never lost sight of: as
+  /// long as there are any, the failure is a [SeparateIncomplete] with them.
   Future<SeparateResult> runSeparate(Project project, ExportSettings settings, {SeparateIncomplete? resume}) async {
     try {
-      return await _runSeparate(project, settings.forSeparateFiles(), resume);
+      return await _runSeparate(Project.fromJson(project.toJson()), settings.copy(), resume);
+    } on SeparateIncomplete {
+      rethrow;
+    } catch (e) {
+      if (resume == null) rethrow;
+      final kept = await _intact(resume.tracks);
+      if (kept.isEmpty) rethrow;
+      throw SeparateIncomplete(batch: resume.batch, folder: resume.folder, tracks: kept, cause: e);
     } finally {
       await _discard(_owned);
     }
   }
 
-  Future<SeparateResult> _runSeparate(Project project, ExportSettings s, SeparateIncomplete? resume) async {
+  static Future<List<ExportedTrack>> _intact(List<ExportedTrack> tracks) async => [
+        for (final t in tracks)
+          if (await t.intact) t,
+      ];
+
+  Future<SeparateResult> _runSeparate(Project project, ExportSettings settings, SeparateIncomplete? resume) async {
     final clock = Stopwatch()..start();
     await _checkParts(project);
-    final tracks = planTracks(project, s);
+    final batch = await SeparateBatch.of(project, settings);
+    resume?.batch.checkSame(batch);
+    final s = batch.settings;
     final outDir = await _outputDir(project);
     final workDir = await ProjectStore.instance.createDir(project.id);
 
-    // Whatever has been moved away or deleted since is made again.
-    final done = [
-      for (final t in resume?.tracks ?? const <ExportedTrack>[])
-        if (await File(t.path).exists()) t,
-    ];
-    final left = tracks.where((t) => !done.any((d) => d.number == t.number)).toList();
+    final done = await _intact(resume?.tracks ?? const []);
+    final finished = done.map((t) => t.number).toSet();
+    final left = batch.tracks.where((t) => !finished.contains(t.number)).toList();
     final total = left.fold(0.0, (sum, t) => sum + t.duration);
     var folder = done.isEmpty ? null : Directory(resume!.folder);
     try {
@@ -317,15 +360,20 @@ class Exporter {
       var before = 0.0;
       for (final t in left) {
         cancel.throwIfCancelled();
-        onStatus('Part ${t.number} of ${tracks.length}${t.label.isEmpty ? '' : ' · ${t.label}'}');
+        onStatus('Part ${t.number} of ${batch.tracks.length}${t.label.isEmpty ? '' : ' · ${t.label}'}');
         // Next to the folder, not in it: the folder only ever holds finished
         // files, and is only made once there is one.
         final staging = _scratch(outDir, 'staging', s.format.extension);
         await _renderAudio(project, [t.segment], s, staging, workDir, total: t.duration, reverb: reverb,
             onProgress: (sec) => onProgress(((before + sec.clamp(0, t.duration)) / total).clamp(0, 1)));
-        folder ??= await _claimFolder(outDir, exportBaseName(project, s));
+        final digest = await sha256.bind(File(staging).openRead().map((chunk) {
+          cancel.throwIfCancelled();
+          return chunk;
+        })).single;
+        folder ??= await _claimFolder(outDir, batch.folderName);
         final path = await _publish(staging, folder, t.baseName, s.format.extension);
-        done.add(ExportedTrack(number: t.number, path: path, duration: t.duration));
+        final made = _published[path]!;
+        done.add(ExportedTrack(number: t.number, path: path, duration: t.duration, size: made.size, modified: made.modified, digest: digest));
         before += t.duration;
         onProgress((before / total).clamp(0, 1));
       }
@@ -337,15 +385,15 @@ class Exporter {
         } catch (_) {}
         rethrow;
       }
-      throw SeparateIncomplete(folder: folder!.path, tracks: _inOrder(done), total: tracks.length, cause: e);
+      throw SeparateIncomplete(batch: batch, folder: folder!.path, tracks: _inOrder(done), cause: e);
     }
     onProgress(1);
     onStatus('Done');
-    return SeparateResult(folder: folder!.path, tracks: _inOrder(done), took: clock.elapsed);
+    return SeparateResult(batch: batch, folder: folder!.path, tracks: _inOrder(done), took: clock.elapsed);
   }
 
   static List<ExportedTrack> _inOrder(List<ExportedTrack> tracks) =>
-      [...tracks]..sort((a, b) => a.number.compareTo(b.number));
+      List.unmodifiable([...tracks]..sort((a, b) => a.number.compareTo(b.number)));
 
   /// Throws, in words for the user, if [project]'s parts can't be rendered.
   Future<void> _checkParts(Project project, {int? fps}) async {

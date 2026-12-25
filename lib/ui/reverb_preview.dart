@@ -28,11 +28,14 @@ typedef PreviewRenderer = Future<String> Function({
 /// by ear without a full export. Switches between "with reverb" and "original"
 /// at the same moment, to compare them.
 class ReverbPreview extends StatefulWidget {
-  const ReverbPreview({super.key, required this.project, required this.settings, required this.enabled, this.render});
+  const ReverbPreview({super.key, required this.project, required this.settings, required this.enabled, this.caption, this.render});
 
   final Project project;
   final ExportSettings settings;
   final bool enabled;
+
+  /// Says what is being previewed, when that isn't the whole export.
+  final String? caption;
 
   /// Makes the preview file. [renderPreview] by default; a stand-in for tests.
   @visibleForTesting
@@ -244,6 +247,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
                   : const Icon(Icons.headphones),
               label: Text(_busy ? 'Making a preview…' : 'Hear a 20-second preview'),
             ),
+            ?_caption(t),
             if (_stalled) const StallHint(),
             if (_error != null) _errorText(t),
           ],
@@ -260,6 +264,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            ?_caption(t),
             Row(
               children: [
                 _busy
@@ -310,6 +315,13 @@ class _ReverbPreviewState extends State<ReverbPreview> {
       ),
     );
   }
+
+  Widget? _caption(ThemeData t) => widget.caption == null
+      ? null
+      : Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Text(widget.caption!, style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+        );
 
   Widget _errorText(ThemeData t) => Padding(
         padding: const EdgeInsets.only(top: 8),
