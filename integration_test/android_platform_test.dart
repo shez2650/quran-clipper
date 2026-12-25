@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:quran_clipper/platform/file_save.dart';
 import 'package:quran_clipper/platform/stay_awake.dart';
 import 'package:quran_clipper/services/storage.dart';
@@ -74,6 +75,23 @@ void main() {
     for (final outside in ['/system/etc/hosts', '/proc/self/status', '/data/local/tmp/x']) {
       await expectLater(NativeFileSave().save(outside),
           throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_request')), reason: outside);
+    }
+    // Nor as one of a set, however fine the others are; and no picker opens
+    // for a set that can't be saved.
+    final dir = await getTemporaryDirectory();
+    final own = File('${dir.path}/qc_own.mp3')..writeAsStringSync('mine');
+    try {
+      for (final (paths, code) in [
+        ([own.path, '/system/etc/hosts'], 'invalid_request'),
+        ([own.path, '${dir.path}/../../../etc/hosts'], 'invalid_request'),
+        ([own.path, '${dir.path}/gone.mp3'], 'missing_file'),
+        (<String>[], 'invalid_request'),
+      ]) {
+        await expectLater(NativeFileSave().saveAll(paths, folderName: 'Test'),
+            throwsA(isA<PlatformException>().having((e) => e.code, 'code', code)), reason: '$paths');
+      }
+    } finally {
+      own.deleteSync();
     }
   });
 

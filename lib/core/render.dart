@@ -429,8 +429,14 @@ String audioGraph(
   }
 
   final post = <String>[];
-  if (s.normalize) post.add('loudnorm=I=-16:TP=-1.5:LRA=11,aresample=$renderSampleRate');
   final total = stitchedDuration(segs, s, fps: fps);
+  if (s.normalize) {
+    post.add('loudnorm=I=-16:TP=-1.5:LRA=11,aresample=$renderSampleRate');
+    // Up to three seconds loudnorm measures it all and lets go of it in one
+    // piece, which past 65,535 samples is more than a FLAC file can start
+    // with. The same samples in smaller pieces are fine.
+    if (s.format == AudioFormat.flac && total < 3.5) post.add('asetnsamples=n=4096:p=0');
+  }
   if (window != null) {
     post.add(window._filters);
   } else if (s.fadeEdges && total > 1) {
