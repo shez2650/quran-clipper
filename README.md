@@ -30,7 +30,7 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
    - **Audio format:** MP3 (default), M4A, Opus, WAV or FLAC.
    - **Between parts:** hard cut (default), fade, crossfade or a silent gap, with an adjustable length.
    - **Extras:** volume levelling, a fade at the start and end, and [masjid reverb](#masjid-reverb).
-   - **Video:** none, a still image or title card, or the original footage.
+   - **Video:** none, a still image or title card, or the original footage. A still image or title card can be landscape 16:9 (854 × 480, 1280 × 720 or 1920 × 1080) or portrait 9:16 (480 × 854, 720 × 1280 or 1080 × 1920); **Preview at phone size** shows the frame before you export. Your own picture is never cropped or stretched: if its shape is different, the space left over is black. Original footage keeps its own shape.
    - **Make these my defaults** saves your choices.
 
 Projects save automatically. On a computer, exports go to `Downloads/Quran Clipper`. On Android, use **Save** or **Share** after exporting: exports stay inside the app until you do, and deleting the project deletes them too.

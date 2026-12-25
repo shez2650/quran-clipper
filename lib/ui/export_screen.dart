@@ -21,6 +21,7 @@ import '../services/storage.dart';
 import 'mark_screen.dart';
 import 'reverb_preview.dart';
 import 'stall_hint.dart';
+import 'still_preview.dart';
 import 'upload_sheet.dart';
 
 class ExportScreen extends StatefulWidget {
@@ -49,6 +50,9 @@ class _ExportScreenState extends State<ExportScreen> {
 
   /// The settings of the last export, for its upload description.
   ExportSettings? _lastSettings;
+
+  /// Goes up with every picture chosen: the same path may be a new picture.
+  int _coverRevision = 0;
   Timer? _stallTimer;
   bool _stalled = false;
 
@@ -174,8 +178,7 @@ class _ExportScreenState extends State<ExportScreen> {
     try {
       if (path == null || Platform.isAndroid) {
         final dir = await ProjectStore.instance.createDir(project.id);
-        // A new name each time, so the picture shown is never an old one
-        // from the image cache.
+        // A new name each time, so the copy in use is never written over.
         final dest = File(p.join(dir.path, 'cover_${newId()}${p.extension(f.name)}'));
         final sink = dest.openWrite();
         try {
@@ -191,14 +194,15 @@ class _ExportScreenState extends State<ExportScreen> {
     }
     if (!mounted) return;
     _forgetCover(s.imagePath, except: path);
-    setState(() => s.imagePath = path);
+    setState(() {
+      s.imagePath = path;
+      _coverRevision++;
+    });
   }
 
-  /// Drops an earlier cover from the image cache and, if this project made a
-  /// copy of it, from the project folder.
+  /// Deletes an earlier cover if it's this project's own copy.
   void _forgetCover(String? old, {String? except}) {
     if (old == null || old == except) return;
-    FileImage(File(old)).evict();
     final name = p.basename(old);
     if (ProjectStore.instance.ownsFile(project, old) && (name.startsWith('cover_') || name.startsWith('cover.'))) {
       File(old).delete().catchError((_) => File(old));
@@ -230,10 +234,14 @@ class _ExportScreenState extends State<ExportScreen> {
         title: Text(_keepOriginal ? 'Keep recording as is' : _reverbOnly ? 'Masjid reverb' : 'Export'),
         actions: [
           if (_reverbOnly || _keepOriginal)
-            TextButton.icon(
-              onPressed: _running ? null : _clipInstead,
-              icon: const Icon(Icons.content_cut),
-              label: const Text('Clip instead'),
+            // The bar can't grow, so its text stops growing where the title's does.
+            MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 1.34,
+              child: TextButton.icon(
+                onPressed: _running ? null : _clipInstead,
+                icon: const Icon(Icons.content_cut),
+                label: const Text('Clip instead'),
+              ),
             ),
         ],
       ),
@@ -299,19 +307,14 @@ class _ExportScreenState extends State<ExportScreen> {
                 ),
                 if (s.format.lossy) ...[
                   const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      const Text('Quality'),
-                      const SizedBox(width: 16),
-                      DropdownButton<int>(
-                        value: s.bitrateKbps,
-                        onChanged: _running ? null : (v) => setState(() => s.bitrateKbps = v!),
-                        items: [
-                          for (final b in bitrateChoices(s.format))
-                            DropdownMenuItem(value: b, child: Text('$b kbps${b == 192 ? ' (recommended)' : ''}')),
-                        ],
-                      ),
-                    ],
+                  _dropdown(
+                    'Quality',
+                    width: 230,
+                    value: s.bitrateKbps,
+                    onChanged: (v) => s.bitrateKbps = v,
+                    choices: {
+                      for (final b in bitrateChoices(s.format)) b: '$b kbps${b == 192 ? ' (recommended)' : ''}',
+                    },
                   ),
                 ],
                 if (!_reverbOnly) ...[
@@ -395,54 +398,17 @@ class _ExportScreenState extends State<ExportScreen> {
                     ],
                   ),
                 ),
-                if (s.video == VideoMode.stillImage)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Row(
-                      children: [
-                        if (s.imagePath != null)
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: Image.file(File(s.imagePath!), width: 96, height: 54, fit: BoxFit.cover),
-                          )
-                        else
-                          Container(
-                            width: 96,
-                            height: 54,
-                            decoration: BoxDecoration(color: const Color(0xFF123C33), borderRadius: BorderRadius.circular(8)),
-                            alignment: Alignment.center,
-                            child: const Text('Title card', style: TextStyle(color: Color(0xFFC9A75A), fontSize: 11)),
-                          ),
-                        const SizedBox(width: 12),
-                        OutlinedButton(onPressed: _running ? null : _pickImage, child: const Text('Choose picture')),
-                        if (s.imagePath != null)
-                          TextButton(
-                            onPressed: _running
-                                ? null
-                                : () => setState(() {
-                                      _forgetCover(s.imagePath);
-                                      s.imagePath = null;
-                                    }),
-                            child: const Text('Use title card'),
-                          ),
-                      ],
-                    ),
-                  ),
+                if (s.video == VideoMode.stillImage) ..._stillControls(t),
                 if (s.video != VideoMode.none)
-                  Row(
-                    children: [
-                      const Text('Resolution'),
-                      const SizedBox(width: 16),
-                      DropdownButton<int>(
-                        value: s.videoHeight,
-                        onChanged: _running ? null : (v) => setState(() => s.videoHeight = v!),
-                        items: const [
-                          DropdownMenuItem(value: 480, child: Text('480p')),
-                          DropdownMenuItem(value: 720, child: Text('720p')),
-                          DropdownMenuItem(value: 1080, child: Text('1080p')),
-                        ],
-                      ),
-                    ],
+                  _dropdown(
+                    'Resolution',
+                    width: s.video == VideoMode.stillImage ? 220 : 100,
+                    value: s.videoHeight,
+                    onChanged: (v) => s.videoHeight = v,
+                    choices: {
+                      for (final r in const [480, 720, 1080])
+                        r: s.video == VideoMode.stillImage ? '${r}p (${stillSizeText(s, resolution: r)})' : '${r}p',
+                    },
                   ),
                 if (_resolutionHint() case final hint?)
                   Text(hint, style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
@@ -481,7 +447,8 @@ class _ExportScreenState extends State<ExportScreen> {
                   Padding(
                     padding: const EdgeInsets.only(top: 6),
                     child: Text(
-                      'YouTube needs a video, so a still-image video is made automatically for the upload.',
+                      'YouTube needs a video, so a ${s.orientation.label.toLowerCase()} still-image video '
+                      '(${stillSizeText(s)}) is made automatically for the upload.',
                       style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
                       textAlign: TextAlign.center,
                     ),
@@ -492,6 +459,100 @@ class _ExportScreenState extends State<ExportScreen> {
         ),
       ),
     );
+  }
+
+  /// A labelled dropdown [width] wide, growing with enlarged text. Where
+  /// there isn't room it moves below its label, and then its text wraps.
+  Widget _dropdown(String label, {
+    required double width,
+    required int value,
+    required void Function(int value) onChanged,
+    required Map<int, String> choices,
+  }) =>
+      Wrap(
+        spacing: 16,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(label),
+          SizedBox(
+            width: width * max(1, MediaQuery.textScalerOf(context).scale(16) / 16),
+            child: DropdownButton<int>(
+              isExpanded: true,
+              itemHeight: null,
+              value: value,
+              onChanged: _running ? null : (v) => setState(() => onChanged(v!)),
+              items: [for (final MapEntry(:key, :value) in choices.entries) DropdownMenuItem(value: key, child: Text(value))],
+            ),
+          ),
+        ],
+      );
+
+  /// The shape and picture of a still-image video, with a small look at the
+  /// frame that opens at phone size.
+  List<Widget> _stillControls(ThemeData t) {
+    final portrait = s.orientation == VideoOrientation.portrait;
+    void preview() => showStillPreview(context, project: project, settings: s.copy());
+    return [
+      SegmentedButton<VideoOrientation>(
+        segments: [
+          for (final o in VideoOrientation.values)
+            ButtonSegment(
+              value: o,
+              icon: Icon(o == VideoOrientation.portrait ? Icons.crop_portrait : Icons.crop_landscape),
+              label: Text('${o.label} ${o.ratio}'),
+            ),
+        ],
+        selected: {s.orientation},
+        onSelectionChanged: _running ? null : (v) => setState(() => s.orientation = v.first),
+      ),
+      const SizedBox(height: 12),
+      Row(
+        children: [
+          Tooltip(
+            message: 'Preview at phone size',
+            child: InkWell(
+              onTap: preview,
+              child: SizedBox(
+                width: portrait ? 90 : 144,
+                height: portrait ? 160 : 81,
+                child: StillFrame(project: project, settings: s, coverRevision: _coverRevision),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                OutlinedButton(onPressed: _running ? null : _pickImage, child: const Text('Choose picture')),
+                if (s.imagePath != null)
+                  TextButton(
+                    onPressed: _running
+                        ? null
+                        : () => setState(() {
+                              _forgetCover(s.imagePath);
+                              s.imagePath = null;
+                            }),
+                    child: const Text('Use title card'),
+                  ),
+                TextButton(onPressed: preview, child: const Text('Preview at phone size')),
+              ],
+            ),
+          ),
+        ],
+      ),
+      if (s.imagePath != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Text(
+            'The whole picture is shown without cropping or stretching. '
+            'If its shape is not ${s.orientation.ratio}, the space left over is black.',
+            style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+          ),
+        ),
+      const SizedBox(height: 8),
+    ];
   }
 
   /// What the chosen resolution will really give with the footage saved.

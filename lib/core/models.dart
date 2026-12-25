@@ -169,6 +169,17 @@ enum VideoMode {
   final String description;
 }
 
+/// The shape of a [VideoMode.stillImage] video. Original footage always keeps
+/// the shape it was filmed in. Exact pixels: `stillFrameSize` in render.dart.
+enum VideoOrientation {
+  landscape('Landscape', '16:9'),
+  portrait('Portrait', '9:16');
+
+  const VideoOrientation(this.label, this.ratio);
+  final String label;
+  final String ratio;
+}
+
 /// How loud the masjid reverb is, as a change to its tuned level.
 enum ReverbAmount {
   light('Light', -4),
@@ -190,6 +201,7 @@ class ExportSettings {
     this.fadeEdges = false,
     this.video = VideoMode.none,
     this.imagePath,
+    this.orientation = VideoOrientation.landscape,
     this.videoHeight = 720,
     this.masjidReverb = false,
     this.reverbAmount = ReverbAmount.normal,
@@ -212,6 +224,12 @@ class ExportSettings {
 
   /// Picture for [VideoMode.stillImage]. A title card is generated when null.
   String? imagePath;
+
+  /// Shape of the picture for [VideoMode.stillImage]. Ignored for footage.
+  VideoOrientation orientation;
+
+  /// The "p" of the resolution: the picture's height, or its width when a
+  /// still image is [VideoOrientation.portrait] (720 is then 720 x 1280).
   int videoHeight;
 
   /// Long, dark, wide reverb with a light clean-up of the voice before it.
@@ -245,6 +263,7 @@ class ExportSettings {
         'fadeEdges': fadeEdges,
         'video': video.name,
         'imagePath': imagePath,
+        'orientation': orientation.name,
         'videoHeight': videoHeight,
         'masjidReverb': masjidReverb,
         'reverbAmount': reverbAmount.name,
@@ -263,6 +282,7 @@ class ExportSettings {
       fadeEdges: j['fadeEdges'] as bool? ?? false,
       video: pick(VideoMode.values, j['video'], VideoMode.none),
       imagePath: j['imagePath'] as String?,
+      orientation: pick(VideoOrientation.values, j['orientation'], VideoOrientation.landscape),
       videoHeight: (j['videoHeight'] as num?)?.toInt() ?? 720,
       masjidReverb: j['masjidReverb'] as bool? ?? false,
       reverbAmount: pick(ReverbAmount.values, j['reverbAmount'], ReverbAmount.normal),

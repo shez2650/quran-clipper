@@ -467,6 +467,28 @@ class Exporter {
     await _discard([...files, list]);
   }
 
+  /// The picture of a still-image video, drawn at its exact size by the code
+  /// the export screen's preview uses: the chosen cover, or a title card.
+  Future<String> _stillFrame(Project project, ExportSettings s, Directory workDir) async {
+    final (:width, :height) = stillFrameSize(s.videoHeight, s.orientation);
+    final cover = s.imagePath;
+    if (cover != null && File(cover).existsSync()) {
+      final output = _scratch(workDir, 'title', 'png');
+      try {
+        await renderCover(image: cover, width: width, height: height, outputPath: output);
+        return output;
+      } catch (_) {
+        // A picture Flutter can't read may still be one ffmpeg can, and it
+        // fits it into the frame the same way. If not, its error is reported.
+        return cover;
+      }
+    }
+    final output = _scratch(workDir, 'title', 'png');
+    await renderTitleCard(title: project.title, subtitle: titleCardSubtitle(project, s),
+        width: width, height: height, outputPath: output);
+    return output;
+  }
+
   Future<ExportResult> _run(Project project, ExportSettings settings) async {
     final clock = Stopwatch()..start();
     final footage = settings.video == VideoMode.original;
@@ -557,15 +579,7 @@ class Exporter {
         final staging = _scratch(outDir, 'staging', 'mp4');
         if (s.video == VideoMode.stillImage) {
           onStatus('Making video…');
-          var image = s.imagePath;
-          if (image == null || !File(image).existsSync()) {
-            image = (await renderTitleCard(
-              title: project.title,
-              subtitle: project.reverbOnly ? _mins(total) : '${segs.length} part${segs.length == 1 ? '' : 's'} · ${_mins(total)}',
-              outputPath: _scratch(workDir, 'title', 'png'),
-            ))
-                .path;
-          }
+          final image = await _stillFrame(project, s, workDir);
           await _ffmpeg(
             buildStillImageArgs(image: image, audio: videoAudio, durationSeconds: total, settings: s,
                 output: staging, copyAudio: copyAudio),
@@ -595,10 +609,5 @@ class Exporter {
     onStatus('Done');
     return ExportResult(audioPath: audioOut, videoPath: videoOut, duration: total, took: clock.elapsed,
         videoHeight: videoHeight, notice: _notices.isEmpty ? null : _notices.join('\n'));
-  }
-
-  static String _mins(double sec) {
-    final m = (sec / 60).round();
-    return m < 1 ? '${sec.round()}s' : '$m min';
   }
 }
