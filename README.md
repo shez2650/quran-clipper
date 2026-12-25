@@ -53,6 +53,8 @@ To put a whole file through the reverb with no cutting, choose **Just add reverb
 
 Uploading uses your own free Google API project, so the app never sees your password.
 
+You can skip this if you publish from YouTube Studio yourself: after exporting a video, press **Copy YouTube description** and paste it there. It has the source link and the chapters of that finished video, and copying works offline without signing in. Chapters are left out when YouTube would ignore them (it needs at least three, each 10 seconds or longer).
+
 1. In [Google Cloud Console](https://console.cloud.google.com/projectcreate), create a project called "Quran Clipper".
 2. Enable the [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com).
 3. Set up the [Google Auth Platform](https://console.cloud.google.com/auth/overview):
