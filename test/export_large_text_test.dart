@@ -171,14 +171,20 @@ void main() {
         testWidgets('still video can be read and changed: $where', (t) async {
           final picture = File(p.join(dir.path, 'cover.png'))..writeAsBytesSync(_tinyPicture);
           await show(t, size, scale, wholeFile: wholeFile, picture: picture.path);
-          await change(t, from: '720p', to: '1080p', choices: ['480p', '720p', '1080p']);
+          await change(
+            t,
+            from: '720p (1280 × 720)',
+            to: '1080p (1920 × 1080)',
+            choices: ['480p (854 × 480)', '720p (1280 × 720)', '1080p (1920 × 1080)'],
+          );
 
           await bring(t, find.text('Use title card'));
           expectReadable(t, find.text('Choose picture'));
           expectReadable(t, find.text('Use title card'));
           await t.tap(find.text('Use title card'));
           await t.pumpAndSettle();
-          expectReadable(t, find.text('Title card'));
+          expect(find.text('Use title card'), findsNothing);
+          expectReadable(t, find.text('Preview at phone size'));
           expectReadable(t, find.text('Choose picture'));
 
           // On to the end, so that nothing below overflows either.
@@ -243,7 +249,7 @@ void main() {
     await bring(t, find.text('Quality'));
     expectSameLine('Quality', '192 kbps (recommended)');
     await bring(t, find.text('Resolution'));
-    expectSameLine('Resolution', '720p');
+    expectSameLine('Resolution', '720p (1280 × 720)');
     await bring(t, find.text('Normal'));
     expectSameLine('Light', 'Strong');
 

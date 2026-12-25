@@ -840,8 +840,25 @@ List<String> buildFootageJoinArgs({
       output,
     ];
 
+/// The exact pixels of a still-image video at [resolution] (480, 720 or
+/// 1080): its short side, with the long side 16:9 to it, rounded to the
+/// nearest even number because H.264 with yuv420p needs even sides.
+///
+/// Landscape: 854x480, 1280x720, 1920x1080. Portrait: 480x854, 720x1280,
+/// 1080x1920.
+({int width, int height}) stillFrameSize(int resolution, VideoOrientation orientation) {
+  final long = (resolution * 16 / 9 / 2).round() * 2;
+  return switch (orientation) {
+    VideoOrientation.landscape => (width: long, height: resolution),
+    VideoOrientation.portrait => (width: resolution, height: long),
+  };
+}
+
 /// Put an already-rendered [audio] file under a still [image]. [copyAudio]
 /// (by default for M4A exports) keeps AAC sound as it is.
+///
+/// The exporter gives an [image] already drawn at [stillFrameSize]. Any other
+/// is fitted whole inside the frame, in its own proportions, on black.
 List<String> buildStillImageArgs({
   required String image,
   required String audio,
@@ -850,15 +867,16 @@ List<String> buildStillImageArgs({
   required String output,
   bool? copyAudio,
 }) {
-  final h = settings.videoHeight;
-  final w = (h * 16 / 9).round() ~/ 2 * 2;
+  final (width: w, height: h) = stillFrameSize(settings.videoHeight, settings.orientation);
   final copy = copyAudio ?? settings.format == AudioFormat.m4a;
   return [
     '-y', '-hide_banner',
     '-loop', '1', '-framerate', '2', '-i', image,
     '-i', audio,
     '-filter_complex',
-    '[0:v]scale=$w:$h:force_original_aspect_ratio=decrease,'
+    // Fitted by hand, to even sides of at least 2: a very long, thin picture
+    // would otherwise be rounded down to no height or width at all.
+    "[0:v]scale=w='max(2,2*round(min($w,$h*iw/ih)/2))':h='max(2,2*round(min($h,$w*ih/iw)/2))',"
         'pad=$w:$h:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[v]',
     '-map', '[v]', '-map', '1:a',
     '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-r', '2',

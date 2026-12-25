@@ -5,7 +5,6 @@ import 'package:path/path.dart' as p;
 
 import '../core/models.dart';
 import '../core/render.dart';
-import '../core/time_format.dart';
 import '../platform/ffmpeg_runner.dart';
 import 'downloader.dart';
 import 'reverb.dart';
@@ -78,7 +77,13 @@ class Exporter {
   final YouTubeDownloader? downloader;
 
   /// Draws the picture of a still-image video that has none of its own.
-  final Future<File> Function({required String title, String? subtitle, required String outputPath}) titleCard;
+  final Future<File> Function({
+    required String title,
+    String? subtitle,
+    required int width,
+    required int height,
+    required String outputPath,
+  }) titleCard;
 
   /// Unique to this export, for its staging and scratch files.
   final String _job = newId();
@@ -482,6 +487,33 @@ class Exporter {
     await _discard([...files, list]);
   }
 
+  /// The picture of a still-image video, drawn at its exact size by the code
+  /// the export screen's preview uses: the chosen cover, or a title card.
+  Future<String> _stillFrame(Project from, ExportSettings s, Directory workDir) async {
+    final (:width, :height) = stillFrameSize(s.videoHeight, s.orientation);
+    final cover = s.imagePath;
+    if (cover != null && File(cover).existsSync()) {
+      final output = _scratch(workDir, 'title', 'png');
+      try {
+        await renderCover(image: cover, width: width, height: height, outputPath: output);
+        return output;
+      } catch (_) {
+        // A picture Flutter can't read may still be one ffmpeg can, and it
+        // fits it into the frame the same way. If not, its error is reported.
+        return cover;
+      }
+    }
+    final output = _scratch(workDir, 'title', 'png');
+    await titleCard(
+      title: from.title,
+      subtitle: titleCardSubtitle(from, s),
+      width: width,
+      height: height,
+      outputPath: output,
+    );
+    return output;
+  }
+
   Future<ExportResult> _run(Project project, Project from, ExportSettings settings) async {
     final clock = Stopwatch()..start();
     final footage = settings.video == VideoMode.original;
@@ -572,17 +604,7 @@ class Exporter {
         final staging = _scratch(outDir, 'staging', 'mp4');
         if (s.video == VideoMode.stillImage) {
           onStatus('Making video…');
-          var image = s.imagePath;
-          if (image == null || !File(image).existsSync()) {
-            // Written as the export screen writes it, so the two agree.
-            final length = formatTime(total, decimals: 0);
-            image = (await titleCard(
-              title: from.title,
-              subtitle: from.reverbOnly ? length : '${segs.length} part${segs.length == 1 ? '' : 's'} · $length',
-              outputPath: _scratch(workDir, 'title', 'png'),
-            ))
-                .path;
-          }
+          final image = await _stillFrame(from, s, workDir);
           await _ffmpeg(
             buildStillImageArgs(image: image, audio: videoAudio, durationSeconds: total, settings: s,
                 output: staging, copyAudio: copyAudio),

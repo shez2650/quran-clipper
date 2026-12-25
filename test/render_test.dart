@@ -26,7 +26,7 @@ Future<void> run(List<String> args) async {
 
 Future<Map<String, dynamic>> probe(String path) async {
   final r = await Process.run(ffprobe, [
-    '-v', 'error', '-show_entries', 'format=duration:stream=codec_type,codec_name,height', '-of', 'json', path,
+    '-v', 'error', '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height,sample_aspect_ratio,pix_fmt', '-of', 'json', path,
   ]);
   return jsonDecode(r.stdout as String) as Map<String, dynamic>;
 }
@@ -328,6 +328,61 @@ void main() {
       // Parts are padded to whole frames, but nothing holds the picture for a tail.
       expect(videoGraph(parts, ExportSettings()), endsWith('[vcat]null[vout]'));
       expect(videoGraph(parts, ExportSettings()), isNot(contains('stop_duration=9')));
+    });
+  });
+
+  group('still image shape', () {
+    test('every resolution has exact, even sides in both shapes', () {
+      final sizes = {
+        for (final o in VideoOrientation.values)
+          for (final r in [480, 720, 1080]) (o, r): stillFrameSize(r, o),
+      };
+      expect(sizes, {
+        (VideoOrientation.landscape, 480): (width: 854, height: 480),
+        (VideoOrientation.landscape, 720): (width: 1280, height: 720),
+        (VideoOrientation.landscape, 1080): (width: 1920, height: 1080),
+        (VideoOrientation.portrait, 480): (width: 480, height: 854),
+        (VideoOrientation.portrait, 720): (width: 720, height: 1280),
+        (VideoOrientation.portrait, 1080): (width: 1080, height: 1920),
+      });
+      for (final f in sizes.values) {
+        expect([f.width.isEven, f.height.isEven], [true, true], reason: 'yuv420p needs even sides');
+      }
+    });
+
+    test('settings saved before there was a choice load as landscape', () {
+      final old = ExportSettings(video: VideoMode.stillImage, imagePath: '/c.png', videoHeight: 1080).toJson()..remove('orientation');
+      final s = ExportSettings.fromJson(old);
+      expect(s.orientation, VideoOrientation.landscape);
+      expect([s.video, s.imagePath, s.videoHeight], [VideoMode.stillImage, '/c.png', 1080]);
+      expect(ExportSettings().orientation, VideoOrientation.landscape);
+      expect(ExportSettings.fromJson({'orientation': 'diagonal'}).orientation, VideoOrientation.landscape);
+      expect(ExportSettings.fromJson({'orientation': null}).orientation, VideoOrientation.landscape);
+    });
+
+    test('the choice survives saving, copying and switching back and forth', () {
+      final s = ExportSettings(video: VideoMode.stillImage, orientation: VideoOrientation.portrait);
+      expect(s.copy().orientation, VideoOrientation.portrait);
+      expect(s.forWholeFile().orientation, VideoOrientation.portrait);
+      expect(s.defaultsKeeping(ExportSettings()).orientation, VideoOrientation.portrait);
+      final saved = jsonEncode(s.toJson());
+      s.orientation = VideoOrientation.landscape;
+      expect(jsonEncode(s.toJson()), isNot(saved));
+      expect(ExportSettings.fromJson(jsonDecode(jsonEncode(s.toJson())) as Map<String, dynamic>).orientation, VideoOrientation.landscape);
+      s.orientation = VideoOrientation.portrait;
+      expect(jsonEncode(s.toJson()), saved);
+    });
+
+    test('original footage is made the same whatever the still image shape', () {
+      List<String> args(VideoOrientation o) => buildOriginalVideoArgs(
+            audioInput: 'a.flac',
+            videoInput: 'v.mp4',
+            segments: segs([[1, 4], [10, 12]]),
+            settings: ExportSettings(video: VideoMode.original, orientation: o),
+            output: 'o.mp4',
+          );
+      expect(args(VideoOrientation.portrait), args(VideoOrientation.landscape));
+      expect(args(VideoOrientation.portrait).join(' '), allOf(contains("scale=-2:'trunc(min(720,ih)/2)*2'"), isNot(contains('1280'))));
     });
   });
 
@@ -870,6 +925,75 @@ void main() {
       final out = '${dir.path}/still.mp4';
       await run(buildStillImageArgs(image: image, audio: audio, durationSeconds: 10, settings: s, output: out));
       expect(durationOf(await probe(out)), closeTo(10, 0.6));
+    });
+
+    for (final (o, resolution, width, height) in const [
+      (VideoOrientation.landscape, 480, 854, 480),
+      (VideoOrientation.landscape, 720, 1280, 720),
+      (VideoOrientation.landscape, 1080, 1920, 1080),
+      (VideoOrientation.portrait, 480, 480, 854),
+      (VideoOrientation.portrait, 720, 720, 1280),
+      (VideoOrientation.portrait, 1080, 1080, 1920),
+    ]) {
+      test('${o.name} still image at $resolution is $width x $height, with sound', () async {
+        final s = ExportSettings(video: VideoMode.stillImage, videoHeight: resolution, orientation: o);
+        final audio = '${dir.path}/shape.mp3';
+        final image = '${dir.path}/shape.png';
+        // Neither shape's proportions, so ffmpeg has to fit it itself.
+        await run(['-y', '-f', 'lavfi', '-i', 'color=c=green:s=800x600', '-frames:v', '1', image]);
+        await run(buildAudioArgs(input: src, segments: parts, settings: s, output: audio));
+        final out = '${dir.path}/shape.mp4';
+        await run(buildStillImageArgs(image: image, audio: audio, durationSeconds: 10, settings: s, output: out));
+        final found = await probe(out);
+        final streams = (found['streams'] as List).cast<Map>();
+        final picture = streams.singleWhere((e) => e['codec_type'] == 'video');
+        expect([picture['width'], picture['height']], [width, height]);
+        expect([picture['codec_name'], picture['pix_fmt'], picture['sample_aspect_ratio']], ['h264', 'yuv420p', '1:1']);
+        expect(streams.where((e) => e['codec_type'] == 'audio'), hasLength(1));
+        expect((await levels(out)).reduce(max), greaterThan(0.01), reason: 'the sound is really there');
+        expect(durationOf(found), closeTo(10, 0.6));
+      });
+    }
+
+    for (final (size, fitted) in const [('3001x1', (720, 2)), ('1x3001', (2, 1280)), ('301x201', (720, 480))]) {
+      test('ffmpeg fits a $size picture into the frame itself', () async {
+        final s = ExportSettings(video: VideoMode.stillImage, orientation: VideoOrientation.portrait);
+        final audio = '${dir.path}/odd.wav';
+        final image = '${dir.path}/odd.png';
+        final out = '${dir.path}/odd.mp4';
+        await run(['-y', '-f', 'lavfi', '-i', 'color=c=white:s=$size,format=rgb24', '-frames:v', '1', image]);
+        await run(['-y', '-f', 'lavfi', '-i', 'sine=duration=2', audio]);
+        await run(buildStillImageArgs(image: image, audio: audio, durationSeconds: 2, settings: s, output: out));
+        final found = await probe(out);
+        final streams = (found['streams'] as List).cast<Map>();
+        final picture = streams.singleWhere((e) => e['codec_type'] == 'video');
+        expect([picture['width'], picture['height']], [720, 1280]);
+        expect([picture['pix_fmt'], picture['sample_aspect_ratio']], ['yuv420p', '1:1']);
+        expect(streams.where((e) => e['codec_type'] == 'audio'), hasLength(1));
+        expect(durationOf(found), closeTo(2, 0.6));
+
+        // The white picture is as big as it should be, centred on black.
+        final r = await Process.run(ffmpeg, ['-v', 'error', '-i', out, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+            stdoutEncoding: null);
+        final gray = r.stdout as List<int>;
+        expect(gray, hasLength(720 * 1280));
+        final lit = [for (var i = 0; i < gray.length; i++) if (gray[i] > 128) i];
+        final left = lit.map((i) => i % 720).reduce(min), right = lit.map((i) => i % 720).reduce(max) + 1;
+        final top = lit.first ~/ 720, bottom = lit.last ~/ 720 + 1;
+        expect((right - left, bottom - top), fitted);
+        // Within the pixel it takes to start on an even row or column.
+        expect((left + right) / 2, closeTo(360, 1));
+        expect((top + bottom) / 2, closeTo(640, 1));
+      });
+    }
+
+    test('footage stays landscape when the still image shape is portrait', () async {
+      final s = ExportSettings(video: VideoMode.original, videoHeight: 240, orientation: VideoOrientation.portrait);
+      final out = '${dir.path}/footage_shape.mp4';
+      await exportFootage(src, parts, s, out);
+      final picture = ((await probe(out))['streams'] as List).cast<Map>().singleWhere((e) => e['codec_type'] == 'video');
+      expect(picture['height'], 240);
+      expect(picture['width'] as int, greaterThan(240));
     });
 
     group('reverb', () {
