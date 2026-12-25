@@ -4,9 +4,12 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show AppExitResponse;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit/media_kit.dart' show Playable, Player, PlayerStream;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:quran_clipper/core/models.dart';
@@ -36,6 +39,52 @@ class _Saves {
   }
 
   Project reopen() => Project.fromJson(jsonDecode(onDisk!) as Map<String, dynamic>);
+}
+
+/// Does what it is told at once, and reports only what the test sends.
+class _Player extends Fake implements Player {
+  final playing = StreamController<bool>.broadcast(sync: true);
+  final position = StreamController<Duration>.broadcast(sync: true);
+  final seeks = <double>[];
+  int plays = 0, pauses = 0;
+
+  void at(double seconds) => position.add(Duration(microseconds: (seconds * 1e6).round()));
+
+  @override
+  late final PlayerStream stream = _Streams(this);
+  @override
+  Future<void> open(Playable playable, {bool play = true}) async {}
+  @override
+  Future<void> seek(Duration duration) async => seeks.add(duration.inMicroseconds / 1e6);
+  @override
+  Future<void> play() async {
+    plays++;
+    playing.add(true);
+  }
+
+  @override
+  Future<void> pause() async {
+    pauses++;
+    playing.add(false);
+  }
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _Streams extends Fake implements PlayerStream {
+  _Streams(this.player);
+  final _Player player;
+  @override
+  Stream<bool> get playing => player.playing.stream;
+  @override
+  Stream<Duration> get position => player.position.stream;
+  @override
+  Stream<Duration> get duration => const Stream.empty();
+  @override
+  Stream<bool> get completed => const Stream.empty();
+  @override
+  Stream<String> get error => const Stream.empty();
 }
 
 void main() {
@@ -132,15 +181,30 @@ void main() {
     await t.pump(const Duration(seconds: 5));
   });
 
-  testWidgets('a narrow phone fits the transport controls', (t) async {
-    t.view.physicalSize = const Size(320, 700);
+  testWidgets('a narrow phone keeps every skip', (t) async {
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
-    await t.pumpWidget(MaterialApp(home: MarkScreen(project: project([]), playback: false, waveform: wave)));
-    await t.pump();
-    expect(t.takeException(), isNull);
-    expect(find.byTooltip('Back 5s'), findsNothing);
-    expect(find.byTooltip('Back 1s'), findsOneWidget);
+    for (final width in [320.0, 280.0]) {
+      t.view.physicalSize = Size(width, 700);
+      await t.pumpWidget(MaterialApp(
+          home: MarkScreen(key: ValueKey(width), project: project([]), playback: false, waveform: wave)));
+      await t.pump();
+      expect(t.takeException(), isNull);
+      for (final (button, time) in [
+        ('Forward 5s', '0:05.0'),
+        ('Forward 1s', '0:06.0'),
+        ('Back 5s', '0:01.0'),
+        ('Back 1s', '0:00.0'),
+      ]) {
+        final target = find.byTooltip(button);
+        final size = t.getSize(find.ancestor(of: target, matching: find.byType(IconButton)));
+        expect(size.shortestSide, greaterThanOrEqualTo(kMinInteractiveDimension), reason: button);
+        await t.tap(target);
+        await t.pump();
+        expect(find.text('$time / 2:00'), findsOneWidget, reason: button);
+      }
+      expect(find.byTooltip('More').hitTestable(), findsOneWidget);
+    }
   });
 
   testWidgets('the waveform asks to keep the old state once, before the first change of a drag', (t) async {
@@ -171,6 +235,507 @@ void main() {
     expect(events.first, 'start 10.0', reason: 'before anything moved');
     expect(events.where((e) => e.startsWith('start')), hasLength(1));
     expect(events.last, 'end');
+  });
+
+  group('short and rotated screens', () {
+    const portrait = Size(390, 844), landscape = Size(844, 390);
+    late _Player player;
+
+    /// With a video, and a player that does what it's told.
+    Future<void> open(
+      WidgetTester t,
+      Project pr, {
+      Size size = landscape,
+      double textScale = 1,
+      TextDirection direction = TextDirection.ltr,
+      bool video = true,
+      bool loading = false,
+      double sideInsets = 0,
+      Future<void> Function(Project)? save,
+    }) async {
+      player = _Player();
+      File(pr.audioPath).writeAsStringSync('');
+      t.view.physicalSize = size;
+      t.view.devicePixelRatio = 1;
+      final insets = FakeViewPadding(left: sideInsets, right: sideInsets);
+      t.view.padding = insets;
+      t.view.viewPadding = insets;
+      t.platformDispatcher.textScaleFactorTestValue = textScale;
+      addTearDown(t.view.reset);
+      addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+      await t.pumpWidget(MaterialApp(
+        builder: (context, child) => Directionality(textDirection: direction, child: child!),
+        home: MarkScreen(
+          project: pr,
+          player: player,
+          video: video ? const ColoredBox(key: Key('video'), color: Colors.black) : null,
+          // Files are never read in a test's own time, so this keeps loading.
+          waveform: loading ? null : wave,
+          save: save ?? (_) async {},
+        ),
+      ));
+      await t.pump();
+      await t.pump();
+    }
+
+    /// Lets the pending mark slide in or out. Playing never settles.
+    Future<void> settle(WidgetTester t) async {
+      for (var i = 0; i < 5; i++) {
+        await t.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    Future<void> rotate(WidgetTester t, Size size) async {
+      t.view.physicalSize = size;
+      await settle(t);
+      expect(t.takeException(), isNull);
+    }
+
+    WaveformView waveform(WidgetTester t) => t.widget(find.byType(WaveformView));
+    ScrollPosition list(WidgetTester t) => t
+        .state<ScrollableState>(
+            find.descendant(of: find.byType(ReorderableListView), matching: find.byType(Scrollable)).first)
+        .position;
+
+    /// The part at the top of the list, how much of its card is above the top
+    /// edge, and how tall the card is.
+    ({String id, double above, double height}) topPart(WidgetTester t, Project pr) {
+      final top = t.getRect(find.byType(ReorderableListView)).top;
+      for (final s in pr.segments) {
+        final card = find.byKey(ValueKey(s.id));
+        if (card.evaluate().isEmpty) continue;
+        final rect = t.getRect(card);
+        if (rect.bottom > top + 0.01) return (id: s.id, above: (top - rect.top) / rect.height, height: rect.height);
+      }
+      throw StateError('No part in view');
+    }
+
+    /// Checks the place in the list is [before], whatever the cards' height.
+    void expectPlace(WidgetTester t, Project pr, ({String id, double above, double height}) before) {
+      final now = topPart(t, pr);
+      expect(now.id, before.id);
+      expect(now.above, closeTo(before.above, 0.02));
+    }
+
+    List<Segment> many(int n) => [for (var i = 0; i < n; i++) Segment(id: '$i', start: i * 8.0, end: i * 8.0 + 5)];
+
+    for (final size in [landscape, const Size(960, 400), const Size(900, 380), const Size(640, 360)]) {
+      testWidgets('a part can be marked, edited, previewed and exported at ${size.width} × ${size.height}', (t) async {
+        final pr = project([Segment(id: 'a', start: 30, end: 40)]);
+        await open(t, pr, size: size);
+        expect(t.takeException(), isNull);
+        expect(find.byKey(const Key('video')).hitTestable(), findsOneWidget);
+
+        await t.tap(find.byTooltip('Forward 5s'));
+        await t.tap(find.text('Mark start'));
+        await settle(t);
+        expect(t.takeException(), isNull);
+        expect(find.textContaining('Started at 0:05.0').hitTestable(), findsOneWidget);
+        // Everything stays in reach while the part is unfinished.
+        for (final f in [
+          find.byKey(const Key('video')),
+          find.byType(WaveformView),
+          find.byTooltip('Play (Space)'),
+          find.byTooltip('Back 5s'),
+          find.byTooltip('Preview all').evaluate().isEmpty ? find.text('Preview all') : find.byTooltip('Preview all'),
+          find.text('Export'),
+          find.text('Part 1'),
+        ]) {
+          expect(f.hitTestable(), findsOneWidget, reason: '$f');
+        }
+        expect(t.getSize(find.byType(WaveformView)).height, greaterThanOrEqualTo(90));
+        await t.tap(find.byTooltip('Forward 5s'));
+        await t.tap(find.text('Mark end'));
+        await settle(t);
+        expect((pr.segments.first.start, pr.segments.first.end), (5, 10));
+        expect(waveform(t).selectedId, pr.segments.first.id);
+
+        // Typing both times, above the phone's keyboard.
+        for (final (edge, typed) in [('start', '0:06.5'), ('end', '12')]) {
+          final time = find.bySemanticsLabel(RegExp('Part 1 $edge time'));
+          await t.ensureVisible(time);
+          await t.pump();
+          await t.tap(time);
+          t.view.viewInsets = const FakeViewPadding(bottom: 190);
+          await settle(t);
+          expect(t.takeException(), isNull);
+          await t.enterText(find.byType(TextField), typed);
+          await t.pump();
+          expect(find.byType(TextField).hitTestable(), findsOneWidget);
+          await t.tap(find.text('Set'));
+          t.view.viewInsets = FakeViewPadding.zero;
+          await settle(t);
+          expect(t.takeException(), isNull);
+        }
+        expect((pr.segments.first.start, pr.segments.first.end), (6.5, 12));
+
+        // Both parts are played, one after the other.
+        player.seeks.clear();
+        final previewAll = find.byIcon(Icons.playlist_play);
+        await t.tap(previewAll);
+        await t.pump();
+        expect(player.seeks, [6.5]);
+        expect(find.byTooltip('Pause (Space)').hitTestable(), findsOneWidget);
+        player.at(6.5);
+        player.at(12);
+        await t.pump();
+        expect(player.seeks, [6.5, 30]);
+        expect(waveform(t).selectedId, 'a');
+        player.at(30);
+        player.at(40);
+        await t.pump();
+        expect(find.byTooltip('Play (Space)').hitTestable(), findsOneWidget);
+
+        await t.tap(find.text('Export'));
+        await settle(t);
+        expect(find.byType(ExportScreen), findsOneWidget);
+      });
+    }
+
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('rotating while editing changes nothing but the layout, with text at $scale×', (t) async {
+        final pr = project(many(12));
+        await open(t, pr, size: portrait, textScale: scale);
+        list(t).jumpTo(700);
+        await t.pump();
+        final selected = find.text('Part ${int.parse(topPart(t, pr).id) + 1}');
+        await t.ensureVisible(selected);
+        await t.pump();
+        await t.tap(selected);
+        await t.tap(find.text('Mark start'));
+        await settle(t);
+        await t.tap(find.byTooltip('Play (Space)'));
+        await t.pump();
+        final selectedId = waveform(t).selectedId;
+        expect(selectedId, isNotNull);
+        final started = waveform(t).pendingStart!;
+        // Reported by the player, so the playhead is known to have moved on.
+        player.at(started);
+        player.at(started + 4);
+        expect(list(t).pixels, greaterThan(400));
+        final place = topPart(t, pr);
+        final zoom = t.state<WaveformViewState>(find.byType(WaveformView))..zoom(0.5);
+        final (viewStart, viewSeconds) = (zoom.viewStart, zoom.viewSeconds);
+        final (seeks, plays, pauses) = (player.seeks.length, player.plays, player.pauses);
+
+        for (final size in [landscape, portrait]) {
+          await rotate(t, size);
+          expect(waveform(t).selectedId, selectedId);
+          expect(waveform(t).pendingStart, started);
+          expect(find.textContaining('Started at'), findsOneWidget);
+          expect(find.byTooltip('Pause (Space)').hitTestable(), findsOneWidget, reason: 'still playing');
+          expect(waveform(t).position.value, inInclusiveRange(started + 4, started + 10));
+          expect((player.seeks.length, player.plays, player.pauses), (seeks, plays, pauses));
+          final view = t.state<WaveformViewState>(find.byType(WaveformView));
+          expect((view.viewStart, view.viewSeconds), (viewStart, viewSeconds));
+          expectPlace(t, pr, place);
+        }
+      });
+    }
+
+    for (final (name, scale, sizes) in [
+      // Start and End are next to each other in the wider cards.
+      ('widening', 1.0, [const Size(620, 1000), const Size(860, 1000), const Size(620, 1000)]),
+      ('narrowing', 1.0, [const Size(860, 1000), const Size(620, 1000), const Size(860, 1000)]),
+      // The buttons take more lines in the narrower pane.
+      ('rotating into narrower panes', 1.5, [const Size(480, 800), const Size(640, 360), const Size(480, 800)]),
+      ('rotating a small tablet', 2.0, [const Size(600, 960), const Size(960, 600), const Size(600, 960)]),
+    ]) {
+      testWidgets('$name keeps the place in the list though the cards change height', (t) async {
+        final pr = project(many(14));
+        await open(t, pr, size: sizes.first, textScale: scale, video: false);
+        for (final part in ['4', '9']) {
+          await t.scrollUntilVisible(find.byKey(ValueKey(part)), 100,
+              scrollable: find
+                  .descendant(of: find.byType(ReorderableListView), matching: find.byType(Scrollable))
+                  .first);
+          await t.pump();
+          final place = topPart(t, pr);
+          expect(place.id, isNot('0'));
+          for (final size in sizes.skip(1)) {
+            final height = topPart(t, pr).height;
+            await rotate(t, size);
+            expect(topPart(t, pr).height, isNot(closeTo(height, 10)), reason: 'the cards change height');
+            expectPlace(t, pr, place);
+          }
+        }
+      });
+    }
+
+    testWidgets('the end of the list is still the place after a taller screen cannot scroll that far', (t) async {
+      final pr = project(many(5));
+      await open(t, pr, video: false);
+      list(t).jumpTo(list(t).maxScrollExtent);
+      await t.pump();
+      list(t).jumpTo(list(t).maxScrollExtent);
+      await t.pump();
+      final place = topPart(t, pr);
+      await rotate(t, const Size(390, 1200));
+      expect(topPart(t, pr).id, isNot(place.id));
+      await rotate(t, landscape);
+      expectPlace(t, pr, place);
+    });
+
+    testWidgets('side insets never leave too little room for the controls', (t) async {
+      final pr = project(many(2));
+      await open(t, pr, size: const Size(568, 320), sideInsets: 24);
+      await t.tap(find.text('Mark start'));
+      await settle(t);
+      expect(t.takeException(), isNull);
+      for (final control in ['Back 5s', 'Back 1s', 'Play (Space)', 'Forward 1s', 'Forward 5s', 'More', 'Preview all']) {
+        expect(find.byTooltip(control).hitTestable(), findsOneWidget, reason: control);
+      }
+      expect(t.getTopLeft(find.byTooltip('Back 5s')).dy, t.getTopLeft(find.byTooltip('Forward 5s')).dy);
+      expect(find.text('Part 1').hitTestable(), findsOneWidget);
+      // Every width around where the layout changes, and well below it.
+      for (var width = 280.0; width <= 960; width += 10) {
+        for (final height in [320.0, 560.0, 700.0]) {
+          t.view.physicalSize = Size(width, height);
+          await t.pump();
+          expect(t.takeException(), isNull, reason: '$width × $height');
+          await t.ensureVisible(find.byTooltip('Forward 5s'));
+          await t.pump();
+          expect(find.byTooltip('Forward 5s').hitTestable(), findsOneWidget, reason: '$width × $height');
+        }
+      }
+    });
+
+    for (final size in [const Size(568, 320), const Size(640, 360), landscape, portrait, const Size(320, 568)]) {
+      for (final scale in [1.0, 2.0]) {
+        testWidgets('the waveform loads beside a video with text at $scale× on ${size.width} × ${size.height}', (t) async {
+          final semantics = t.ensureSemantics();
+          await open(t, project(many(2)), size: size, textScale: scale, loading: true);
+          await t.tap(find.text('Mark start'));
+          await settle(t);
+          expect(t.takeException(), isNull);
+          expect(find.byKey(const Key('video')), findsOneWidget);
+          await t.ensureVisible(find.byType(CircularProgressIndicator));
+          await t.pump();
+          expect(find.byType(CircularProgressIndicator).hitTestable(), findsOneWidget);
+          expect(find.bySemanticsLabel('Drawing waveform…'), findsOneWidget);
+          semantics.dispose();
+        });
+      }
+    }
+
+    for (final (size, scale) in [
+      (const Size(320, 568), 1.0),
+      (const Size(360, 640), 2.0),
+      (const Size(568, 320), 1.0),
+      (const Size(568, 320), 2.0),
+      (landscape, 2.0),
+    ]) {
+      testWidgets('a failed save shows above a scrolled editor with text at $scale× on ${size.width} × ${size.height}',
+          (t) async {
+        final saves = _Saves();
+        final pr = project(many(3));
+        await open(t, pr, size: size, textScale: scale, save: saves.call);
+        await t.tap(find.text('Mark start'));
+        await settle(t);
+        final nudge = find.byTooltip('Part 1 end, +1 s');
+        await t.ensureVisible(nudge);
+        await t.pump();
+        await t.tap(nudge);
+        await t.pump();
+        // Down to the waveform, away from the video, as far as it goes.
+        final editor = Scrollable.of(t.element(find.byType(WaveformView))).position;
+        editor.jumpTo(editor.maxScrollExtent);
+        await t.pump(const Duration(milliseconds: 700));
+        saves.asked.single.done.completeError(const FileSystemException('Cannot write', '/x'));
+        await settle(t);
+        expect(t.takeException(), isNull);
+        expect(find.text('Your latest edits are not saved').hitTestable(), findsOneWidget);
+        expect(find.text('Retry').hitTestable(), findsOneWidget);
+        expect(find.byType(ReorderableListView).hitTestable(), findsOneWidget);
+        editor.jumpTo(editor.maxScrollExtent);
+        await t.pump();
+        expect(find.text('Retry').hitTestable(), findsOneWidget);
+
+        // Retry saves the latest edits, including any made since.
+        await t.ensureVisible(nudge);
+        await t.pump();
+        await t.tap(nudge);
+        await t.pump();
+        await t.tap(find.text('Retry'));
+        saves.asked.last.done.complete();
+        await settle(t);
+        expect(find.text('Retry'), findsNothing);
+        expect(saves.reopen().segments.first.end, 7);
+        await t.pump(const Duration(seconds: 1));
+        expect(saves.asked, hasLength(2));
+      });
+    }
+
+    testWidgets('a time being typed survives rotating', (t) async {
+      final pr = project(many(2));
+      await open(t, pr, size: portrait);
+      await t.tap(find.bySemanticsLabel(RegExp('Part 1 end time')));
+      await settle(t);
+      await t.enterText(find.byType(TextField), '6.25');
+      await rotate(t, landscape);
+      expect(find.text('6.25'), findsOneWidget);
+      await t.tap(find.text('Set'));
+      await settle(t);
+      expect(pr.segments.first.end, 6.25);
+    });
+
+    for (final size in [landscape, portrait, const Size(360, 640), const Size(568, 320), const Size(400, 400)]) {
+      for (final scale in [1.5, 2.0]) {
+        testWidgets('every part can be reached with text at $scale× on ${size.width} × ${size.height}', (t) async {
+          final pr = project(many(4));
+          await open(t, pr, size: size, textScale: scale);
+          await t.tap(find.text('Mark start').hitTestable());
+          await settle(t);
+          expect(t.takeException(), isNull);
+          expect(MediaQuery.textScalerOf(t.element(find.text('Parts'))).scale(10), 10 * scale);
+          expect(find.byIcon(Icons.playlist_play).hitTestable(), findsOneWidget);
+          expect(find.byIcon(Icons.ios_share).hitTestable(), findsOneWidget);
+          for (final control in ['Play (Space)', 'Back 5s', 'More']) {
+            await t.ensureVisible(find.byTooltip(control));
+            await t.pump();
+            expect(find.byTooltip(control).hitTestable(), findsOneWidget, reason: control);
+          }
+          final last = find.byTooltip('Part 4 end, +1 s');
+          await t.scrollUntilVisible(last, 100,
+              scrollable: find
+                  .descendant(of: find.byType(ReorderableListView), matching: find.byType(Scrollable))
+                  .first);
+          await t.pump();
+          expect(t.takeException(), isNull);
+          await t.tap(last);
+          await settle(t);
+          expect(pr.segments.last.end, 30);
+        });
+      }
+    }
+
+    testWidgets('edge buttons are big enough to tap and say what they move', (t) async {
+      final semantics = t.ensureSemantics();
+      final pr = project([
+        Segment(id: 'a', start: 10, end: 20),
+        Segment(id: 'b', start: 30, end: 40, label: 'Al-Mulk'),
+      ]);
+      for (final size in [const Size(320, 1000), landscape]) {
+        await open(t, pr, size: size);
+        list(t).jumpTo(0);
+        await t.pump();
+        final time = find.ancestor(of: find.text('0:10.00'), matching: find.byType(TextButton));
+        expect(t.getSemantics(time), isSemantics(label: 'Part 1 start time, 0:10.00', isButton: true, hasTapAction: true));
+        expect(t.getSize(time).shortestSide, greaterThanOrEqualTo(kMinInteractiveDimension));
+        for (final part in ['Part 1', 'Part 2 (Al-Mulk)']) {
+          for (final edge in ['start', 'end']) {
+            for (final (step, by) in [('-1 s', -1.0), ('-0.1 s', -0.1), ('+0.1 s', 0.1), ('+1 s', 1.0)]) {
+              final name = '$part $edge, $step';
+              final button = find.bySemanticsLabel(name);
+              await t.ensureVisible(find.byTooltip(name));
+              await t.pump();
+              expect(button, findsOneWidget, reason: name);
+              expect(
+                t.getSemantics(button),
+                matchesSemantics(
+                  label: name,
+                  isButton: true,
+                  isEnabled: true,
+                  hasEnabledState: true,
+                  isFocusable: true,
+                  hasTapAction: true,
+                  hasFocusAction: true,
+                  hasLongPressAction: by.abs() < 1,
+                ),
+              );
+              final target = t.getSize(find.byTooltip(name));
+              expect(target.width, greaterThanOrEqualTo(kMinInteractiveDimension), reason: name);
+              expect(target.height, greaterThanOrEqualTo(kMinInteractiveDimension), reason: name);
+
+              final s = pr.segments[part == 'Part 1' ? 0 : 1];
+              final before = edge == 'start' ? s.start : s.end;
+              // The corner, not just the middle, of the target.
+              await t.tapAt(t.getTopLeft(find.byTooltip(name)) + const Offset(2, 2));
+              await t.pump();
+              expect((edge == 'start' ? s.start : s.end) - before, closeTo(by, 1e-9), reason: name);
+            }
+          }
+        }
+        await t.pump(const Duration(seconds: 1)); // Let the autosave run.
+      }
+      semantics.dispose();
+    });
+
+    testWidgets('holding a 0.1 s button still moves by a second', (t) async {
+      final pr = project([Segment(id: 'a', start: 10, end: 20)]);
+      await open(t, pr);
+      await t.longPress(find.byTooltip('Part 1 start, +0.1 s'));
+      await settle(t);
+      expect(pr.segments.first.start, closeTo(11, 1e-9));
+    });
+
+    for (final size in [landscape, portrait, const Size(320, 700)]) {
+      testWidgets('over an hour in a right-to-left layout at ${size.width} × ${size.height}', (t) async {
+        final pr = Project(
+          id: 'long',
+          title: 'Long',
+          audioPath: '${dir.path}/none.m4a',
+          duration: 3912,
+          segments: [Segment(id: 'a', start: 3605.5, end: 3725.25)],
+        );
+        await open(t, pr, size: size, direction: TextDirection.rtl, video: false);
+        expect(t.takeException(), isNull);
+        await t.tap(find.text('Part 1'));
+        await t.pump();
+
+        void legible(String text) {
+          final f = find.text(text);
+          expect(f.hitTestable(), findsOneWidget, reason: text);
+          final p = t.renderObject<RenderParagraph>(find.descendant(of: f, matching: find.byType(RichText)));
+          expect(p.didExceedMaxLines, isFalse, reason: text);
+          expect(p.size.width, greaterThanOrEqualTo(p.getMaxIntrinsicWidth(double.infinity) - 0.01), reason: text);
+          final lefts = [
+            for (var i = 0; i < text.length; i++)
+              p.getBoxesForSelection(TextSelection(baseOffset: i, extentOffset: i + 1)).single.left,
+          ];
+          expect(lefts, [...lefts]..sort(), reason: '$text reads left to right');
+        }
+
+        legible('1:00:05.5 / 1:05:12');
+        legible('1:00:05.50');
+        legible('1:02:05.25');
+
+        // Later is still to the right on the waveform and the strip under it.
+        final view = t.getRect(find.byType(WaveformView));
+        final state = t.state<WaveformViewState>(find.byType(WaveformView));
+        for (final x in [0.25, 0.75]) {
+          await t.tapAt(Offset(view.left + view.width * x, view.top + (view.height - 28) / 2));
+          await t.pump();
+          expect(waveform(t).position.value, closeTo(state.viewStart + state.viewSeconds * x, 0.5));
+        }
+        await t.tapAt(Offset(view.left + view.width * 0.25, view.bottom - 11));
+        await t.pump();
+        expect(state.viewStart, closeTo(3912 * 0.25 - state.viewSeconds * 0.2, 5));
+
+        // So are the later skips and steps.
+        for (final row in [
+          ['Back 5s', 'Back 1s', 'Play (Space)', 'Forward 1s', 'Forward 5s'],
+          [for (final step in ['-1', '-0.1', '+0.1', '+1']) 'Part 1 start, $step s'],
+        ]) {
+          final lefts = [for (final tip in row) t.getTopLeft(find.byTooltip(tip)).dx];
+          expect(lefts, [...lefts]..sort());
+        }
+      });
+    }
+
+    testWidgets('the wheel over the waveform scrolls it, not the cramped editor around it', (t) async {
+      await open(t, project(many(2)), size: const Size(568, 320), textScale: 2);
+      await t.tap(find.text('Mark start'));
+      await settle(t);
+      final editor = Scrollable.of(t.element(find.byType(WaveformView)));
+      expect(editor.position.maxScrollExtent, greaterThan(0));
+      final state = t.state<WaveformViewState>(find.byType(WaveformView));
+      final mouse = TestPointer(1, PointerDeviceKind.mouse)..hover(t.getCenter(find.byType(WaveformView).hitTestable()));
+      await t.sendEventToBinding(mouse.scroll(const Offset(0, 40)));
+      await t.pump();
+      expect(state.viewStart, greaterThan(0));
+      expect(editor.position.pixels, 0);
+    });
   });
 
   group('saving', () {
