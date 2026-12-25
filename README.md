@@ -23,9 +23,9 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
    - YouTube can refuse private, unavailable, restricted or bot-blocked videos. The app shows the reason; try later or open a local file. The macOS app and Android APK include their YouTube download runtimes; no separate yt-dlp installation is needed. See [platform dependencies](docs/macos-android-downloader.md).
 2. **Mark the recitations.** Play until a recitation begins, press **Mark start**, then press **Mark end** when it stops. Repeat for each recitation.
    - Drag a part's edges on the waveform, nudge them with **− / +** (hold for 1 second steps), or tap a time to type it.
-   - Reorder parts by dragging the handle. Rename them from the ⋮ menu.
+   - Reorder parts by dragging the handle, or with **Move up** and **Move down** in the ⋮ menu. Rename them there too.
    - **Preview all** plays the parts back to back.
-   - On a computer: `Space` play/pause, `I`/`O` mark start/end, `←`/`→` seek, `,`/`.` fine seek, `+`/`−` zoom, `P` preview, `Ctrl/⌘ Z` undo.
+   - On a computer: `Space` play/pause, `I`/`O` mark start/end, `←`/`→` seek, `,`/`.` fine seek, `+`/`−` zoom, `P` preview, `Alt ↑`/`Alt ↓` move the selected part, `Ctrl/⌘ Z` undo.
 3. **Export.** Choose:
    - **Audio format:** MP3 (default), M4A, Opus, WAV or FLAC.
    - **Between parts:** hard cut (default), fade, crossfade or a silent gap, with an adjustable length.
@@ -34,6 +34,17 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
    - **Make these my defaults** saves your choices.
 
 Projects save automatically. On a computer, exports go to `Downloads/Quran Clipper`. On Android, use **Save** or **Share** after exporting: exports stay inside the app until you do, and deleting the project deletes them too.
+
+## Ayah timings (prototype)
+
+Press the book icon above the parts (or `T`) to note which ayah is recited when. Only references such as 2:255 are kept, never wording or translations, and your parts and audio are not changed.
+
+1. Where the first ayah begins, press **Choose reference** and enter its surah and ayah.
+2. Play, and as each one starts press **Next ayah**, **Repeat** or, where a caption should be empty, **Blank**.
+3. Go back to any cue to correct when it starts. The others stay where they are.
+4. Press **Sheet** to check the times on the final timeline, then copy or save them as text.
+
+Trimming or deleting a part flags the timings it affects, and the sheet says where a crossfade makes two references overlap. On a computer: `Space` play/pause, `N` next, `R` repeat, `B` blank, `S` choose reference, `↑`/`↓` previous/next cue, `[`/`]` nudge, `M` set to playhead. See [how it works](docs/ayah-timings.md).
 
 ## Masjid reverb
 

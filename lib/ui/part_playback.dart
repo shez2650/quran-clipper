@@ -32,10 +32,10 @@ class PartPlayback {
   final double Function() _duration;
   final DateTime Function() _clock;
 
-  /// A part of the queue starts playing.
+  /// A part of the queue starts playing. [position] is already its start.
   final void Function(Segment part)? onPart;
 
-  /// Playing the queue or stretch came to its end.
+  /// Playing the queue or stretch came to its end, where [position] now is.
   final void Function()? onStopped;
 
   /// After the player says a seek is done, the first report this close to
@@ -142,11 +142,11 @@ class PartPlayback {
   }
 
   /// For the ticker: the playhead now, ending (or moving on from) the part
-  /// it has reached.
+  /// it has reached. In the frame that moves on, that is the start of the
+  /// next part, never the end of the last one.
   double tick() {
-    final t = position;
-    if (_playing && _settled) _checkStop(t);
-    return t;
+    if (_playing && _settled) _checkStop(position);
+    return position;
   }
 
   /// Plays [parts] one after another, each from its start to its end.
@@ -155,8 +155,8 @@ class PartPlayback {
     _queue = List.of(parts);
     _index = 0;
     _stopAt = parts.first.end;
-    onPart?.call(parts.first);
     unawaited(seekTo(parts.first.start));
+    onPart?.call(parts.first);
     _play();
   }
 
@@ -193,8 +193,8 @@ class PartPlayback {
       _index++;
       final next = q[_index];
       _stopAt = next.end;
-      onPart?.call(next);
       unawaited(seekTo(next.start));
+      onPart?.call(next);
       // In case the player had stopped at the end of the file.
       _play();
       return;

@@ -16,7 +16,10 @@ class _Rig {
       },
       play: () => plays++,
       pause: () => pauses++,
-      onPart: started.add,
+      onPart: (part) {
+        started.add(part);
+        startedAt.add(playback.position);
+      },
       onStopped: () => stops++,
       duration: () => 600,
       clock: () => now,
@@ -27,6 +30,9 @@ class _Rig {
   var now = DateTime(2026);
   final seeks = <(double, Completer<void>)>[];
   final started = <Segment>[];
+
+  /// The playhead as each part was announced.
+  final startedAt = <double>[];
   var plays = 0, pauses = 0, stops = 0;
 
   void wait(double seconds) => now = now.add(Duration(microseconds: (seconds * 1e6).round()));
@@ -81,6 +87,32 @@ void main() {
     expect(r.pauses, 1);
     expect(r.stops, 1);
     expect(r.playback.queue, isNull);
+  });
+
+  test('the frame that moves on to a part is already at its start, whichever noticed first', () async {
+    for (final byReport in [false, true]) {
+      final r = _Rig();
+      r.playback.onPlaying(true);
+      // Reordered: the later part of the recording comes first.
+      r.playback.playQueue([part('b', 100, 120), part('a', 10, 40)]);
+      await r.finishSeek();
+      r.playback.onPosition(100);
+      r.wait(19.99);
+      expect(r.playback.tick(), closeTo(119.99, 1e-6));
+      r.wait(0.02);
+      if (byReport) {
+        r.playback.onPosition(120.01);
+        expect(r.playback.position, 10);
+      }
+      expect(r.playback.tick(), 10, reason: 'never past the end of the part before');
+      expect(r.started.map((p) => p.id), ['b', 'a']);
+      expect(r.startedAt, [100, 10], reason: 'nor when the part is announced');
+      await r.finishSeek();
+      r.playback.onPosition(10);
+      r.wait(30.01);
+      expect(r.playback.tick(), 40, reason: 'and it stops at the end of the last one');
+      expect(r.stops, 1);
+    }
   });
 
   test('a very short part is not used up by a slow seek', () async {

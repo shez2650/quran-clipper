@@ -22,6 +22,7 @@ const _mimeTypes = {
   '.flv': 'video/x-flv',
   '.mpg': 'video/mpeg',
   '.mpeg': 'video/mpeg',
+  '.txt': 'text/plain',
 };
 
 /// The media type of a file, from its extension.

@@ -9,15 +9,20 @@ import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../core/ayah_timing.dart';
 import '../core/cancellation.dart';
 import '../core/models.dart';
 import '../core/render.dart' show tooShortForPart;
 import '../core/time_format.dart';
 import '../services/storage.dart';
 import '../services/waveform.dart';
+import 'ayah_timing_screen.dart';
 import 'export_screen.dart';
 import 'part_playback.dart';
 import 'project_saver.dart';
+import 'save_problem.dart';
+import 'shortcuts.dart';
+import 'text_dialog.dart';
 import 'waveform_view.dart';
 
 class MarkScreen extends StatefulWidget {
@@ -65,7 +70,11 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   String? _playerNotice;
 
   final position = ValueNotifier<double>(0);
-  bool _playing = false;
+  final _playingNow = ValueNotifier<bool>(false);
+  bool get _playing => _playingNow.value;
+
+  /// The part last played, for the ayah timing screen.
+  final _playingPart = ValueNotifier<String?>(null);
   double _rate = 1;
   late final Ticker _ticker;
   final _subs = <StreamSubscription<dynamic>>[];
@@ -76,16 +85,23 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   /// Seeks, the playhead between position reports, and playing parts back
   /// to back (see [PartPlayback]).
-  late final _playback = PartPlayback(
+  late final PartPlayback _playback = PartPlayback(
     seek: (t) async => _activePlayer?.seek(Duration(microseconds: (t * 1e6).round())),
     play: () => _activePlayer?.play(),
     pause: () => _activePlayer?.pause(),
     duration: () => _duration,
     onPart: (part) {
-      if (mounted) setState(() => _selectedId = part.id);
+      if (!mounted) return;
+      // Together: the player can reach the end of a part between two frames,
+      // and nothing may see the new part with a playhead still in the old one.
+      position.value = _playback.position;
+      _playingPart.value = part.id;
+      setState(() => _selectedId = part.id);
     },
     onStopped: () {
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      position.value = _playback.position;
+      setState(() {});
     },
   );
 
@@ -151,7 +167,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
         _playback.onPlaying(p);
         if (p && !_ticker.isActive) _ticker.start();
         if (!p && _ticker.isActive) _ticker.stop();
-        if (mounted) setState(() => _playing = p);
+        if (mounted) setState(() => _playingNow.value = p);
       }),
     );
     _subs.add(
@@ -222,6 +238,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     _playerInstance?.dispose();
     _focus.dispose();
     position.dispose();
+    _playingNow.dispose();
+    _playingPart.dispose();
     super.dispose();
   }
 
@@ -240,11 +258,15 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   void _toggle() {
     if (_playing) {
-      _activePlayer?.pause();
-      _playback.stop();
+      _pause();
     } else {
       _activePlayer?.play();
     }
+  }
+
+  void _pause() {
+    _activePlayer?.pause();
+    _playback.stop();
   }
 
   void _skip(double by) => _userSeek(position.value + by);
@@ -407,26 +429,11 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   }
 
   Future<void> _editTime(Segment s, {required bool start}) async {
-    final result = await showDialog<double>(
-      context: context,
-      builder: (_) => _TextDialog(
-        text: formatTime(start ? s.start : s.end, decimals: 2),
-        builder: (c, ctrl) => AlertDialog(
-          title: Text(start ? 'Start time' : 'End time'),
-          content: TextField(
-            controller: ctrl,
-            autofocus: true,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(helperText: 'e.g. 1:23.5 or 83.5'),
-            onSubmitted: (v) => Navigator.pop(c, parseTime(v)),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(c, position.value), child: const Text('Use playhead')),
-            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-            FilledButton(onPressed: () => Navigator.pop(c, parseTime(ctrl.text)), child: const Text('Set')),
-          ],
-        ),
-      ),
+    final result = await askForTime(
+      context,
+      title: start ? 'Start time' : 'End time',
+      time: start ? s.start : s.end,
+      playhead: () => position.value,
     );
     if (result == null || !mounted || !project.segments.contains(s)) return;
     _remember();
@@ -441,7 +448,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   Future<void> _rename(Segment s) async {
     final v = await showDialog<String>(
       context: context,
-      builder: (_) => _TextDialog(
+      builder: (_) => TextDialog(
         text: s.label,
         builder: (c, ctrl) => AlertDialog(
           title: const Text('Name this part'),
@@ -470,7 +477,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   Future<void> _renameProject() async {
     final v = await showDialog<String>(
       context: context,
-      builder: (_) => _TextDialog(
+      builder: (_) => TextDialog(
         text: project.title,
         builder: (c, ctrl) => AlertDialog(
           title: const Text('Title'),
@@ -485,6 +492,20 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     if (v == null || v.trim().isEmpty || !mounted) return;
     project.title = v.trim();
     _changed();
+  }
+
+  void _reorder(int from, int to) {
+    _remember();
+    project.segments.insert(to, project.segments.removeAt(from));
+    _changed();
+  }
+
+  /// Moves the selected part one place, for the keyboard.
+  void _moveSelected(int by) {
+    final from = project.segments.indexWhere((s) => s.id == _selectedId);
+    if (from < 0) return _toast('Choose a part to move first.');
+    final to = from + by;
+    if (to >= 0 && to < project.segments.length) _reorder(from, to);
   }
 
   void _sortByTime() {
@@ -511,6 +532,31 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     if (pending != null && !await _exportWithoutPending(pending)) return;
     if (!mounted) return;
     await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ExportScreen(project: project)));
+  }
+
+  /// Marks which ayah is recited when, on the same player. That screen only
+  /// changes the project's cues, never its parts.
+  Future<void> _openTimings() async {
+    if (project.segments.isEmpty) return _toast('Mark at least one part first.');
+    _pause();
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => AyahTimingScreen(
+        project: project,
+        saver: _saver,
+        partId: _selectedId,
+        player: TimingPlayer(
+          position: position,
+          playing: _playingNow,
+          part: _playingPart,
+          problem: _playerError,
+          play: _playQueue,
+          pause: _pause,
+          seek: _userSeek,
+          tick: () => position.value = _playback.tick(),
+        ),
+      ),
+    ));
+    if (mounted) _pause();
   }
 
   /// Says which parts will be exported when one has a start but no end yet.
@@ -551,37 +597,16 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   // ---- UI ----
 
-  /// Keys that may auto-repeat while held.
-  static final _repeatable = {
-    LogicalKeyboardKey.arrowLeft,
-    LogicalKeyboardKey.arrowRight,
-    LogicalKeyboardKey.comma,
-    LogicalKeyboardKey.period,
-  };
-
   /// Handles shortcuts before focused buttons see them, so Space never
-  /// re-presses the last clicked button. Text fields keep their keys.
-  bool _onKey(KeyEvent e) {
-    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return false;
-    if (e is KeyUpEvent) return false;
-    if (e is KeyRepeatEvent && !_repeatable.contains(e.logicalKey)) return false;
-    final focused = FocusManager.instance.primaryFocus?.context?.widget;
-    if (focused is EditableText) return false;
-    for (final entry in _shortcuts.entries) {
-      if (entry.key.accepts(e, HardwareKeyboard.instance)) {
-        entry.value();
-        return true;
-      }
-    }
-    return false;
-  }
+  /// re-presses the last clicked button.
+  bool _onKey(KeyEvent e) => mounted && runShortcut(context, e, _shortcuts);
 
   Map<SingleActivator, VoidCallback> get _shortcuts => {
     const SingleActivator(LogicalKeyboardKey.space): _toggle,
     const SingleActivator(LogicalKeyboardKey.keyI): _markStart,
     const SingleActivator(LogicalKeyboardKey.keyO): _markEnd,
-    const SingleActivator(LogicalKeyboardKey.bracketLeft): _markStart,
-    const SingleActivator(LogicalKeyboardKey.bracketRight): _markEnd,
+    const SingleActivator(LogicalKeyboardKey.bracketLeft, includeRepeats: false): _markStart,
+    const SingleActivator(LogicalKeyboardKey.bracketRight, includeRepeats: false): _markEnd,
     const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _skip(-1),
     const SingleActivator(LogicalKeyboardKey.arrowRight): () => _skip(1),
     const SingleActivator(LogicalKeyboardKey.arrowLeft, shift: true): () => _skip(-5),
@@ -589,6 +614,9 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     const SingleActivator(LogicalKeyboardKey.comma): () => _skip(-0.1),
     const SingleActivator(LogicalKeyboardKey.period): () => _skip(0.1),
     const SingleActivator(LogicalKeyboardKey.keyP): () => _playQueue(project.segments),
+    const SingleActivator(LogicalKeyboardKey.keyT): _openTimings,
+    const SingleActivator(LogicalKeyboardKey.arrowUp, alt: true): () => _moveSelected(-1),
+    const SingleActivator(LogicalKeyboardKey.arrowDown, alt: true): () => _moveSelected(1),
     const SingleActivator(LogicalKeyboardKey.equal): () => _waveKey.currentState?.zoom(0.7),
     // "+" is Shift and = on most keyboards.
     const SingleActivator(LogicalKeyboardKey.equal, shift: true): () => _waveKey.currentState?.zoom(0.7),
@@ -661,43 +689,6 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     );
   }
 
-  /// Shown until the latest edits are saved, once saving them has failed.
-  Widget _saveProblem(ThemeData t, Object error) {
-    final on = t.colorScheme.onErrorContainer;
-    final reason = error is FileSystemException ? error.osError?.message ?? error.message : '$error';
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
-        decoration: BoxDecoration(color: t.colorScheme.errorContainer, borderRadius: BorderRadius.circular(12)),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Your latest edits are not saved', style: t.textTheme.titleSmall?.copyWith(color: on)),
-                  Text(
-                    'Check there is free space, then retry. ($reason)',
-                    maxLines: MediaQuery.sizeOf(context).height < 600 ? 1 : 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: t.textTheme.bodySmall?.copyWith(color: on),
-                  ),
-                ],
-              ),
-            ),
-            TextButton(
-              onPressed: _saver.saving ? null : () => unawaited(_saver.flush()),
-              child: Text(_saver.saving ? 'Saving…' : 'Retry'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _editor(ThemeData t, bool wide) {
     final screenH = MediaQuery.sizeOf(context).height;
     final hasVideo = _video != null;
@@ -726,7 +717,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     final column = Column(
       mainAxisSize: wide ? MainAxisSize.max : MainAxisSize.min,
       children: [
-        if (saveError != null) _saveProblem(t, saveError),
+        if (saveError != null) SaveProblem(saver: _saver, error: saveError),
         if (videoBox != null) ...[Center(child: videoBox), const SizedBox(height: 10)],
         if ((_playerError ?? _playerNotice) != null)
           Padding(
@@ -919,6 +910,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   Widget _partsPanel(ThemeData t) {
     final parts = project.segments;
+    final toReview = cuesToReview(project);
+    final unsorted = parts.length > 1 && !_isSorted();
     return Column(
       children: [
         Padding(
@@ -937,10 +930,19 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                         style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
                       ),
               ),
-              if (parts.length > 1 && !_isSorted())
+              if (unsorted)
                 IconButton(tooltip: 'Sort by time', icon: const Icon(Icons.sort), onPressed: _sortByTime),
+              IconButton(
+                tooltip: toReview == 0 ? 'Ayah timings' : 'Ayah timings ($toReview to review)',
+                onPressed: parts.isEmpty ? null : _openTimings,
+                icon: Badge(
+                  isLabelVisible: toReview > 0,
+                  label: Text('$toReview'),
+                  child: const Icon(Icons.menu_book_outlined),
+                ),
+              ),
               // Just the icon where there's no room for the words.
-              if (c.maxWidth < 340)
+              if (c.maxWidth < (unsorted ? 400 : 350))
                 IconButton(
                   tooltip: 'Preview all',
                   onPressed: parts.isEmpty ? null : () => _playQueue(parts),
@@ -972,11 +974,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                   padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
                   buildDefaultDragHandles: false,
                   itemCount: parts.length,
-                  onReorderItem: (from, to) {
-                    _remember();
-                    parts.insert(to, parts.removeAt(from));
-                    _changed();
-                  },
+                  onReorderItem: _reorder,
                   itemBuilder: (context, i) => _PartTile(
                     key: ValueKey(parts[i].id),
                     index: i,
@@ -993,6 +991,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                     onEditTime: (start) => _editTime(parts[i], start: start),
                     onRename: () => _rename(parts[i]),
                     onDelete: () => _delete(parts[i]),
+                    onMoveUp: i > 0 ? () => _reorder(i, i - 1) : null,
+                    onMoveDown: i + 1 < parts.length ? () => _reorder(i, i + 1) : null,
                     onSetToPlayhead: (start) {
                       _remember();
                       final s = parts[i];
@@ -1011,30 +1011,6 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   }
 }
 
-/// Owns the text being edited in a dialog, for as long as the dialog is shown:
-/// it is still on screen, closing, after it has given its answer.
-class _TextDialog extends StatefulWidget {
-  const _TextDialog({required this.text, required this.builder});
-  final String text;
-  final Widget Function(BuildContext context, TextEditingController text) builder;
-
-  @override
-  State<_TextDialog> createState() => _TextDialogState();
-}
-
-class _TextDialogState extends State<_TextDialog> {
-  late final _text = TextEditingController(text: widget.text);
-
-  @override
-  void dispose() {
-    _text.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.builder(context, _text);
-}
-
 class _PartTile extends StatelessWidget {
   const _PartTile({
     super.key,
@@ -1048,6 +1024,8 @@ class _PartTile extends StatelessWidget {
     required this.onEditTime,
     required this.onRename,
     required this.onDelete,
+    required this.onMoveUp,
+    required this.onMoveDown,
     required this.onSetToPlayhead,
   });
 
@@ -1055,6 +1033,9 @@ class _PartTile extends StatelessWidget {
   final Segment segment;
   final bool selected;
   final VoidCallback onTap, onPlay, onPlayEnd, onRename, onDelete;
+
+  /// Null for the first and last part.
+  final VoidCallback? onMoveUp, onMoveDown;
   final void Function(bool start, double by) onNudge;
   final void Function(bool start) onEditTime;
   final void Function(bool start) onSetToPlayhead;
@@ -1120,17 +1101,23 @@ class _PartTile extends StatelessWidget {
                             onSetToPlayhead(true);
                           case 'endHere':
                             onSetToPlayhead(false);
+                          case 'up':
+                            onMoveUp?.call();
+                          case 'down':
+                            onMoveDown?.call();
                           case 'delete':
                             onDelete();
                         }
                       },
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(value: 'end', child: Text('Play last 3 seconds')),
-                        PopupMenuItem(value: 'rename', child: Text('Rename')),
-                        PopupMenuItem(value: 'startHere', child: Text('Set start to playhead')),
-                        PopupMenuItem(value: 'endHere', child: Text('Set end to playhead')),
-                        PopupMenuDivider(),
-                        PopupMenuItem(value: 'delete', child: Text('Delete')),
+                      itemBuilder: (_) => [
+                        const PopupMenuItem(value: 'end', child: Text('Play last 3 seconds')),
+                        const PopupMenuItem(value: 'rename', child: Text('Rename')),
+                        const PopupMenuItem(value: 'startHere', child: Text('Set start to playhead')),
+                        const PopupMenuItem(value: 'endHere', child: Text('Set end to playhead')),
+                        PopupMenuItem(value: 'up', enabled: onMoveUp != null, child: const Text('Move up')),
+                        PopupMenuItem(value: 'down', enabled: onMoveDown != null, child: const Text('Move down')),
+                        const PopupMenuDivider(),
+                        const PopupMenuItem(value: 'delete', child: Text('Delete')),
                       ],
                     ),
                   ],
@@ -1280,6 +1267,8 @@ class _HelpSheet extends StatelessWidget {
             row(', / .', 'Back / forward 0.1s'),
             row('+ / −', 'Zoom in / out'),
             row('P', 'Preview all parts'),
+            row('T', 'Ayah timings'),
+            row('Alt ↑ / ↓', 'Move the selected part up / down'),
             row('Ctrl/⌘ Z', 'Undo'),
             row('Ctrl/⌘ Shift Z', 'Redo'),
             row('Ctrl/⌘ E', 'Export'),
