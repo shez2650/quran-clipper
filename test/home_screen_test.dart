@@ -35,8 +35,9 @@ void main() {
   Project inMemory(String id) => ProjectStore.instance.projects.singleWhere((e) => e.id == id);
 
   /// Saves [projects], given most recent first, and opens the home screen.
-  Future<void> show(WidgetTester t, List<Project> projects) async {
-    t.view.physicalSize = const Size(800, 1600);
+  Future<void> show(WidgetTester t, List<Project> projects,
+      {Size size = const Size(800, 1600), TextDirection direction = TextDirection.ltr}) async {
+    t.view.physicalSize = size;
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
     await t.runAsync(() async {
@@ -44,7 +45,10 @@ void main() {
         await ProjectStore.instance.save(project);
       }
     });
-    await t.pumpWidget(MaterialApp(home: HomeScreen(receiveShares: false)));
+    await t.pumpWidget(MaterialApp(
+      builder: (_, child) => Directionality(textDirection: direction, child: child!),
+      home: HomeScreen(receiveShares: false),
+    ));
     await t.pump();
   }
 
@@ -169,6 +173,56 @@ void main() {
       expect(listed(t).first, 'night3');
     });
 
+    testWidgets('works right to left on a narrow phone with large text', (t) async {
+      // Every letter of the test font is as wide as it is tall, so this is
+      // more like 2.5 times larger text in a real one.
+      t.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+      await show(t, [
+        ...library(),
+        for (var i = 0; i < 6; i++) project('old$i', 'تسجيل قديم $i'),
+      ], size: const Size(360, 640), direction: TextDirection.rtl);
+      expect(t.takeException(), isNull);
+      const phone = Rect.fromLTWH(0, 0, 360, 640);
+      void inside(Finder f) => expect(phone.expandToInclude(t.getRect(f)), phone);
+      final buttons = find.byType(FloatingActionButton);
+      inside(buttons.first);
+      inside(buttons.last);
+
+      // The new project buttons cover nothing at the end of the list.
+      await t.drag(find.byType(CustomScrollView), const Offset(0, -5000));
+      await t.pumpAndSettle();
+      final last = t.getRect(tile('old5'));
+      expect(last.bottom, lessThanOrEqualTo(t.getRect(buttons.first).top));
+
+      await search(t, 'Yasin');
+      expect(t.takeException(), isNull);
+      await t.ensureVisible(find.text('Clear search'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Clear search'));
+      await t.pump();
+      expect(listed(t).first, 'night3');
+
+      await search(t, 'الرحمن');
+      expect(listed(t), ['night2']);
+      final menu = find.descendant(of: tile('night2'), matching: find.byType(PopupMenuButton<String>));
+      inside(menu);
+      expect(t.getCenter(menu).dx, lessThan(180), reason: 'at the end of the line, on the left');
+      await openMenu(t, 'night2');
+      inside(find.text('Rename'));
+      inside(find.text('Delete'));
+      await t.tap(find.text('Rename'));
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      inside(saveButton);
+      await t.enterText(titleField, 'ليلة الرحمن');
+      await t.pump();
+      await t.tap(saveButton);
+      await until(t, () => inMemory('night2').title == 'ليلة الرحمن');
+      expect(find.text('ليلة الرحمن'), findsOneWidget);
+      expect(t.takeException(), isNull);
+    });
+
     testWidgets('an empty library has no search, and starts without an old one', (t) async {
       await show(t, []);
       expect(find.byType(TextField), findsNothing);
@@ -186,6 +240,17 @@ void main() {
       await t.runAsync(() => ProjectStore.instance.save(project('next', 'Something else')));
       await t.pump();
       expect(listed(t), ['next']);
+    });
+
+    test('says which part a project was found by, only when its title does not', () {
+      List<(String, String?)> found(String query) =>
+          [for (final r in searchProjects(library(), query)) (r.project.id, r.part)];
+      expect(found('mulk'), [('night3', 'Al-Mulk 1–10')]);
+      expect(found('سورة'), [('night2', 'سُورَةُ الرَّحْمَٰن'), ('arabic', null)]);
+      expect(found('yasin'), isEmpty);
+      for (final blank in ['', '  ', '-', '\u064E']) {
+        expect(found(blank), [('night3', null), ('night2', null), ('arabic', null), ('voice', null)]);
+      }
     });
 
     test('ignores spelling differences that are easy to miss', () {
@@ -308,53 +373,133 @@ void main() {
       await show(t, [project('a', 'Review', parts: ['Al-Mulk'])]);
       final before = jsonOf('a').readAsStringSync();
       final updated = inMemory('a').updated;
-      // A file where the project's folder should be: nothing can be saved.
-      final folder = Directory(p.join(dir.path, 'a'));
-      final aside = Directory('${dir.path} aside');
-      addTearDown(() => aside.existsSync() ? aside.deleteSync(recursive: true) : null);
-      folder.renameSync(aside.path);
-      final block = File(folder.path)..createSync();
+      final folder = p.join(dir.path, 'a');
+      addTearDown(() => Process.runSync('chmod', ['755', folder]));
+      Process.runSync('chmod', ['555', folder]);
 
       await rename(t, 'a', 'Friday');
-      expect(find.textContaining('Could not rename "Review", so it keeps that title: '), findsOneWidget);
+      expect(find.text('Could not rename "Review", so it keeps that title: Permission denied'), findsOneWidget);
       expect(find.text('Friday'), findsNothing);
       expect(find.text('Review'), findsOneWidget);
       expect(inMemory('a').title, 'Review');
       expect(inMemory('a').updated, updated);
-
-      block.deleteSync();
-      aside.renameSync(folder.path);
       expect(jsonOf('a').readAsStringSync(), before);
+
+      Process.runSync('chmod', ['755', folder]);
       await t.pump(const Duration(seconds: 5)); // The message goes.
       await t.pumpAndSettle();
       await rename(t, 'a', 'Friday');
       expect(saved('a')['title'], 'Friday');
       expect(inMemory('a').title, 'Friday');
-    });
+    }, skip: Platform.isWindows); // Needs chmod.
+
+    for (final (what, damage, message) in <(String, void Function(File), String)>[
+      ('missing', (f) => f.parent.deleteSync(recursive: true), 'its files are missing'),
+      ('damaged', (f) => f.writeAsStringSync('{"id": oops'), 'something unexpected went wrong'),
+    ]) {
+      testWidgets('a project whose files are $what is explained without internal details', (t) async {
+        await show(t, [project('secretid', 'Review')]);
+        damage(jsonOf('secretid'));
+        await rename(t, 'secretid', 'Friday');
+        final shown = t.widget<Text>(find.descendant(of: find.byType(SnackBar), matching: find.byType(Text))).data!;
+        expect(shown, startsWith('Could not rename "Review", so it keeps that title: $message'));
+        expect(shown, isNot(matches(RegExp('Exception|Error|Bad state|secretid|project.json'))));
+        expect(inMemory('secretid').title, 'Review');
+        expect(find.text('Review'), findsOneWidget);
+      });
+    }
   });
 
   group('store rename', () {
-    test('is not undone by a save asked for before it landed', () async {
-      final a = project('a', 'Review');
+    late Project a;
+    setUp(() async {
+      a = project('a', 'Review', parts: ['Al-Mulk']);
       await ProjectStore.instance.save(a);
+    });
+
+    test('saves the title alone, not other edits that were never saved', () async {
+      // As written by a newer version, with something this one doesn't know.
+      jsonOf('a').writeAsStringSync(jsonEncode(saved('a')..['later'] = {'kept': true}));
+      final before = saved('a');
+      a
+        ..audioPath = '/elsewhere.m4a'
+        ..videoPath = null
+        ..duration = 1
+        ..updated = DateTime(2030)
+        ..useOriginal();
+      await ProjectStore.instance.rename('a', 'Friday');
+      expect(saved('a'), {...before, 'title': 'Friday'});
+      expect(a.title, 'Friday');
+      expect((a.audioPath, a.keepOriginal), ('/elsewhere.m4a', true), reason: 'the edits are still there to be saved');
+    });
+
+    test('is not undone by a save asked for before it landed', () async {
       final renaming = ProjectStore.instance.rename('a', 'Friday');
       a.segments.add(Segment(id: 's', start: 1, end: 2));
       final saving = ProjectStore.instance.save(a);
       expect(a.title, 'Review', reason: 'not until it is saved');
       await Future.wait([renaming, saving]);
       expect(saved('a')['title'], 'Friday');
-      expect(saved('a')['segments'], hasLength(1));
+      expect(saved('a')['segments'], hasLength(2));
+    });
+
+    test('is not undone by another copy of the project either', () async {
+      final copy = Project.fromJson(a.toJson())..useOriginal();
+      final renaming = ProjectStore.instance.rename('a', 'Friday');
+      final saving = ProjectStore.instance.save(copy);
+      await Future.wait([renaming, saving]);
+      expect((saved('a')['title'], saved('a')['keepOriginal']), ('Friday', true));
+      expect(ProjectStore.instance.projects.single, same(copy));
+      expect(copy.title, 'Friday');
+      await ProjectStore.instance.save(copy);
+      expect(saved('a')['title'], 'Friday');
+    });
+
+    test('that fails leaves the title of a waiting save alone', () async {
+      jsonOf('a').deleteSync();
+      final renaming = expectLater(ProjectStore.instance.rename('a', 'Friday'), throwsA(isA<ProjectMissing>()));
+      final saving = ProjectStore.instance.save(a..title = 'Edited');
+      await Future.wait([renaming, saving]);
+      expect((saved('a')['title'], a.title), ('Edited', 'Edited'));
+    });
+
+    test('gives way to a title edited after it', () async {
+      await ProjectStore.instance.rename('a', 'Friday');
+      await ProjectStore.instance.save(a..title = 'Saturday');
+      expect((saved('a')['title'], a.title), ('Saturday', 'Saturday'));
+    });
+
+    test('does not change that a save keeps the title it was asked to save', () async {
+      final first = ProjectStore.instance.save(a..title = 'First');
+      a.title = 'Second';
+      await first;
+      expect(saved('a')['title'], 'First');
+      expect(a.title, 'Second');
+      final second = ProjectStore.instance.save(a);
+      a.title = 'Not saved yet';
+      await second;
+      expect(saved('a')['title'], 'Second');
     });
 
     test('refuses a blank title, and does not bring back a deleted project', () async {
-      final a = project('a', 'Review');
-      await ProjectStore.instance.save(a);
       expect(() => ProjectStore.instance.rename('a', ' \n'), throwsArgumentError);
       final deleting = ProjectStore.instance.delete(a);
-      await expectLater(ProjectStore.instance.rename('a', 'Friday'), throwsStateError);
+      await expectLater(ProjectStore.instance.rename('a', 'Friday'), throwsA(isA<ProjectMissing>()));
       await deleting;
       expect(Directory(p.join(dir.path, 'a')).existsSync(), isFalse);
     });
+
+    test('refuses a project.json that links elsewhere or names another project', () async {
+      final json = jsonOf('a').readAsStringSync();
+      jsonOf('a').writeAsStringSync(jsonEncode(saved('a')..['id'] = 'b'));
+      await expectLater(ProjectStore.instance.rename('a', 'Friday'), throwsFormatException);
+      final outside = File(p.join(dir.path, 'outside.json'))..writeAsStringSync(json);
+      jsonOf('a').deleteSync();
+      Link(jsonOf('a').path).createSync(outside.path);
+      await expectLater(ProjectStore.instance.rename('a', 'Friday'), throwsA(isA<FileSystemException>()));
+      expect(outside.readAsStringSync(), json);
+      expect(a.title, 'Review');
+    }, skip: Platform.isWindows ? 'symbolic links need extra rights on Windows' : null);
   });
 
   testWidgets('the rename dialog gives back the trimmed title', (t) async {

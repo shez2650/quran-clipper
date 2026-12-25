@@ -28,15 +28,21 @@ String searchKey(String text) => text
     .replaceAll(_gaps, ' ')
     .trim();
 
-bool _found(String text, String query) => searchKey(text).contains(searchKey(query));
+/// A project that was found, and the label of the part it was found by when
+/// its title doesn't say.
+typedef SearchResult = ({Project project, String? part});
 
-/// The label of the first part of [project] that [query] is found in.
-String? matchingLabel(Project project, String query) =>
-    project.segments.map((s) => s.label).where((label) => _found(label, query)).firstOrNull;
-
-bool titleMatches(Project project, String query) => _found(project.title, query);
-
-/// Whether [query] is found in the title or in the label of a part. A blank
-/// one is found everywhere.
-bool projectMatches(Project project, String query) =>
-    titleMatches(project, query) || matchingLabel(project, query) != null;
+/// The [projects] with [query] in the title or in the label of a part, in the
+/// same order. A blank one finds them all.
+List<SearchResult> searchProjects(List<Project> projects, String query) {
+  final key = searchKey(query);
+  if (key.isEmpty) return [for (final p in projects) (project: p, part: null)];
+  bool found(String text) => searchKey(text).contains(key);
+  return [
+    for (final p in projects)
+      if (found(p.title))
+        (project: p, part: null)
+      else if (p.segments.map((s) => s.label).where(found).firstOrNull case final part?)
+        (project: p, part: part),
+  ];
+}

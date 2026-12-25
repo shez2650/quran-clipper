@@ -125,7 +125,12 @@ class _HomeScreenState extends State<HomeScreen> {
     _searchChanged();
   }
 
-  static String _reason(Object e) => e is FileSystemException ? e.osError?.message ?? e.message : '$e';
+  /// What to tell the user about [e]. Anything else it says is only logged.
+  static String _reason(Object e) => switch (e) {
+        ProjectMissing() => 'its files are missing, perhaps because they were moved or deleted outside the app',
+        FileSystemException(:final osError, :final message) => osError?.message ?? message,
+        _ => 'something unexpected went wrong',
+      };
 
   Future<void> _rename(Project p) async {
     final title = await askProjectTitle(context, p.title);
@@ -134,6 +139,7 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await ProjectStore.instance.rename(p.id, title);
     } catch (e) {
+      debugPrint('Could not rename project ${p.id}: $e');
       messenger.showSnackBar(SnackBar(content: Text('Could not rename "${p.title}", so it keeps that title: ${_reason(e)}')));
     }
   }
@@ -159,6 +165,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted && ProjectStore.instance.projects.isEmpty) _clearSearch();
     } catch (e) {
       // The project is still there, and still saved as it changes.
+      debugPrint('Could not delete project ${p.id}: $e');
       messenger.showSnackBar(SnackBar(content: Text('Could not delete "${p.title}": ${_reason(e)}')));
     }
   }
@@ -200,7 +207,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _list(ThemeData theme, List<Project> projects) {
     final query = _search.text;
-    final shown = [for (final p in projects) if (projectMatches(p, query)) p];
+    final shown = searchProjects(projects, query);
     return CustomScrollView(
       controller: _scroll,
       slivers: [
@@ -231,18 +238,19 @@ class _HomeScreenState extends State<HomeScreen> {
           SliverFillRemaining(hasScrollBody: false, child: _NoMatches(query: query.trim(), onClear: _clearSearch))
         else
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 120),
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, _underButtons),
             sliver: SliverList.separated(
               itemCount: shown.length,
               separatorBuilder: (_, _) => const SizedBox(height: 10),
-              itemBuilder: (context, i) => _tile(theme, shown[i], query),
+              itemBuilder: (context, i) => _tile(theme, shown[i]),
             ),
           ),
       ],
     );
   }
 
-  Widget _tile(ThemeData theme, Project p, String query) {
+  Widget _tile(ThemeData theme, SearchResult result) {
+    final (project: p, :part) = result;
     final details = p.keepOriginal
         ? ['Original recording', if (p.duration > 0) formatLength(p.duration), _ago(p.updated)].join(' · ')
         : p.reverbOnly
@@ -250,8 +258,6 @@ class _HomeScreenState extends State<HomeScreen> {
         : '${p.segments.length} part${p.segments.length == 1 ? '' : 's'}'
             ' · ${formatLength(p.stitchedLength)} of ${formatLength(p.duration)}'
             ' · ${_ago(p.updated)}';
-    // Why it's here, when the title doesn't say.
-    final part = titleMatches(p, query) ? null : matchingLabel(p, query);
     return Card(
       // So a choice from an open menu never lands on another project when the
       // list changes under it.
@@ -294,30 +300,40 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
+/// Room left at the end of the list so [_NewButtons] cover none of it, even
+/// one above the other.
+const _underButtons = 160.0;
+
 class _NewButtons extends StatelessWidget {
   const _NewButtons({required this.onLink, required this.onFile});
   final VoidCallback onLink;
   final VoidCallback onFile;
 
   @override
-  Widget build(BuildContext context) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          FloatingActionButton.extended(
-            heroTag: 'file',
-            onPressed: onFile,
-            icon: const Icon(Icons.folder_open),
-            label: const Text('File'),
-            backgroundColor: Theme.of(context).colorScheme.secondaryContainer,
-          ),
-          const SizedBox(width: 12),
-          FloatingActionButton.extended(
-            heroTag: 'link',
-            onPressed: onLink,
-            icon: const Icon(Icons.link),
-            label: const Text('YouTube link'),
-          ),
-        ],
+  Widget build(BuildContext context) => ConstrainedBox(
+        // Inside the margins on both sides: large text puts one above the
+        // other on a narrow phone.
+        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width - 32),
+        child: Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            FloatingActionButton.extended(
+              heroTag: 'file',
+              onPressed: onFile,
+              icon: const Icon(Icons.folder_open),
+              label: const Text('File'),
+              backgroundColor: Theme.of(context).colorScheme.secondaryContainer,
+            ),
+            FloatingActionButton.extended(
+              heroTag: 'link',
+              onPressed: onLink,
+              icon: const Icon(Icons.link),
+              label: const Text('YouTube link'),
+            ),
+          ],
+        ),
       );
 }
 
@@ -331,7 +347,7 @@ class _NoMatches extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(32, 32, 32, 120),
+      padding: const EdgeInsets.fromLTRB(32, 32, 32, _underButtons),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [

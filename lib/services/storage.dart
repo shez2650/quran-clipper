@@ -208,6 +208,15 @@ class SettingsStore extends ChangeNotifier {
   set youtubeCategory(String v) => _prefs.setString('youtubeCategory', v);
 }
 
+/// There is no saved project [id]: it was deleted, in the app or outside it.
+class ProjectMissing implements Exception {
+  const ProjectMissing(this.id);
+  final String id;
+
+  @override
+  String toString() => 'ProjectMissing: $id';
+}
+
 /// Projects live in `<app documents>/Quran Clipper/projects/<id>/project.json`
 /// alongside any downloaded media and exports.
 class ProjectStore extends ChangeNotifier {
@@ -261,6 +270,10 @@ class ProjectStore extends ChangeNotifier {
   /// Deleted for good: later saves are dropped instead of bringing it back.
   final _deleted = <String>{};
 
+  /// The latest title each project was given by [rename], and how many times
+  /// that has happened, so an older save can tell that it missed one.
+  final _renames = <String, ({int count, String title})>{};
+
   static void _checkId(String id) {
     if (!isValidId(id)) throw ArgumentError.value(id, 'id', 'Not a valid project id');
   }
@@ -299,12 +312,25 @@ class ProjectStore extends ChangeNotifier {
     return dir;
   }
 
+  /// What is saved for project [id]. Only an ordinary file in the project's
+  /// own folder (see [_checkContained]) that names it as its own is trusted.
+  Future<Map<String, dynamic>> _read(String id) async {
+    final dir = dirFor(id);
+    await _checkContained(dir, id);
+    final f = File(p.join(dir.path, 'project.json'));
+    final type = await FileSystemEntity.type(f.path, followLinks: false);
+    if (type == FileSystemEntityType.notFound) throw ProjectMissing(id);
+    if (type != FileSystemEntityType.file) throw FileSystemException('The saved project is not an ordinary file', f.path);
+    final json = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+    if (json['id'] != id) throw FormatException('It says it is project "${json['id']}"');
+    return json;
+  }
+
   /// Reads every project. A folder is only trusted when it really is a
   /// folder in [root] (not a link to one elsewhere) and the project inside
   /// names it as its own: anything else is skipped and left untouched.
   Future<void> load() async {
     final found = <Project>[];
-    final rootReal = await root.resolveSymbolicLinks();
     await for (final e in root.list(followLinks: false)) {
       final name = p.basename(e.path);
       if (e is Link) {
@@ -312,16 +338,10 @@ class ProjectStore extends ChangeNotifier {
         continue;
       }
       if (e is! Directory || !isValidId(name)) continue;
-      final f = File(p.join(e.path, 'project.json'));
       try {
-        if (!p.equals(await e.resolveSymbolicLinks(), p.join(rootReal, name))) continue;
-        if (await FileSystemEntity.type(f.path, followLinks: false) != FileSystemEntityType.file) continue;
-        final project = Project.fromJson(jsonDecode(await f.readAsString()) as Map<String, dynamic>);
-        if (project.id != name) {
-          debugPrint('Skipping ${e.path}: it says it is project "${project.id}"');
-          continue;
-        }
-        found.add(project);
+        found.add(Project.fromJson(await _read(name)));
+      } on ProjectMissing {
+        // A folder with no project saved in it.
       } catch (err) {
         debugPrint('Skipping broken project ${e.path}: $err');
       }
@@ -360,31 +380,38 @@ class ProjectStore extends ChangeNotifier {
     _checkId(id);
     if (_deleted.contains(id)) return Future.value();
     project.updated = DateTime.now();
-    // What the project is now, not when this save gets its turn. Except for
-    // the title: a rename that lands first must not be undone.
+    // What the project is now, not when this save gets its turn.
     final json = project.toJson();
+    final renames = _renames[id]?.count;
     return _enqueue(id, () async {
       if (_deleted.contains(id)) return;
-      await _write(id, json..['title'] = project.title);
+      final renamed = _renames[id];
+      if (renamed != null && renamed.count != renames) {
+        // Renamed since: that must not be undone, by this save or by the next
+        // one of a copy of the project that still has the old title.
+        if (project.title == json['title']) project.title = renamed.title;
+        json['title'] = renamed.title;
+      }
+      await _write(id, json);
       projects.removeWhere((e) => e.id == id);
       projects.insert(0, project);
       notifyListeners();
     });
   }
 
-  /// Gives project [id] a new title and changes nothing else about it, not
-  /// even its place in the list. The project itself only changes once the new
-  /// title is saved: if that fails it keeps the old one, and the error is
-  /// passed on to be shown.
+  /// Gives project [id] a new title and changes nothing else that is saved
+  /// for it, not even its place in the list. Edits that aren't saved stay
+  /// that way. The project itself only changes once the new title is saved:
+  /// if that fails it keeps the old one, and the error is passed on to be
+  /// shown.
   Future<void> rename(String id, String title) {
     _checkId(id);
     final name = title.trim();
     if (name.isEmpty) throw ArgumentError.value(title, 'title', 'A project needs a title');
     return _enqueue(id, () async {
-      final project = projects.where((e) => e.id == id).firstOrNull;
-      if (project == null) throw StateError('Project $id was deleted');
-      await _write(id, project.toJson()..['title'] = name);
-      project.title = name;
+      await _write(id, await _read(id)..['title'] = name);
+      _renames[id] = (count: (_renames[id]?.count ?? 0) + 1, title: name);
+      projects.where((e) => e.id == id).firstOrNull?.title = name;
       notifyListeners();
     });
   }
