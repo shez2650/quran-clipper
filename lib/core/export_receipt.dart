@@ -20,6 +20,7 @@ enum ExportKind {
 /// edits and finishing exports can never undo each other.
 class ExportReceipt {
   ExportReceipt({
+    required this.id,
     required this.projectId,
     required this.kind,
     required this.path,
@@ -27,11 +28,16 @@ class ExportReceipt {
     required this.size,
     required this.modified,
     required this.created,
+    this.sha256,
     this.duration = 0,
     this.parts,
     this.videoHeight,
     this.settings,
   });
+
+  /// Its own, and the name of its file. Two receipts never share one, even if
+  /// they say the same.
+  final String id;
 
   /// The project it was made from. Receipts naming another are ignored.
   final String projectId;
@@ -44,10 +50,14 @@ class ExportReceipt {
   /// on a phone. Otherwise it's in a folder shared with other projects.
   final bool inProject;
 
-  /// The file's size and modification time once finished. In a shared folder
-  /// these tell it from another file that has its name now.
+  /// The file's size and modification time once finished, for telling at a
+  /// glance whether the file there now is still this one.
   final int size;
   final DateTime modified;
+
+  /// The SHA-256 of what's in the file, for telling for certain. Null when it
+  /// couldn't be read, and for a file found without a receipt.
+  final String? sha256;
 
   /// When the export finished.
   final DateTime created;
@@ -73,6 +83,7 @@ class ExportReceipt {
         if (inProject) 'file': p.basename(path) else 'path': path,
         'size': size,
         'modified': modified.toUtc().toIso8601String(),
+        'sha256': sha256,
         'created': created.toUtc().toIso8601String(),
         'duration': duration,
         'parts': parts,
@@ -81,15 +92,17 @@ class ExportReceipt {
       };
 
   /// [exportsDir] is the project's own exports folder. Throws if [j] isn't a
-  /// usable receipt, or names a file in the project that isn't in there.
-  factory ExportReceipt.fromJson(Map<String, dynamic> j, {required String exportsDir}) {
+  /// usable receipt, such as one naming a file in the project by more than
+  /// its plain name. Whether a full path is somewhere exports really go is
+  /// for the caller to check.
+  factory ExportReceipt.fromJson(Map<String, dynamic> j, {required String id, required String exportsDir}) {
     final file = j['file'] as String?;
-    final path = file == null ? j['path'] as String : p.join(exportsDir, file);
-    if (file != null && !p.equals(p.dirname(p.normalize(path)), exportsDir)) {
-      throw FormatException('Not in the exports folder', file);
-    }
+    if (file != null && !_isPlainName(file)) throw FormatException('Not a plain file name', file);
+    final path = file == null ? p.normalize(j['path'] as String) : p.join(exportsDir, file);
+    if (!p.isAbsolute(path)) throw FormatException('Not a full path', path);
     final settings = j['settings'] as Map?;
     return ExportReceipt(
+      id: id,
       projectId: j['project'] as String,
       kind: ExportKind.values.byName(j['kind'] as String),
       path: path,
@@ -97,6 +110,7 @@ class ExportReceipt {
       size: (j['size'] as num).toInt(),
       modified: DateTime.parse(j['modified'] as String),
       created: DateTime.parse(j['created'] as String),
+      sha256: j['sha256'] as String?,
       duration: (j['duration'] as num?)?.toDouble() ?? 0,
       parts: (j['parts'] as num?)?.toInt(),
       videoHeight: (j['videoHeight'] as num?)?.toInt(),
@@ -104,6 +118,15 @@ class ExportReceipt {
     );
   }
 }
+
+/// Whether [name] is only a name on every platform: no folders, drives or
+/// "..".
+bool _isPlainName(String name) =>
+    name.isNotEmpty &&
+    name != '.' &&
+    name != '..' &&
+    p.posix.basename(name) == name &&
+    p.windows.basename(name) == name;
 
 /// How an export was made, to tell it from others of the same project:
 /// "MP3 192 kbps · 3 parts, crossfade 0.5s · Masjid reverb (strong)". Null

@@ -10,6 +10,7 @@ import '../core/export_receipt.dart';
 import '../core/models.dart';
 import '../core/time_format.dart';
 import '../platform/file_save.dart';
+import '../platform/reveal_file.dart';
 import '../services/export_history.dart';
 import '../services/storage.dart';
 
@@ -29,7 +30,7 @@ class ExportFileList extends StatelessWidget {
         children: [
           for (final (i, f) in files.indexed) ...[
             if (i > 0) const Divider(height: 1),
-            _ExportFileTile(key: ValueKey((f.receipt.path, f.receipt.created)), file: f, desktop: desktop),
+            _ExportFileTile(key: ValueKey(f.receipt.id), file: f, desktop: desktop),
           ],
         ],
       );
@@ -51,7 +52,9 @@ class _ExportFileTileState extends State<_ExportFileTile> {
 
   /// As it was when last looked at.
   late ExportFileState _state = widget.file.state;
-  bool _saving = false;
+
+  /// Checking the file or saving it.
+  bool _busy = false;
 
   /// Outlives this tile, to say how a save went after leaving the screen.
   late ScaffoldMessengerState _messenger;
@@ -72,29 +75,39 @@ class _ExportFileTileState extends State<_ExportFileTile> {
     if (_messenger.mounted) _messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 
-  /// Runs [action] on the file if it's still there. If it isn't, the tile
-  /// says so instead.
+  void _setBusy(bool busy) {
+    if (mounted) setState(() => _busy = busy);
+  }
+
+  /// Runs [action] on the file if it really is still the one exported. If it
+  /// isn't, the tile says so instead.
   Future<void> _use(String what, Future<void> Function() action) async {
+    if (_busy) return;
+    _setBusy(true);
     try {
-      final state = await exportFileState(receipt);
+      final state = await exportFileState(receipt, verify: true, desktop: widget.desktop);
+      _setBusy(false);
       if (!mounted) return;
       if (state != _state) setState(() => _state = state);
       if (state == ExportFileState.ready) await action();
     } catch (e) {
-      _say('Could not $what: ${e is PlatformException ? e.message ?? e.code : e}');
+      final why = switch (e) {
+        PlatformException() => e.message ?? e.code,
+        FileSystemException() => e.message,
+        _ => e,
+      };
+      _say('Could not $what: $why');
+    } finally {
+      _setBusy(false);
     }
   }
 
   /// Streams the file to where the user chooses, without reading it into
   /// memory (exports can be hundreds of megabytes).
-  Future<void> _save() async {
-    if (_saving) return;
-    setState(() => _saving = true);
-    await _use('save', () async {
-      if (await NativeFileSave().save(path)) _say('Saved');
-    });
-    if (mounted) setState(() => _saving = false);
-  }
+  Future<void> _save() => _use('save', () async {
+        _setBusy(true);
+        if (await NativeFileSave().save(path)) _say('Saved');
+      });
 
   Future<void> _share() => _use('share', () => SharePlus.instance.share(ShareParams(files: [XFile(path)])));
 
@@ -103,23 +116,15 @@ class _ExportFileTileState extends State<_ExportFileTile> {
       });
 
   Future<void> _reveal() => _use('show the file', () async {
-        // explorer splits "/select," arguments at commas unless the path is
-        // quoted, which only happens when it contains a space; otherwise open
-        // the folder instead of selecting the file.
-        final selectable = !path.contains(',') || path.contains(RegExp(r'\s'));
-        if (Platform.isMacOS) {
-          await Process.run('open', ['-R', path]);
-        } else if (Platform.isWindows && selectable) {
-          await Process.run('explorer', ['/select,', path]);
-        } else {
-          await _openFolder();
-        }
+        if (!await revealFile(path)) await _openFolder();
       });
 
   Future<void> _openFolder() async {
     final folder = p.dirname(path);
     try {
-      if (!await Directory(folder).exists()) return _say('The folder $folder is no longer there either.');
+      if (!await exportIsInPlace(receipt, desktop: widget.desktop) || !await Directory(folder).exists()) {
+        return _say('The folder $folder is no longer there either.');
+      }
       if (!await launchUrl(Uri.file(folder))) _say('Could not open $folder.');
     } catch (e) {
       _say('Could not open $folder: $e');
@@ -137,7 +142,7 @@ class _ExportFileTileState extends State<_ExportFileTile> {
       };
 
   Widget _button(IconData icon, String label, VoidCallback onPressed) => TextButton.icon(
-        onPressed: onPressed,
+        onPressed: _busy ? null : onPressed,
         style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8)),
         icon: Icon(icon, size: 20),
         label: Text(label, semanticsLabel: '$label $name'),
@@ -186,6 +191,7 @@ class _ExportFileTileState extends State<_ExportFileTile> {
                   Semantics(liveRegion: true, child: Text(problem, style: t.textTheme.bodyMedium)),
                 ],
                 Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     if (gone) ...[
                       if (widget.desktop) _button(Icons.folder_open, 'Open folder', _openFolder),
@@ -193,14 +199,15 @@ class _ExportFileTileState extends State<_ExportFileTile> {
                       if (widget.desktop) ...[
                         _button(Icons.play_arrow, 'Open', _open),
                         _button(Icons.folder_open, Platform.isMacOS ? 'Show in Finder' : 'Show in folder', _reveal),
-                      ] else if (_saving)
-                        const Padding(
-                          padding: EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-                          child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
-                        )
-                      else
+                      ] else
                         _button(Icons.save_alt, 'Save', _save),
-                      _button(Icons.share, 'Share', _share),
+                      // Sharing files isn't possible on Linux.
+                      if (!widget.desktop || !Platform.isLinux) _button(Icons.share, 'Share', _share),
+                      if (_busy)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 12),
+                          child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                        ),
                     ],
                   ],
                 ),
@@ -227,8 +234,9 @@ String _when(BuildContext context, DateTime time) {
 /// export finishes, and on coming back to the app, as files may have been
 /// moved meanwhile.
 class _PreviousExports extends StatefulWidget {
-  const _PreviousExports({required this.projectId, required this.builder});
+  const _PreviousExports({required this.projectId, this.desktop, required this.builder});
   final String projectId;
+  final bool? desktop;
 
   /// Given null files while they are still being looked for, or with an error
   /// if they couldn't be.
@@ -269,7 +277,7 @@ class _PreviousExportsState extends State<_PreviousExports> with AutomaticKeepAl
     List<PastExport>? files;
     Object? error;
     try {
-      files = await previousExports(widget.projectId);
+      files = await previousExports(widget.projectId, desktop: widget.desktop);
     } catch (e) {
       debugPrint('Could not look for previous exports: $e');
       error = e;
@@ -337,6 +345,7 @@ class PreviousExportsScreen extends StatelessWidget {
           constraints: const BoxConstraints(maxWidth: 640),
           child: _PreviousExports(
             projectId: project.id,
+            desktop: desktop,
             builder: (context, files, error) {
               if (error != null) return _message(t, Icons.error_outline, 'Could not look for previous exports:\n$error');
               if (files == null) return const Center(child: CircularProgressIndicator());

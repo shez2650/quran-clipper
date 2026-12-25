@@ -348,18 +348,35 @@ class ProjectStore extends ChangeNotifier {
   /// Where a phone's exports go: a folder in the project that holds nothing
   /// else.
   Directory exportsDirFor(String id) => Directory(p.join(dirFor(id).path, 'exports'));
-  Directory _receiptsDirFor(String id) => Directory(p.join(dirFor(id).path, 'receipts'));
 
   Future<Directory> createExportsDir(String id) async {
     await createDir(id);
-    return _createInside(exportsDirFor(id));
+    return _createFolder(id, 'exports');
   }
 
-  /// Creates [dir], directly inside a project's folder, unless a link to
-  /// somewhere else is in its place.
-  Future<Directory> _createInside(Directory dir) async {
+  /// The exports folder of project [id], as long as it really is one (see
+  /// [_ownFolder]).
+  Future<Directory?> ownExportsDir(String id) => _ownFolder(id, 'exports');
+
+  /// The folder [name] directly inside project [id]'s own. Null when there is
+  /// none, or when it or the project's folder links somewhere else.
+  Future<Directory?> _ownFolder(String id, String name) async {
+    try {
+      final dir = Directory(p.join(dirFor(id).path, name));
+      if (await FileSystemEntity.type(dir.path, followLinks: false) != FileSystemEntityType.directory) return null;
+      final real = await dir.resolveSymbolicLinks();
+      return p.equals(real, p.join(await root.resolveSymbolicLinks(), id, name)) ? dir : null;
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  /// Like [_ownFolder], but creates it if needed.
+  Future<Directory> _createFolder(String id, String name) async {
+    final dir = Directory(p.join((await _ownDir(id)).path, name));
     if (await FileSystemEntity.isLink(dir.path)) throw _linked(dir.path);
-    return dir.create();
+    await dir.create();
+    return await _ownFolder(id, name) ?? (throw _linked(dir.path));
   }
 
   /// Runs [fn] after everything already queued for project [id].
@@ -424,30 +441,67 @@ class ProjectStore extends ChangeNotifier {
     final json = const JsonEncoder.withIndent('  ').convert(receipt.toJson());
     return _enqueue(id, () async {
       if (_deleted.contains(id)) return;
-      await _ownDir(id);
-      final dir = await _createInside(_receiptsDirFor(id));
-      await _writeWhole(File(p.join(dir.path, '${newId()}.json')), json);
+      final dir = await _createFolder(id, 'receipts');
+      await _writeWhole(File(p.join(dir.path, '${receipt.id}.json')), json);
       exportsRecorded.value++;
     });
+  }
+
+  /// Notes that [files], by name and size, in project [id]'s exports folder
+  /// only count together: [job] is about to put them there one after the
+  /// other. Until all of them are there none is a finished export, also if
+  /// the app is killed in between.
+  Future<void> addPending(String id, String job, Map<String, int> files) {
+    _checkId(id);
+    final json = jsonEncode(files);
+    return _enqueue(id, () async {
+      if (_deleted.contains(id)) return;
+      final dir = await _createFolder(id, 'receipts');
+      await _writeWhole(File(p.join(dir.path, '$job$_pending')), json);
+    });
+  }
+
+  /// Takes back [addPending], once all the files are there or none is.
+  Future<void> removePending(String id, String job) {
+    _checkId(id);
+    return _enqueue(id, () async {
+      final dir = await _ownFolder(id, 'receipts');
+      if (dir == null) return;
+      final f = File(p.join(dir.path, '$job$_pending'));
+      if (await f.exists()) await f.delete();
+    });
+  }
+
+  static const _pending = '.pending';
+
+  /// Every set of files noted by [addPending] and not taken back.
+  Future<List<Map<String, int>>> pending(String id) => _readEach(
+      id, _pending, (name, json) => (json as Map).map((k, v) => MapEntry(k as String, (v as num).toInt())));
+
+  /// Every file in project [id]'s receipts folder whose name ends in [ext],
+  /// read by [parse]. Any that can't be are skipped and left alone.
+  Future<List<T>> _readEach<T>(String id, String ext, T Function(String name, Object? json) parse) async {
+    final dir = await _ownFolder(id, 'receipts');
+    if (dir == null) return [];
+    final found = <T>[];
+    await for (final e in dir.list(followLinks: false)) {
+      if (e is! File || p.extension(e.path) != ext) continue;
+      try {
+        found.add(parse(p.basenameWithoutExtension(e.path), jsonDecode(await e.readAsString())));
+      } catch (err) {
+        debugPrint('Skipping broken ${e.path}: $err');
+      }
+    }
+    return found;
   }
 
   /// The receipts of project [id], in no particular order. Any that can't be
   /// read, or that belong to another project, are skipped and left alone.
   Future<List<ExportReceipt>> receipts(String id) async {
-    final dir = _receiptsDirFor(id);
-    if (await FileSystemEntity.type(dir.path, followLinks: false) != FileSystemEntityType.directory) return [];
-    final found = <ExportReceipt>[];
-    await for (final e in dir.list(followLinks: false)) {
-      if (e is! File || p.extension(e.path) != '.json') continue;
-      try {
-        final r = ExportReceipt.fromJson(jsonDecode(await e.readAsString()) as Map<String, dynamic>,
-            exportsDir: exportsDirFor(id).path);
-        if (r.projectId == id) found.add(r);
-      } catch (err) {
-        debugPrint('Skipping broken receipt ${e.path}: $err');
-      }
-    }
-    return found;
+    final exportsDir = exportsDirFor(id).path;
+    final all = await _readEach(id, '.json',
+        (name, json) => ExportReceipt.fromJson(json as Map<String, dynamic>, id: name, exportsDir: exportsDir));
+    return [...all.where((r) => r.projectId == id)];
   }
 
   /// Deletes the project and every file inside its folder. Source files
@@ -477,12 +531,13 @@ class ProjectStore extends ChangeNotifier {
   bool ownsFile(Project project, String path) => p.isWithin(dirFor(project.id).path, path);
 }
 
-/// Where finished exports go on desktop: ~/Downloads/Quran Clipper.
-Future<Directory> desktopExportDir() async {
+/// Where finished exports go on desktop: ~/Downloads/Quran Clipper. Created
+/// if needed, unless [create] is false.
+Future<Directory> desktopExportDir({bool create = true}) async {
   final downloads = await getDownloadsDirectory();
   final base = downloads ?? await getApplicationDocumentsDirectory();
   final dir = Directory(p.join(base.path, 'Quran Clipper'));
-  await dir.create(recursive: true);
+  if (create) await dir.create(recursive: true);
   return dir;
 }
 

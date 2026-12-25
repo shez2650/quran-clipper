@@ -99,7 +99,7 @@ Keep a backup of the key. Without it, future APKs can't install over an existing
 | YouTube download | Bundled yt-dlp + Deno on Windows/macOS; packaged yt-dlp/Python/QuickJS on Android |
 | Google sign-in | Loopback OAuth (`googleapis_auth`), the same flow on every device |
 | Upload | YouTube Data API v3 (`googleapis`), resumable upload |
-| Previous exports | One small JSON receipt per finished file in the project's `receipts` folder ([lib/core/export_receipt.dart](lib/core/export_receipt.dart)), separate from `project.json`. Files in the project's own `exports` folder are listed even without one; files in the shared Downloads folder never are, as they could be another project's |
+| Previous exports | One small JSON receipt per finished file in the project's `receipts` folder ([lib/core/export_receipt.dart](lib/core/export_receipt.dart)), separate from `project.json`. Each holds the file's size, time and SHA-256, and a file is only opened, saved or shared while it still matches. Files in the project's own `exports` folder are listed even without one; files in the shared Downloads folder never are, as they could be another project's |
 
 Windows downloader versions, source, licenses, update steps and clean-runner verification are documented in [Windows downloader packaging](docs/windows-downloader.md). Browser URL drag-and-drop is not supported; use the clipboard-prefilled link form.
 

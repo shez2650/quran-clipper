@@ -9,6 +9,7 @@ import '../core/models.dart';
 import '../core/render.dart';
 import '../platform/ffmpeg_runner.dart';
 import 'downloader.dart';
+import 'file_digest.dart';
 import 'reverb.dart';
 import 'storage.dart';
 import 'title_card.dart';
@@ -56,6 +57,9 @@ class ExportIncomplete implements Exception {
   String toString() => cancelled ? 'Cancelled' : 'The video could not be made: $cause';
 }
 
+/// A finished file still under its staging name, and the name it's to get.
+typedef _Finished = ({String staging, String base, String ext});
+
 /// Turns a project's marked parts into finished files.
 ///
 /// Every file is written under a staging name only this export uses, and is
@@ -92,7 +96,7 @@ class Exporter {
 
   /// Files this export published, as they were then. Undoing a half-saved
   /// export removes only those still exactly as it left them.
-  final _published = <String, FileStat>{};
+  final _published = <String, ({FileStat stat, String? sha256})>{};
 
   /// What to tell the user once it's done.
   final _notices = <String>[];
@@ -125,46 +129,104 @@ class Exporter {
     }
   }
 
-  /// Gives the finished [staging] file its real name: "Title.mp3", or
-  /// "Title (2).mp3" and so on, never replacing a file that's already there.
+  /// Gives [files] their real names: "Title.mp3", or "Title (2).mp3" and so
+  /// on, never replacing a file that's already there. All of them or, if one
+  /// fails or the export is cancelled in between, none.
   ///
-  /// The name is claimed by creating it, which fails if anything (another
-  /// export in this app or another copy of it, or the user) already has it,
-  /// and only then is [staging] moved onto that empty claim.
-  Future<String> _publish(String staging, Directory dir, String base, String ext) => _oneAtATime(() async {
-        for (var i = 1; i <= 1000; i++) {
-          final target = p.join(dir.path, i == 1 ? '$base.$ext' : '$base ($i).$ext');
-          try {
-            await File(target).create(exclusive: true);
-          } on FileSystemException {
-            if (await FileSystemEntity.type(target, followLinks: false) != FileSystemEntityType.notFound) continue;
-            rethrow;
-          }
-          try {
-            try {
-              await File(staging).rename(target);
-            } on FileSystemException {
-              // A system that won't move a file over another, even this
-              // export's own empty claim: give the claim up and move straight
-              // in. No export in this app can take the name meanwhile.
-              if (!await _isEmptyFile(target)) rethrow;
-              await File(target).delete();
-              await File(staging).rename(target);
-            }
-          } catch (_) {
-            if (await _isEmptyFile(target)) {
-              try {
-                await File(target).delete();
-              } catch (_) {}
-            }
-            rethrow;
-          }
-          _owned.remove(staging);
-          _published[target] = await FileStat.stat(target);
-          return target;
+  /// The names are claimed by creating them, which fails if anything (another
+  /// export in this app or another copy of it, or the user) already has one,
+  /// and only then are the files moved onto those empty claims.
+  Future<List<String>> _publish(Project project, Directory dir, List<_Finished> files) async {
+    onStatus('Finishing…');
+    // First, as reading a long file takes a while.
+    final digests = [for (final f in files) await _digest(f.staging)];
+    cancel.throwIfCancelled();
+    return _oneAtATime(() async {
+      final targets = <String>[];
+      var pending = false;
+      try {
+        for (final f in files) {
+          targets.add(await _claim(dir, f.base, f.ext));
         }
-        throw FileSystemException('Could not find a free name for the export', p.join(dir.path, '$base.$ext'));
+        // Files inside the project count as finished by just being there.
+        pending = intoProject && files.length > 1 && await _markPending(project, files, targets);
+        for (final (i, f) in files.indexed) {
+          if (i > 0) cancel.throwIfCancelled();
+          await _moveOnto(f.staging, targets[i]);
+          _published[targets[i]] = (stat: await FileStat.stat(targets[i]), sha256: digests[i]);
+        }
+      } catch (_) {
+        final undone = await _unpublish(targets);
+        if (pending && undone) await _clearPending(project);
+        rethrow;
+      }
+      // All there, so from here on nothing can leave only some of them.
+      if (pending) await _clearPending(project);
+      return targets;
+    });
+  }
+
+  Future<String?> _digest(String path) async {
+    try {
+      return await fileDigest(path);
+    } catch (e) {
+      debugPrint('Could not read back $path: $e');
+      return null;
+    }
+  }
+
+  /// Creates the first free name in [dir], empty, and returns its path.
+  Future<String> _claim(Directory dir, String base, String ext) async {
+    for (var i = 1; i <= 1000; i++) {
+      final target = p.join(dir.path, i == 1 ? '$base.$ext' : '$base ($i).$ext');
+      try {
+        await File(target).create(exclusive: true);
+        return target;
+      } on FileSystemException {
+        if (await FileSystemEntity.type(target, followLinks: false) == FileSystemEntityType.notFound) rethrow;
+      }
+    }
+    throw FileSystemException('Could not find a free name for the export', p.join(dir.path, '$base.$ext'));
+  }
+
+  /// Moves [staging] onto this export's own empty claim, [target].
+  Future<void> _moveOnto(String staging, String target) async {
+    try {
+      await File(staging).rename(target);
+    } on FileSystemException {
+      // A system that won't move a file over another, even this export's own
+      // empty claim: give the claim up and move straight in. No export in
+      // this app can take the name meanwhile.
+      if (!await _isEmptyFile(target)) rethrow;
+      await File(target).delete();
+      await File(staging).rename(target);
+    }
+    _owned.remove(staging);
+  }
+
+  /// Notes that [targets] only count together (see ProjectStore.addPending).
+  /// Carries on without if that fails: all of them are finished and about to
+  /// be moved, and refusing to would lose them for certain.
+  Future<bool> _markPending(Project project, List<_Finished> files, List<String> targets) async {
+    try {
+      await ProjectStore.instance.addPending(project.id, _job, {
+        for (final (i, f) in files.indexed) p.basename(targets[i]): await File(f.staging).length(),
       });
+      return true;
+    } catch (e) {
+      debugPrint('Could not note the files being saved: $e');
+      return false;
+    }
+  }
+
+  Future<void> _clearPending(Project project) async {
+    try {
+      await ProjectStore.instance.removePending(project.id, _job);
+    } catch (e) {
+      // Does no harm: it only counts while one of its files is missing.
+      debugPrint('Could not clear the note of files being saved: $e');
+    }
+  }
 
   /// Records the file just published at [path], so it can be found again
   /// after a restart. The file is what matters: if this fails, the export
@@ -173,12 +235,14 @@ class Exporter {
       {required double duration, int? parts, int? videoHeight, ExportSettings? settings}) async {
     final file = _published[path]!;
     final receipt = ExportReceipt(
+      id: newId(),
       projectId: project.id,
       kind: kind,
       path: path,
       inProject: intoProject,
-      size: file.size,
-      modified: file.modified,
+      size: file.stat.size,
+      modified: file.stat.modified,
+      sha256: file.sha256,
       created: DateTime.now(),
       duration: duration,
       parts: parts,
@@ -199,18 +263,23 @@ class Exporter {
 
   String? get _notice => _notices.isEmpty ? null : _notices.join('\n');
 
-  /// Removes what this export published, but only files still exactly as it
-  /// left them: never one that something else has put there since.
-  Future<void> _unpublish() async {
-    for (final e in _published.entries.toList()) {
+  /// Removes what this export put at [targets], but only files still exactly
+  /// as it left them, or claims still empty: never one that something else
+  /// has put there since. False if one of its own is still there.
+  Future<bool> _unpublish(List<String> targets) async {
+    var undone = true;
+    for (final path in targets) {
+      final was = _published.remove(path)?.stat;
       try {
-        final now = await FileStat.stat(e.key);
-        if (now.type == FileSystemEntityType.file && now.size == e.value.size && now.modified == e.value.modified) {
-          await File(e.key).delete();
-        }
-      } catch (_) {}
-      _published.remove(e.key);
+        final now = await FileStat.stat(path);
+        if (now.type != FileSystemEntityType.file) continue;
+        final own = was == null ? now.size == 0 : now.size == was.size && now.modified == was.modified;
+        if (own) await File(path).delete();
+      } catch (_) {
+        undone = false;
+      }
     }
+    return undone;
   }
 
   Future<void> _discard(Iterable<String> paths) async {
@@ -267,62 +336,57 @@ class Exporter {
     final sizes = await Future.wait(sources.map((source) => File(source).length()));
     final total = sizes.fold<int>(0, (sum, size) => sum + size);
     final outDir = await _outputDir(project);
-    final published = <String>[];
+    final staged = <_Finished>[];
     var copied = 0;
     var lastReport = DateTime.fromMillisecondsSinceEpoch(0);
     onStatus('Saving unchanged recording…');
-    try {
-      for (var i = 0; i < sources.length; i++) {
-        cancel.throwIfCancelled();
-        final extension = p.extension(sources[i]);
-        final ext = extension.isEmpty ? 'media' : extension.substring(1);
-        final staging = _scratch(outDir, 'staging', ext);
-        final sink = File(staging).openWrite();
-        var written = 0;
+    for (var i = 0; i < sources.length; i++) {
+      cancel.throwIfCancelled();
+      final extension = p.extension(sources[i]);
+      final ext = extension.isEmpty ? 'media' : extension.substring(1);
+      final staging = _scratch(outDir, 'staging', ext);
+      final sink = File(staging).openWrite();
+      var written = 0;
+      try {
+        // addStream waits for each piece to be written before reading the
+        // next, so a fast disk read can't fill memory; flushed once at the end.
+        await sink.addStream(File(sources[i]).openRead().map((bytes) {
+          cancel.throwIfCancelled();
+          written += bytes.length;
+          copied += bytes.length;
+          final now = DateTime.now();
+          if (total > 0 && now.difference(lastReport) >= const Duration(milliseconds: 100)) {
+            lastReport = now;
+            onProgress(copied / total);
+          }
+          return bytes;
+        }));
+        await sink.flush();
+      } finally {
         try {
-          // addStream waits for each piece to be written before reading the
-          // next, so a fast disk read can't fill memory; flushed once at the end.
-          await sink.addStream(File(sources[i]).openRead().map((bytes) {
-            cancel.throwIfCancelled();
-            written += bytes.length;
-            copied += bytes.length;
-            final now = DateTime.now();
-            if (total > 0 && now.difference(lastReport) >= const Duration(milliseconds: 100)) {
-              lastReport = now;
-              onProgress(copied / total);
-            }
-            return bytes;
-          }));
-          await sink.flush();
-        } finally {
-          try {
-            await sink.close();
-          } catch (_) {}
-        }
-        cancel.throwIfCancelled();
-        final size = await File(staging).length();
-        if (written != sizes[i] || size != sizes[i]) {
-          throw FileSystemException('The copy came out ${size == sizes[i] ? 'incomplete' : 'a different size'} '
-              '($size of ${sizes[i]} bytes). Check there is enough free space.', staging);
-        }
-        final base = '${safeFileName(project.title)} (original${i == 0 ? '' : ' video'})';
-        published.add(await _publish(staging, outDir, base, ext));
+          await sink.close();
+        } catch (_) {}
       }
       cancel.throwIfCancelled();
-      // Only now that all of it is there to stay.
-      final files = [
-        for (final path in published) await _record(project, ExportKind.original, path, duration: project.duration),
-      ];
-      onStatus('Done');
-      onProgress(1);
-      return ExportResult(audioPath: published.first,
-          videoPath: project.videoPath == null ? null : published.last, files: files,
-          duration: project.duration, took: clock.elapsed, notice: _notice);
-    } catch (_) {
-      // All or nothing: a half-saved pair is no use.
-      await _unpublish();
-      rethrow;
+      final size = await File(staging).length();
+      if (written != sizes[i] || size != sizes[i]) {
+        throw FileSystemException('The copy came out ${size == sizes[i] ? 'incomplete' : 'a different size'} '
+            '($size of ${sizes[i]} bytes). Check there is enough free space.', staging);
+      }
+      final base = '${safeFileName(project.title)} (original${i == 0 ? '' : ' video'})';
+      staged.add((staging: staging, base: base, ext: ext));
     }
+    cancel.throwIfCancelled();
+    // Only now that every copy is complete: a half-saved pair is no use.
+    final published = await _publish(project, outDir, staged);
+    final files = [
+      for (final path in published) await _record(project, ExportKind.original, path, duration: project.duration),
+    ];
+    onStatus('Done');
+    onProgress(1);
+    return ExportResult(audioPath: published.first,
+        videoPath: project.videoPath == null ? null : published.last, files: files,
+        duration: project.duration, took: clock.elapsed, notice: _notice);
   }
 
   /// Cuts and joins the sound into [output], [total] seconds long. A late cut
@@ -526,6 +590,8 @@ class Exporter {
     final outDir = await _outputDir(project);
     final base = '${safeFileName(project.title)}${s.masjidReverb ? ' (masjid reverb)' : ''}';
     final workDir = await ProjectStore.instance.createDir(project.id);
+    Future<String> publish(String staging, String ext) async =>
+        (await _publish(project, outDir, [(staging: staging, base: base, ext: ext)])).single;
 
     // With a video, sound that would otherwise be encoded twice (MP3 or Opus,
     // then AAC for the video) is rendered once to a lossless master and both
@@ -582,9 +648,9 @@ class Exporter {
       await _ffmpeg(buildEncodeAudioArgs(input: rendered, settings: s, output: staging), staging, workDir,
           onProgress: (sec) => step(wEncode, total > 0 ? sec / total : 0));
       done += wEncode;
-      audioOut = await _publish(staging, outDir, base, s.format.extension);
+      audioOut = await publish(staging, s.format.extension);
     } else {
-      audioOut = await _publish(rendered, outDir, base, s.format.extension);
+      audioOut = await publish(rendered, s.format.extension);
     }
     final parts = project.reverbOnly ? null : segs.length;
     // Straight away: the audio is kept whatever becomes of the video.
@@ -627,7 +693,7 @@ class Exporter {
         if (footage && videoHeight != null && videoHeight < s.videoHeight) {
           _notices.add('The video is ${videoHeight}p: the source has nothing sharper.');
         }
-        final videoOut = await _publish(staging, outDir, base, 'mp4');
+        final videoOut = await publish(staging, 'mp4');
         videoFile = await _record(project, ExportKind.video, videoOut,
             duration: total, parts: parts, videoHeight: videoHeight, settings: s);
       } catch (e) {
