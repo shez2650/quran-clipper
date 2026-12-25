@@ -29,7 +29,8 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
 3. **Export.** Choose:
    - **Audio format:** MP3 (default), M4A, Opus, WAV or FLAC.
    - **Between parts:** hard cut (default), fade, crossfade or a silent gap, with an adjustable length.
-   - **Extras:** volume levelling, a fade at the start and end, and [masjid reverb](#masjid-reverb).
+   - **Extras:** final audio normalisation, a fade at the start and end, and [masjid reverb](#masjid-reverb).
+     - **Normalise final audio** adjusts the overall loudness of the whole export. It doesn't match parts to each other, so quiet parts may still sound quieter.
    - **Video:** none, a still image or title card, or the original footage.
    - **Make these my defaults** saves your choices.
 
@@ -47,7 +48,7 @@ Exports with it on are named `Title (masjid reverb).mp3`, so they don't get mixe
 
 ### Just add reverb
 
-To put a whole file through the reverb with no cutting, choose **Just add reverb** after picking the file or link. You get the same Amount, Sparkle and preview, the preview being the last 20 seconds of the file, along with the audio format, volume, video and YouTube options. **Clip instead** at the top switches to marking parts by hand. The project stays in your list and reopens on this screen.
+To put a whole file through the reverb with no cutting, choose **Just add reverb** after picking the file or link. You get the same Amount, Sparkle and preview, the preview being the last 20 seconds of the file, along with the audio format, **Normalise final audio**, fade, video and YouTube options. **Clip instead** at the top switches to marking parts by hand. The project stays in your list and reopens on this screen.
 
 ## YouTube upload (one-time setup)
 
