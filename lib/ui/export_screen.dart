@@ -224,7 +224,9 @@ class _ExportScreenState extends State<ExportScreen> {
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
-    final total = _keepOriginal ? project.duration : stitchedDuration(project.segments, s);
+    // The parts as the export cuts them, so this agrees with the title card.
+    final total =
+        _keepOriginal ? project.duration : stitchedDuration(exportSegments(project.segments, project.duration), s);
     return Scaffold(
       appBar: AppBar(
         title: Text(_keepOriginal ? 'Keep recording as is' : _reverbOnly ? 'Masjid reverb' : 'Export'),

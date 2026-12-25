@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import '../core/models.dart';
 import '../core/render.dart';
+import '../core/time_format.dart';
 import '../platform/ffmpeg_runner.dart';
 import 'downloader.dart';
 import 'reverb.dart';
@@ -59,8 +60,13 @@ class ExportIncomplete implements Exception {
 /// creating the file, so two exports finishing together never get the same
 /// name.
 class Exporter {
-  Exporter({required this.onStatus, required this.onProgress, CancelHandle? cancel, this.downloader})
-      : cancel = cancel ?? CancelHandle();
+  Exporter({
+    required this.onStatus,
+    required this.onProgress,
+    CancelHandle? cancel,
+    this.downloader,
+    this.titleCard = renderTitleCard,
+  }) : cancel = cancel ?? CancelHandle();
 
   final void Function(String status) onStatus;
 
@@ -70,6 +76,9 @@ class Exporter {
 
   /// Fetches footage that isn't on disk. A new one by default.
   final YouTubeDownloader? downloader;
+
+  /// Draws the picture of a still-image video that has none of its own.
+  final Future<File> Function({required String title, String? subtitle, required String outputPath}) titleCard;
 
   /// Unique to this export, for its staging and scratch files.
   final String _job = newId();
@@ -559,9 +568,11 @@ class Exporter {
           onStatus('Making video…');
           var image = s.imagePath;
           if (image == null || !File(image).existsSync()) {
-            image = (await renderTitleCard(
+            // Written as the export screen writes it, so the two agree.
+            final length = formatTime(total, decimals: 0);
+            image = (await titleCard(
               title: project.title,
-              subtitle: project.reverbOnly ? _mins(total) : '${segs.length} part${segs.length == 1 ? '' : 's'} · ${_mins(total)}',
+              subtitle: project.reverbOnly ? length : '${segs.length} part${segs.length == 1 ? '' : 's'} · $length',
               outputPath: _scratch(workDir, 'title', 'png'),
             ))
                 .path;
@@ -595,10 +606,5 @@ class Exporter {
     onStatus('Done');
     return ExportResult(audioPath: audioOut, videoPath: videoOut, duration: total, took: clock.elapsed,
         videoHeight: videoHeight, notice: _notices.isEmpty ? null : _notices.join('\n'));
-  }
-
-  static String _mins(double sec) {
-    final m = (sec / 60).round();
-    return m < 1 ? '${sec.round()}s' : '$m min';
   }
 }
