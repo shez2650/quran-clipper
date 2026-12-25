@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../core/join_excerpt.dart';
 import '../core/models.dart';
 import '../core/render.dart';
 import '../platform/ffmpeg_runner.dart';
@@ -163,6 +164,21 @@ Future<void> _deleteQuietly(File f) async {
   } catch (_) {}
 }
 
+/// Runs ffmpeg with [args] into a new WAV in [dir]. A cancelled or failed
+/// render leaves no file behind.
+Future<String> _renderWav(Directory dir, List<String> Function(String output) args, CancelHandle? cancel) async {
+  await dir.create(recursive: true);
+  final file = File(p.join(dir.path, 'preview_${newId()}.wav'));
+  try {
+    await FfmpegRunner.instance.run(args(file.path), cancel: cancel);
+  } catch (e) {
+    if (e is FfmpegAbandoned) unawaited(e.stopped.then((_) => _deleteQuietly(file)));
+    await _deleteQuietly(file);
+    rethrow;
+  }
+  return file.path;
+}
+
 /// Renders a short stretch of [project] to a WAV in [dir] for listening.
 ///
 /// Each part is read from just before where it starts, so a stretch near the
@@ -176,7 +192,6 @@ Future<String> renderPreview({
   double seconds = 20,
   CancelHandle? cancel,
 }) async {
-  await dir.create(recursive: true);
   // Edge fades belong to the whole result, not to this stretch of it.
   final s = settings.copy()
     ..format = AudioFormat.wav
@@ -185,23 +200,36 @@ Future<String> renderPreview({
     ..masjidReverb = withReverb;
   final reverb = withReverb ? await MasjidReverb.instance.rig(cancel: cancel) : null;
   cancel?.throwIfCancelled();
-  final file = File(p.join(dir.path, 'preview_${newId()}.wav'));
-  try {
-    await FfmpegRunner.instance.run(
-      buildAudioArgs(
-        input: project.audioPath,
-        segments: previewSegments(project.segments, seconds),
-        settings: s,
-        output: file.path,
-        reverb: reverb,
-        seekEachPart: true,
-      ),
-      cancel: cancel,
-    );
-  } catch (e) {
-    if (e is FfmpegAbandoned) unawaited(e.stopped.then((_) => _deleteQuietly(file)));
-    await _deleteQuietly(file);
-    rethrow;
+  return _renderWav(
+    dir,
+    (output) => buildAudioArgs(
+      input: project.audioPath,
+      segments: previewSegments(project.segments, seconds),
+      settings: s,
+      output: output,
+      reverb: reverb,
+      seekEachPart: true,
+    ),
+    cancel,
+  );
+}
+
+/// Renders [excerpt], a join of [project], to a WAV in [dir] for listening.
+/// As fast near the end of a long recording as at the start, and a cancelled
+/// or failed render leaves no file behind. Refuses what an export would.
+Future<String> renderJoinPreview({
+  required Project project,
+  required JoinExcerpt excerpt,
+  required Directory dir,
+  CancelHandle? cancel,
+}) async {
+  final problems = validateSegments(project.segments, project.duration, fps: excerpt.fps);
+  if (problems.isNotEmpty) throw FfmpegException(problems.join('\n'));
+  if (!await File(excerpt.input).exists()) {
+    throw FfmpegException('The recording for this project is no longer there. Open the file again.');
   }
-  return file.path;
+  cancel?.throwIfCancelled();
+  final reverb = excerpt.settings.masjidReverb ? await MasjidReverb.instance.rig(cancel: cancel) : null;
+  cancel?.throwIfCancelled();
+  return _renderWav(dir, (output) => buildJoinExcerptArgs(excerpt, output: output, reverb: reverb), cancel);
 }

@@ -11,6 +11,7 @@ import '../core/render.dart';
 import '../core/time_format.dart';
 import '../platform/ffmpeg_runner.dart';
 import '../services/reverb.dart';
+import 'preview_turn.dart';
 import 'stall_hint.dart';
 
 const _previewSeconds = 20.0;
@@ -28,11 +29,14 @@ typedef PreviewRenderer = Future<String> Function({
 /// by ear without a full export. Switches between "with reverb" and "original"
 /// at the same moment, to compare them.
 class ReverbPreview extends StatefulWidget {
-  const ReverbPreview({super.key, required this.project, required this.settings, required this.enabled, this.render});
+  const ReverbPreview({super.key, required this.project, required this.settings, required this.enabled, this.turn, this.render});
 
   final Project project;
   final ExportSettings settings;
   final bool enabled;
+
+  /// Shared with the other previews on the screen.
+  final PreviewTurn? turn;
 
   /// Makes the preview file. [renderPreview] by default; a stand-in for tests.
   @visibleForTesting
@@ -72,6 +76,31 @@ class _ReverbPreviewState extends State<ReverbPreview> {
     super.initState();
     _amount = widget.settings.reverbAmount;
     _sparkle = widget.settings.reverbSparkle;
+    widget.turn?.addListener(_onTurn);
+  }
+
+  /// Another preview has started playing.
+  void _onTurn() {
+    if (!widget.turn!.isHeldBy(this)) _standDown();
+  }
+
+  /// Stops playing, and makes sure a preview still being made can't start
+  /// playing once it's ready.
+  void _standDown() {
+    _player?.pause();
+    _request++;
+    _cancel?.cancel();
+    _stallTimer?.cancel();
+    if (_busy || _stalled) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _stalled = false;
+          });
+        }
+      });
+    }
   }
 
   /// Everything that changes what the preview sounds like.
@@ -92,24 +121,12 @@ class _ReverbPreviewState extends State<ReverbPreview> {
   @override
   void didUpdateWidget(ReverbPreview old) {
     super.didUpdateWidget(old);
-    if (!widget.enabled && old.enabled) {
-      // An export is starting: stop playing, and make sure a preview still
-      // being made can't start playing over it once it's ready.
-      _player?.pause();
-      _request++;
-      _cancel?.cancel();
-      _stallTimer?.cancel();
-      if (_busy || _stalled) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            setState(() {
-              _busy = false;
-              _stalled = false;
-            });
-          }
-        });
-      }
+    if (!identical(old.turn, widget.turn)) {
+      old.turn?.removeListener(_onTurn);
+      widget.turn?.addListener(_onTurn);
     }
+    // An export is starting.
+    if (!widget.enabled && old.enabled) _standDown();
     // Trying Light against Strong should just keep playing.
     final s = widget.settings;
     if (s.reverbAmount != _amount || s.reverbSparkle != _sparkle) {
@@ -121,6 +138,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
 
   @override
   void dispose() {
+    widget.turn?.removeListener(_onTurn);
     _cancel?.cancel();
     _stallTimer?.cancel();
     for (final s in _subs) {
@@ -167,6 +185,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
   /// fails, what was playing stays as it was.
   Future<void> _load(bool withReverb) async {
     if (!mounted) return;
+    widget.turn?.take(this);
     final key = _key(withReverb);
     final request = ++_request;
     final cancelPrevious = _cancel;
@@ -227,6 +246,11 @@ class _ReverbPreviewState extends State<ReverbPreview> {
     }
   }
 
+  void _playOrPause() {
+    if (!_playing) widget.turn?.take(this);
+    _player?.playOrPause();
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
@@ -270,7 +294,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
                     : IconButton.filled(
                         tooltip: _playing ? 'Pause' : 'Play',
                         icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
-                        onPressed: ready ? () => _player?.playOrPause() : null,
+                        onPressed: ready ? _playOrPause : null,
                       ),
                 Expanded(
                   child: Slider(

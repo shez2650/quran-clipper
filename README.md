@@ -29,6 +29,7 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
 3. **Export.** Choose:
    - **Audio format:** MP3 (default), M4A, Opus, WAV or FLAC.
    - **Between parts:** hard cut (default), fade, crossfade or a silent gap, with an adjustable length.
+     - **Hear a join** plays about 3 seconds either side of a join as the export will have it, with its gap, fade or crossfade and any reverb, without exporting the whole recording. Pick a join or step through them with the arrows, **Repeat** it, and switch between **As exported** and **Dry** (the parts back to back with nothing added). With **Even out the volume** on, the preview's loudness is only approximate, because the export levels the whole recording.
    - **Extras:** volume levelling, a fade at the start and end, and [masjid reverb](#masjid-reverb).
    - **Video:** none, a still image or title card, or the original footage.
    - **Make these my defaults** saves your choices.
