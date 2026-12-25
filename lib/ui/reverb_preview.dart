@@ -11,6 +11,7 @@ import '../core/render.dart';
 import '../core/time_format.dart';
 import '../platform/ffmpeg_runner.dart';
 import '../services/reverb.dart';
+import 'adaptive_segments.dart';
 import 'stall_hint.dart';
 
 const _previewSeconds = 20.0;
@@ -288,13 +289,10 @@ class _ReverbPreviewState extends State<ReverbPreview> {
               ],
             ),
             const SizedBox(height: 4),
-            SegmentedButton<bool>(
-              segments: const [
-                ButtonSegment(value: true, label: Text('With reverb')),
-                ButtonSegment(value: false, label: Text('Original')),
-              ],
-              selected: {_withReverb},
-              onSelectionChanged: ready && !_busy ? (v) => _load(v.first) : null,
+            AdaptiveSegments<bool>(
+              choices: const {true: 'With reverb', false: 'Original'},
+              selected: _withReverb,
+              onChanged: ready && !_busy ? _load : null,
             ),
             if (_stale && !_busy) ...[
               const SizedBox(height: 8),

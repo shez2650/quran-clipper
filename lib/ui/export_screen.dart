@@ -18,6 +18,7 @@ import '../platform/file_save.dart';
 import '../platform/stay_awake.dart';
 import '../services/exporter.dart';
 import '../services/storage.dart';
+import 'adaptive_segments.dart';
 import 'mark_screen.dart';
 import 'reverb_preview.dart';
 import 'stall_hint.dart';
@@ -225,16 +226,28 @@ class _ExportScreenState extends State<ExportScreen> {
   Widget build(BuildContext context) {
     final t = Theme.of(context);
     final total = _keepOriginal ? project.duration : stitchedDuration(project.segments, s);
+    // With large text on a phone, the words of the button at the top would
+    // squeeze out the title. (Measured at the button's own text size, as
+    // Android enlarges small text more than big text.)
+    final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final roomForWords = MediaQuery.sizeOf(context).width / textScale >= 240;
     return Scaffold(
       appBar: AppBar(
         title: Text(_keepOriginal ? 'Keep recording as is' : _reverbOnly ? 'Masjid reverb' : 'Export'),
         actions: [
           if (_reverbOnly || _keepOriginal)
-            TextButton.icon(
-              onPressed: _running ? null : _clipInstead,
-              icon: const Icon(Icons.content_cut),
-              label: const Text('Clip instead'),
-            ),
+            if (roomForWords)
+              TextButton.icon(
+                onPressed: _running ? null : _clipInstead,
+                icon: const Icon(Icons.content_cut),
+                label: const Text('Clip instead'),
+              )
+            else
+              IconButton(
+                tooltip: 'Clip instead',
+                onPressed: _running ? null : _clipInstead,
+                icon: const Icon(Icons.content_cut),
+              ),
         ],
       ),
       body: Center(
@@ -299,19 +312,11 @@ class _ExportScreenState extends State<ExportScreen> {
                 ),
                 if (s.format.lossy) ...[
                   const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      const Text('Quality'),
-                      const SizedBox(width: 16),
-                      DropdownButton<int>(
-                        value: s.bitrateKbps,
-                        onChanged: _running ? null : (v) => setState(() => s.bitrateKbps = v!),
-                        items: [
-                          for (final b in bitrateChoices(s.format))
-                            DropdownMenuItem(value: b, child: Text('$b kbps${b == 192 ? ' (recommended)' : ''}')),
-                        ],
-                      ),
-                    ],
+                  _dropdown(
+                    'Quality',
+                    value: s.bitrateKbps,
+                    choices: {for (final b in bitrateChoices(s.format)) b: '$b kbps${b == 192 ? ' (recommended)' : ''}'},
+                    onChanged: (v) => s.bitrateKbps = v,
                   ),
                 ],
                 if (!_reverbOnly) ...[
@@ -398,22 +403,28 @@ class _ExportScreenState extends State<ExportScreen> {
                 if (s.video == VideoMode.stillImage)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
-                    child: Row(
+                    child: Wrap(
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        if (s.imagePath != null)
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: Image.file(File(s.imagePath!), width: 96, height: 54, fit: BoxFit.cover),
-                          )
-                        else
-                          Container(
-                            width: 96,
-                            height: 54,
-                            decoration: BoxDecoration(color: const Color(0xFF123C33), borderRadius: BorderRadius.circular(8)),
-                            alignment: Alignment.center,
-                            child: const Text('Title card', style: TextStyle(color: Color(0xFFC9A75A), fontSize: 11)),
-                          ),
-                        const SizedBox(width: 12),
+                        Padding(
+                          padding: const EdgeInsets.only(right: 12),
+                          child: s.imagePath != null
+                              ? ClipRRect(
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: Image.file(File(s.imagePath!), width: 96, height: 54, fit: BoxFit.cover),
+                                )
+                              : Container(
+                                  constraints: const BoxConstraints(minWidth: 96, minHeight: 54),
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(color: const Color(0xFF123C33), borderRadius: BorderRadius.circular(8)),
+                                  child: const Center(
+                                    widthFactor: 1,
+                                    heightFactor: 1,
+                                    child: Text('Title card', style: TextStyle(color: Color(0xFFC9A75A), fontSize: 11)),
+                                  ),
+                                ),
+                        ),
                         OutlinedButton(onPressed: _running ? null : _pickImage, child: const Text('Choose picture')),
                         if (s.imagePath != null)
                           TextButton(
@@ -429,20 +440,11 @@ class _ExportScreenState extends State<ExportScreen> {
                     ),
                   ),
                 if (s.video != VideoMode.none)
-                  Row(
-                    children: [
-                      const Text('Resolution'),
-                      const SizedBox(width: 16),
-                      DropdownButton<int>(
-                        value: s.videoHeight,
-                        onChanged: _running ? null : (v) => setState(() => s.videoHeight = v!),
-                        items: const [
-                          DropdownMenuItem(value: 480, child: Text('480p')),
-                          DropdownMenuItem(value: 720, child: Text('720p')),
-                          DropdownMenuItem(value: 1080, child: Text('1080p')),
-                        ],
-                      ),
-                    ],
+                  _dropdown(
+                    'Resolution',
+                    value: s.videoHeight,
+                    choices: const {480: '480p', 720: '720p', 1080: '1080p'},
+                    onChanged: (v) => s.videoHeight = v,
                   ),
                 if (_resolutionHint() case final hint?)
                   Text(hint, style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
@@ -505,21 +507,41 @@ class _ExportScreenState extends State<ExportScreen> {
 
   String _videoDescription(VideoMode v) => _reverbOnly && v == VideoMode.original ? 'Keep the video' : v.description;
 
-  List<Widget> _reverbControls() => [
-        Row(
-          children: [
-            const Text('Amount'),
-            const SizedBox(width: 16),
-            Expanded(
-              child: SegmentedButton<ReverbAmount>(
-                segments: [
-                  for (final a in ReverbAmount.values) ButtonSegment(value: a, label: Text(a.label)),
-                ],
-                selected: {s.reverbAmount},
-                onSelectionChanged: _running ? null : (v) => setState(() => s.reverbAmount = v.first),
-              ),
+  /// A drop-down beside its label, or below it when there isn't room for both.
+  /// A choice too long for a line of its own wraps, so large text is never cut
+  /// off.
+  Widget _dropdown(
+    String label, {
+    required int value,
+    required Map<int, String> choices,
+    required ValueChanged<int> onChanged,
+  }) =>
+      Wrap(
+        spacing: 16,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(label),
+          // Only as wide as the longest choice, but never wider than the screen.
+          IntrinsicWidth(
+            child: DropdownButton<int>(
+              isExpanded: true,
+              itemHeight: null,
+              value: value,
+              onChanged: _running ? null : (v) => setState(() => onChanged(v!)),
+              items: [
+                for (final MapEntry(:key, :value) in choices.entries) DropdownMenuItem(value: key, child: Text(value)),
+              ],
             ),
-          ],
+          ),
+        ],
+      );
+
+  List<Widget> _reverbControls() => [
+        AdaptiveSegments<ReverbAmount>(
+          label: 'Amount',
+          choices: {for (final a in ReverbAmount.values) a: a.label},
+          selected: s.reverbAmount,
+          onChanged: _running ? null : (v) => setState(() => s.reverbAmount = v),
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
