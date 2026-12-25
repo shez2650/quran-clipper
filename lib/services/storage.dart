@@ -360,18 +360,42 @@ class ProjectStore extends ChangeNotifier {
     _checkId(id);
     if (_deleted.contains(id)) return Future.value();
     project.updated = DateTime.now();
-    // What the project is now, not when this save gets its turn.
-    final json = const JsonEncoder.withIndent('  ').convert(project.toJson());
-    return _enqueue(id, () => _write(project, json));
+    // What the project is now, not when this save gets its turn. Except for
+    // the title: a rename that lands first must not be undone.
+    final json = project.toJson();
+    return _enqueue(id, () async {
+      if (_deleted.contains(id)) return;
+      await _write(id, json..['title'] = project.title);
+      projects.removeWhere((e) => e.id == id);
+      projects.insert(0, project);
+      notifyListeners();
+    });
   }
 
-  Future<void> _write(Project project, String json) async {
-    if (_deleted.contains(project.id)) return;
-    final dir = await _ownDir(project.id);
+  /// Gives project [id] a new title and changes nothing else about it, not
+  /// even its place in the list. The project itself only changes once the new
+  /// title is saved: if that fails it keeps the old one, and the error is
+  /// passed on to be shown.
+  Future<void> rename(String id, String title) {
+    _checkId(id);
+    final name = title.trim();
+    if (name.isEmpty) throw ArgumentError.value(title, 'title', 'A project needs a title');
+    return _enqueue(id, () async {
+      final project = projects.where((e) => e.id == id).firstOrNull;
+      if (project == null) throw StateError('Project $id was deleted');
+      await _write(id, project.toJson()..['title'] = name);
+      project.title = name;
+      notifyListeners();
+    });
+  }
+
+  /// Replaces the project.json of [id] in one step, or not at all.
+  Future<void> _write(String id, Map<String, dynamic> json) async {
+    final dir = await _ownDir(id);
     final f = File(p.join(dir.path, 'project.json'));
     final tmp = File(p.join(dir.path, 'project.${newId()}.tmp'));
     try {
-      await tmp.writeAsString(json, flush: true);
+      await tmp.writeAsString(const JsonEncoder.withIndent('  ').convert(json), flush: true);
       // Replaces project.json itself, even if it was a link: never what a
       // link points to.
       await tmp.rename(f.path);
@@ -381,10 +405,6 @@ class ProjectStore extends ChangeNotifier {
       } catch (_) {}
       rethrow;
     }
-    if (_deleted.contains(project.id)) return;
-    projects.removeWhere((e) => e.id == project.id);
-    projects.insert(0, project);
-    notifyListeners();
   }
 
   /// Deletes the project and every file inside its folder. Source files

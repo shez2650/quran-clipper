@@ -5,12 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../core/models.dart';
+import '../core/search.dart';
 import '../core/time_format.dart';
 import '../platform/share_inbox.dart';
 import '../services/downloader.dart';
 import '../services/storage.dart';
 import 'choose_screen.dart';
 import 'import_screen.dart';
+import 'rename_dialog.dart';
 import 'settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -30,6 +32,9 @@ class _HomeScreenState extends State<HomeScreen> {
   /// The import screen that's open, if any, and whether it's importing.
   ({Route<void> route, ValueNotifier<bool> working})? _import;
 
+  final _search = TextEditingController();
+  final _scroll = ScrollController();
+
   @override
   void initState() {
     super.initState();
@@ -43,6 +48,8 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     if (widget.receiveShares && ShareInbox.instance.onShared == _takeShare) ShareInbox.instance.onShared = null;
+    _search.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -107,6 +114,30 @@ class _HomeScreenState extends State<HomeScreen> {
     await _openImport(link: YouTubeDownloader.parseUrlId(text) != null ? text.trim() : null, editLink: true);
   }
 
+  /// Shows what matches now, from the top.
+  void _searchChanged() {
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+    setState(() {});
+  }
+
+  void _clearSearch() {
+    _search.clear();
+    _searchChanged();
+  }
+
+  static String _reason(Object e) => e is FileSystemException ? e.osError?.message ?? e.message : '$e';
+
+  Future<void> _rename(Project p) async {
+    final title = await askProjectTitle(context, p.title);
+    if (title == null || title == p.title || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ProjectStore.instance.rename(p.id, title);
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('Could not rename "${p.title}", so it keeps that title: ${_reason(e)}')));
+    }
+  }
+
   Future<void> _delete(Project p) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -123,9 +154,12 @@ class _HomeScreenState extends State<HomeScreen> {
     final messenger = ScaffoldMessenger.of(context);
     try {
       await ProjectStore.instance.delete(p);
+      // The search field goes with the last project. What was in it must not
+      // hide the next one.
+      if (mounted && ProjectStore.instance.projects.isEmpty) _clearSearch();
     } catch (e) {
       // The project is still there, and still saved as it changes.
-      messenger.showSnackBar(SnackBar(content: Text('Could not delete "${p.title}": ${e is FileSystemException ? e.message : e}')));
+      messenger.showSnackBar(SnackBar(content: Text('Could not delete "${p.title}": ${_reason(e)}')));
     }
   }
 
@@ -164,42 +198,91 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _list(ThemeData theme, List<Project> projects) => ListView.separated(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
-      itemCount: projects.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 10),
-      itemBuilder: (context, i) {
-        final p = projects[i];
-        return Card(
-          clipBehavior: Clip.antiAlias,
-          child: ListTile(
-            contentPadding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
-            leading: CircleAvatar(
-              backgroundColor: theme.colorScheme.primaryContainer,
-              child: Icon(
-                p.sourceUrl != null ? Icons.smart_display_outlined : (p.videoPath != null ? Icons.movie_outlined : Icons.graphic_eq),
-                color: theme.colorScheme.onPrimaryContainer,
+  Widget _list(ThemeData theme, List<Project> projects) {
+    final query = _search.text;
+    final shown = [for (final p in projects) if (projectMatches(p, query)) p];
+    return CustomScrollView(
+      controller: _scroll,
+      slivers: [
+        PinnedHeaderSliver(
+          child: ColoredBox(
+            color: theme.scaffoldBackgroundColor,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+              child: TextField(
+                controller: _search,
+                textInputAction: TextInputAction.search,
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: 'Search titles and parts',
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: query.isEmpty
+                      ? null
+                      : IconButton(tooltip: 'Clear search', icon: const Icon(Icons.close), onPressed: _clearSearch),
+                ),
+                onChanged: (_) => _searchChanged(),
+                // So the keyboard doesn't come back after opening a project.
+                onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
               ),
             ),
-            title: Text(p.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-            subtitle: Text(
-              p.keepOriginal
-                  ? ['Original recording', if (p.duration > 0) formatLength(p.duration), _ago(p.updated)].join(' · ')
-                  : p.reverbOnly
-                  ? 'Masjid reverb · ${formatLength(p.duration)} · ${_ago(p.updated)}'
-                  : '${p.segments.length} part${p.segments.length == 1 ? '' : 's'}'
-                      ' · ${formatLength(p.stitchedLength)} of ${formatLength(p.duration)}'
-                      ' · ${_ago(p.updated)}',
-            ),
-            trailing: PopupMenuButton<String>(
-              onSelected: (v) => v == 'delete' ? _delete(p) : null,
-              itemBuilder: (_) => const [PopupMenuItem(value: 'delete', child: Text('Delete'))],
-            ),
-            onTap: () => _open(screenFor(p)),
           ),
-        );
-      },
+        ),
+        if (shown.isEmpty)
+          SliverFillRemaining(hasScrollBody: false, child: _NoMatches(query: query.trim(), onClear: _clearSearch))
+        else
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 120),
+            sliver: SliverList.separated(
+              itemCount: shown.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 10),
+              itemBuilder: (context, i) => _tile(theme, shown[i], query),
+            ),
+          ),
+      ],
     );
+  }
+
+  Widget _tile(ThemeData theme, Project p, String query) {
+    final details = p.keepOriginal
+        ? ['Original recording', if (p.duration > 0) formatLength(p.duration), _ago(p.updated)].join(' · ')
+        : p.reverbOnly
+        ? 'Masjid reverb · ${formatLength(p.duration)} · ${_ago(p.updated)}'
+        : '${p.segments.length} part${p.segments.length == 1 ? '' : 's'}'
+            ' · ${formatLength(p.stitchedLength)} of ${formatLength(p.duration)}'
+            ' · ${_ago(p.updated)}';
+    // Why it's here, when the title doesn't say.
+    final part = titleMatches(p, query) ? null : matchingLabel(p, query);
+    return Card(
+      // So a choice from an open menu never lands on another project when the
+      // list changes under it.
+      key: ValueKey(p.id),
+      clipBehavior: Clip.antiAlias,
+      child: ListTile(
+        contentPadding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+        leading: CircleAvatar(
+          backgroundColor: theme.colorScheme.primaryContainer,
+          child: Icon(
+            p.sourceUrl != null ? Icons.smart_display_outlined : (p.videoPath != null ? Icons.movie_outlined : Icons.graphic_eq),
+            color: theme.colorScheme.onPrimaryContainer,
+          ),
+        ),
+        title: Text(p.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+        subtitle: Text(part == null ? details : 'Part: $part\n$details'),
+        trailing: PopupMenuButton<String>(
+          onSelected: (v) => switch (v) {
+            'rename' => _rename(p),
+            'delete' => _delete(p),
+            _ => null,
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem(value: 'rename', child: Text('Rename')),
+            PopupMenuItem(value: 'delete', child: Text('Delete')),
+          ],
+        ),
+        onTap: () => _open(screenFor(p)),
+      ),
+    );
+  }
 
   static String _ago(DateTime t) {
     final d = DateTime.now().difference(t);
@@ -236,6 +319,40 @@ class _NewButtons extends StatelessWidget {
           ),
         ],
       );
+}
+
+/// Shown when a search finds none of the projects.
+class _NoMatches extends StatelessWidget {
+  const _NoMatches({required this.query, required this.onClear});
+  final String query;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(32, 32, 32, 120),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(Icons.search_off, size: 48, color: t.colorScheme.onSurfaceVariant),
+          const SizedBox(height: 12),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              'No project has a title or part called "$query"',
+              style: t.textTheme.bodyLarge,
+              textAlign: TextAlign.center,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(height: 16),
+          FilledButton.tonal(onPressed: onClear, child: const Text('Clear search')),
+        ],
+      ),
+    );
+  }
 }
 
 class _Empty extends StatelessWidget {
