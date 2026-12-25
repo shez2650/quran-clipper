@@ -92,6 +92,10 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   final _undo = <List<Segment>>[];
   final _redo = <List<Segment>>[];
 
+  /// The "Part deleted" message, for as long as its Undo may be used: until
+  /// the parts change again or this screen is left.
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _deletedMessage;
+
   late final _saver = ProjectSaver(() => (widget.save ?? ProjectStore.instance.save)(project));
   late final AppLifecycleListener _lifecycle;
 
@@ -209,6 +213,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   @override
   void dispose() {
+    _deletedMessage = null;
     _lifecycle.dispose();
     _saver.removeListener(_onSaver);
     // Not disposed: it may still be saving.
@@ -274,6 +279,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   /// Keeps the parts as they are now, before a change, for undo.
   void _remember() {
+    _retireDeletedMessage();
     _undo.add(_snapshot());
     if (_undo.length > 50) _undo.removeAt(0);
     _redo.clear();
@@ -332,6 +338,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   void _undoLast() {
     if (_undo.isEmpty) return;
+    _retireDeletedMessage();
     _redo.add(_snapshot());
     project.segments = _undo.removeLast();
     _changed();
@@ -339,6 +346,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
 
   void _redoLast() {
     if (_redo.isEmpty) return;
+    _retireDeletedMessage();
     _undo.add(_snapshot());
     project.segments = _redo.removeLast();
     _changed();
@@ -384,14 +392,37 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     _remember();
     project.segments.removeWhere((e) => e.id == s.id);
     _changed();
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: const Text('Part deleted'),
-          action: SnackBarAction(label: 'Undo', onPressed: _undoLast),
+    // Shown at once instead of queued: only the message in view can be closed.
+    final messenger = ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..removeCurrentSnackBar();
+    late final ScaffoldFeatureController<SnackBar, SnackBarClosedReason> message;
+    message = messenger.showSnackBar(
+      SnackBar(
+        content: const Text('Part deleted'),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () {
+            // Can still be pressed while it fades out after a newer change.
+            if (!identical(_deletedMessage, message)) return;
+            _deletedMessage = null; // The button closes its own message.
+            _undoLast();
+          },
         ),
-      );
+      ),
+    );
+    _deletedMessage = message;
+    unawaited(message.closed.then((_) {
+      if (identical(_deletedMessage, message)) _deletedMessage = null;
+    }));
+  }
+
+  /// Ends the Undo in the "Part deleted" message, which would otherwise undo
+  /// whatever was changed last instead of the deletion.
+  void _retireDeletedMessage() {
+    final message = _deletedMessage;
+    _deletedMessage = null;
+    message?.close();
   }
 
   void _nudge(Segment s, {required bool start, required double by}) {
@@ -510,6 +541,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     final pending = _pendingStart;
     if (pending != null && !await _exportWithoutPending(pending)) return;
     if (!mounted) return;
+    _retireDeletedMessage();
     await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ExportScreen(project: project)));
   }
 
@@ -613,7 +645,12 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     return PopScope<Object?>(
       canPop: !_saver.unsaved && !_saver.saving,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) unawaited(_leave());
+        if (didPop) {
+          // Messages outlive the screen that showed them.
+          _retireDeletedMessage();
+        } else {
+          unawaited(_leave());
+        }
       },
       child: Focus(
         focusNode: _focus,

@@ -64,6 +64,27 @@ void main() {
     await t.pump();
   }
 
+  /// Opens the editor from another screen, so there is somewhere to go back to.
+  Future<void> openFromHome(WidgetTester t, Project pr,
+      {Size size = const Size(1400, 900), required Future<void> Function(Project) save}) async {
+    t.view.physicalSize = size;
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    await t.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => MarkScreen(project: pr, playback: false, waveform: wave, save: save))),
+            child: const Text('Home'),
+          ),
+        ),
+      ),
+    ));
+    await t.tap(find.text('Home'));
+    await t.pumpAndSettle();
+  }
+
   /// Drags the start edge of a part at [seconds] by [dx] pixels.
   Future<void> dragEdge(WidgetTester t, double seconds, double dx) async {
     final view = t.getRect(find.byType(WaveformView));
@@ -173,30 +194,288 @@ void main() {
     expect(events.last, 'end');
   });
 
+  group('the Undo in "Part deleted"', () {
+    final message = find.text('Part deleted');
+    final messageUndo = find.widgetWithText(SnackBarAction, 'Undo');
+    const autosave = Duration(milliseconds: 700);
+
+    /// What was last saved.
+    String? onDisk;
+    var saves = 0;
+    setUp(() {
+      onDisk = null;
+      saves = 0;
+    });
+    Future<void> open(WidgetTester t, Project pr) => openFromHome(t, pr, save: (p) async {
+          saves++;
+          onDisk = jsonEncode(p.segments);
+        });
+
+    List<Segment> parts() => [
+          Segment(id: 'a', start: 10, end: 20, label: 'Al-Mulk'),
+          Segment(id: 'b', start: 35.43, end: 45),
+          Segment(id: 'c', start: 50, end: 55),
+        ];
+    List<String> ids(Project pr) => [for (final s in pr.segments) s.id];
+    Segment b(Project pr) => pr.segments.singleWhere((s) => s.id == 'b');
+
+    Future<void> chooseDelete(WidgetTester t, int index) async {
+      await t.tap(find.byType(PopupMenuButton<String>).at(index));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Delete'));
+    }
+
+    /// Deletes a part, and gives back what the Undo in its message does.
+    Future<VoidCallback> delete(WidgetTester t, int index) async {
+      await chooseDelete(t, index);
+      await t.pumpAndSettle();
+      expect(message, findsOneWidget);
+      return t.widget<SnackBarAction>(messageUndo).onPressed;
+    }
+
+    /// Moves the start of the first part in the list by 0.1 s.
+    Future<void> nudge(WidgetTester t) => t.tap(find.byTooltip('+0.1s (hold for 1s)').first);
+
+    Future<void> press(WidgetTester t, String tooltip) async {
+      await t.tap(find.byTooltip(tooltip));
+      await t.pumpAndSettle();
+    }
+
+    Future<void> pressZ(WidgetTester t, {bool shift = false}) async {
+      final mod = Platform.isMacOS ? LogicalKeyboardKey.metaLeft : LogicalKeyboardKey.controlLeft;
+      await t.sendKeyDownEvent(mod);
+      if (shift) await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await t.sendKeyEvent(LogicalKeyboardKey.keyZ);
+      if (shift) await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await t.sendKeyUpEvent(mod);
+      await t.pumpAndSettle();
+    }
+
+    testWidgets('restores the same part in the same place', (t) async {
+      // Not in time order, so its place can't come from its start.
+      final pr = project([parts()[2], parts()[0], parts()[1]]);
+      final before = jsonEncode(pr.segments);
+      await open(t, pr);
+      await delete(t, 1);
+      expect(ids(pr), ['c', 'b']);
+      await t.pump(autosave);
+      expect(onDisk, jsonEncode(pr.segments));
+
+      await t.tap(messageUndo);
+      await t.pumpAndSettle();
+      expect(jsonEncode(pr.segments), before);
+      expect(message, findsNothing);
+      await t.pump(autosave);
+      expect(onDisk, before, reason: 'the restored part is saved');
+
+      await press(t, 'Redo');
+      expect(ids(pr), ['c', 'b']);
+      await t.pump(autosave);
+    });
+
+    testWidgets('cannot reverse a nudge made after the deletion', (t) async {
+      final pr = project(parts());
+      await open(t, pr);
+      final stale = await delete(t, 0);
+      await nudge(t);
+      await t.pump();
+      expect(b(pr).start, closeTo(35.53, 1e-9));
+
+      // Pressed while the message is still on its way out.
+      await t.tap(messageUndo);
+      await t.pumpAndSettle();
+      expect(b(pr).start, closeTo(35.53, 1e-9));
+      expect(ids(pr), ['b', 'c']);
+      expect(message, findsNothing);
+      stale();
+      expect(b(pr).start, closeTo(35.53, 1e-9));
+
+      // The toolbar and keyboard still go through both changes in order.
+      await press(t, 'Undo');
+      expect(b(pr).start, 35.43);
+      expect(ids(pr), ['b', 'c']);
+      stale();
+      expect(ids(pr), ['b', 'c'], reason: 'it does not come back to life');
+      await pressZ(t);
+      expect(ids(pr), ['a', 'b', 'c']);
+      await pressZ(t, shift: true);
+      expect(ids(pr), ['b', 'c']);
+      expect(b(pr).start, 35.43);
+      await press(t, 'Redo');
+      expect(b(pr).start, closeTo(35.53, 1e-9));
+      expect(message, findsNothing);
+      await t.pump(autosave);
+    });
+
+    testWidgets('cannot reverse a drag, even before it ends', (t) async {
+      final pr = project(parts());
+      await open(t, pr);
+      final stale = await delete(t, 0);
+      final view = t.getRect(find.byType(WaveformView));
+      final at = Offset(view.left + 35.43 / 60 * view.width, view.top + (view.height - 28) / 2);
+      final g = await t.startGesture(at);
+      for (var i = 1; i <= 5; i++) {
+        await g.moveTo(at + Offset(view.width / 60 * i / 2, 0));
+        await t.pump(const Duration(milliseconds: 16));
+      }
+      final dragged = b(pr).start;
+      expect(dragged, greaterThan(36));
+      stale();
+      expect(b(pr).start, dragged);
+      await g.up();
+      await t.pumpAndSettle();
+      expect(message, findsNothing);
+      stale();
+      expect(b(pr).start, dragged);
+      expect(ids(pr), ['b', 'c']);
+
+      await press(t, 'Undo');
+      expect(b(pr).start, 35.43);
+      await press(t, 'Undo');
+      expect(ids(pr), ['a', 'b', 'c']);
+      await t.pump(autosave);
+    });
+
+    testWidgets('only restores its own part after a second deletion', (t) async {
+      final pr = project(parts());
+      await open(t, pr);
+      final stale = await delete(t, 0);
+      await delete(t, 0);
+      expect(ids(pr), ['c']);
+      stale();
+      expect(ids(pr), ['c']);
+      await t.tap(messageUndo);
+      await t.pumpAndSettle();
+      expect(ids(pr), ['b', 'c']);
+      expect(message, findsNothing);
+      stale();
+      expect(ids(pr), ['b', 'c']);
+      await press(t, 'Undo');
+      expect(ids(pr), ['a', 'b', 'c']);
+      await t.pump(autosave);
+    });
+
+    testWidgets('ends when the parts change while messages are coming and going', (t) async {
+      final pr = project(parts());
+      await open(t, pr);
+      await delete(t, 0);
+      await chooseDelete(t, 0);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 50));
+      await nudge(t); // While the second message is still coming into view.
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      expect(message, findsNothing);
+      expect(pr.segments.single.start, closeTo(50.1, 1e-9));
+
+      await press(t, 'Undo');
+      await press(t, 'Undo');
+      await delete(t, 0);
+      await t.sendKeyEvent(LogicalKeyboardKey.keyO); // Another message takes over.
+      await t.pump(const Duration(milliseconds: 50));
+      await nudge(t);
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      expect(message, findsNothing);
+      expect(find.textContaining('Press "Mark start"'), findsOneWidget);
+      await nudge(t);
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      expect(find.textContaining('Press "Mark start"'), findsOneWidget, reason: 'only its own message is closed');
+      await t.pump(const Duration(seconds: 5));
+    });
+
+    testWidgets('ends when the toolbar or keyboard undoes the deletion', (t) async {
+      final pr = project(parts());
+      await open(t, pr);
+      await nudge(t);
+      await t.pumpAndSettle();
+      final nudged = jsonEncode(pr.segments);
+      for (final (undo, redo) in [
+        (() => press(t, 'Undo'), () => press(t, 'Redo')),
+        (() => pressZ(t), () => pressZ(t, shift: true)),
+      ]) {
+        final stale = await delete(t, 0);
+        await undo();
+        expect(message, findsNothing);
+        stale();
+        expect(jsonEncode(pr.segments), nudged, reason: 'the nudge before the deletion stays');
+        await redo();
+        expect(ids(pr), ['b', 'c']);
+        expect(message, findsNothing);
+        stale();
+        expect(ids(pr), ['b', 'c']);
+        await undo();
+        expect(jsonEncode(pr.segments), nudged);
+      }
+      await t.pump(autosave);
+    });
+
+    testWidgets('works the same with a screen reader', (t) async {
+      t.platformDispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(accessibleNavigation: true);
+      addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      final pr = project(parts());
+      await open(t, pr);
+      await delete(t, 0);
+      await t.tap(messageUndo);
+      await t.pumpAndSettle();
+      expect(ids(pr), ['a', 'b', 'c']);
+      expect(message, findsNothing);
+      await delete(t, 0);
+      final stale = await delete(t, 0);
+      await nudge(t);
+      await t.pump();
+      expect(message, findsNothing);
+      stale();
+      expect(ids(pr), ['c']);
+      expect(t.takeException(), isNull);
+      await t.pump(autosave);
+    });
+
+    testWidgets('ends when leaving the screen', (t) async {
+      final pr = project(parts());
+      await open(t, pr);
+      final stale = await delete(t, 0);
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect(find.byType(MarkScreen), findsNothing);
+      expect(find.text('Home'), findsOneWidget);
+      expect(message, findsNothing);
+      final saved = saves;
+      stale();
+      await t.pump(autosave);
+      expect(ids(pr), ['b', 'c']);
+      expect(saves, saved);
+    });
+
+    testWidgets('ends when going on to export', (t) async {
+      final pr = project(parts());
+      await open(t, pr);
+      final stale = await delete(t, 0);
+      await t.tap(find.text('Export'));
+      await t.pumpAndSettle();
+      expect(find.byType(ExportScreen), findsOneWidget);
+      expect(message, findsNothing);
+      stale();
+      expect(ids(pr), ['b', 'c']);
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect(message, findsNothing);
+      await press(t, 'Undo');
+      expect(ids(pr), ['a', 'b', 'c']);
+      await t.pump(autosave);
+    });
+  });
+
   group('saving', () {
     const notSaved = 'Your latest edits are not saved';
     const full = FileSystemException('Cannot write', '/x', OSError('No space left on device', 28));
     late _Saves saves;
     setUp(() => saves = _Saves());
 
-    /// Opens the editor from another screen, so there is somewhere to go back to.
     Future<void> open(WidgetTester t, Project pr,
-        {Size size = const Size(1400, 900), Future<void> Function(Project)? save}) async {
-      t.view.physicalSize = size;
-      t.view.devicePixelRatio = 1;
-      addTearDown(t.view.reset);
-      await t.pumpWidget(MaterialApp(
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                builder: (_) => MarkScreen(project: pr, playback: false, waveform: wave, save: save ?? saves.call))),
-            child: const Text('Home'),
-          ),
-        ),
-      ));
-      await t.tap(find.text('Home'));
-      await t.pumpAndSettle();
-    }
+            {Size size = const Size(1400, 900), Future<void> Function(Project)? save}) =>
+        openFromHome(t, pr, size: size, save: save ?? saves.call);
 
     Future<void> rename(WidgetTester t, String title) async {
       // Called directly: the narrowest screen has no room for the title.
