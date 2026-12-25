@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:quran_clipper/core/join_excerpt.dart';
 import 'package:quran_clipper/core/models.dart';
 import 'package:quran_clipper/core/render.dart';
 import 'package:quran_clipper/platform/ffmpeg_runner.dart';
@@ -196,6 +197,35 @@ void main() {
     final dry = await renderPreview(project: pr, settings: ExportSettings(masjidReverb: true), withReverb: false, dir: dir);
     expect((await ffmpeg.probe(wet)).duration, closeTo(29, 0.2));
     expect((await ffmpeg.probe(dry)).duration, closeTo(20, 0.2));
+  });
+
+  testWidgets('a join previews for every way of joining, dry too', (t) async {
+    final pr = project('join preview test', parts: [
+      Segment(id: 'a', start: 400, end: 500),
+      Segment(id: 'b', start: 10, end: 11.5),
+      Segment(id: 'c', start: 100, end: 200),
+    ]);
+    for (final join in JoinMode.values) {
+      final s = ExportSettings(join: join, joinSeconds: 0.5, masjidReverb: true, normalize: join == JoinMode.gap,
+          video: join == JoinMode.fade ? VideoMode.original : VideoMode.none);
+      for (final dry in [false, true]) {
+        for (var i = 0; i < joinCount(pr); i++) {
+          final excerpt = joinExcerpt(pr, s, i, dry: dry);
+          final clock = Stopwatch()..start();
+          final path = await renderJoinPreview(project: pr, excerpt: excerpt, dir: dir);
+          debugPrint('JOIN PREVIEW ${Platform.operatingSystem}: ${join.name} dry $dry took ${clock.elapsedMilliseconds}ms');
+          expect((await ffmpeg.probe(path)).duration, closeTo(excerpt.length, 0.01), reason: '$join dry $dry');
+          File(path).deleteSync();
+        }
+      }
+    }
+    // A video can't be read from a seek point exactly, so it's read from the start.
+    expect((await ffmpeg.probe(audio)).seeksExactly, isTrue);
+    expect((await ffmpeg.probe(video)).seeksExactly, isFalse);
+    final fromVideo = Project(id: newId(), title: 'join from video', audioPath: video, duration: 20, segments: parts());
+    final excerpt = joinExcerpt(fromVideo, ExportSettings(join: JoinMode.crossfade), 1);
+    final path = await renderJoinPreview(project: fromVideo, excerpt: excerpt, dir: dir);
+    expect((await ffmpeg.probe(path)).duration, closeTo(excerpt.length, 0.01));
   });
 
   testWidgets('cancelling removes the unfinished file', (t) async {

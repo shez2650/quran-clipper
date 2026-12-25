@@ -290,6 +290,34 @@ List<Segment> clampToSource(List<Segment> segs, double sourceDuration) => [
         ),
     ];
 
+/// The stretch of a render that is kept, for hearing one place in a longer
+/// recording: everything is rendered from before it, so echoes and levels
+/// have built up by then as they would have in the whole recording, and only
+/// this much is written.
+class AudioWindow {
+  const AudioWindow({required this.start, required this.length, this.fadeIn, this.fadeOut});
+
+  /// Where it starts in the render, and how long it is, in seconds.
+  final double start;
+  final double length;
+
+  /// The whole recording's own edge fades, where they reach into the window:
+  /// how long the one from the start of the render is, and where the closing
+  /// one starts in the render and its length.
+  final double? fadeIn;
+  final (double at, double length)? fadeOut;
+
+  /// Its ends are de-clicked, as it starts and stops mid-sound.
+  String get _filters => [
+        if (fadeIn case final d?) 'afade=t=in:d=${_n(d)}',
+        if (fadeOut case (final at, final d)) 'afade=t=out:st=${_n(at)}:d=${_n(d)}',
+        'atrim=start=${start.toStringAsFixed(6)}:end=${(start + length).toStringAsFixed(6)}',
+        'asetpts=PTS-STARTPTS',
+        'afade=t=in:d=${_n(declickSeconds)}',
+        'afade=t=out:st=${_n(max(0, length - declickSeconds))}:d=${_n(declickSeconds)}',
+      ].join(',');
+}
+
 /// Per-part audio chains plus the join, ending in the label [aout]. With the
 /// reverb on, [engine] is required and the impulse responses start at input
 /// [irInput].
@@ -300,6 +328,9 @@ List<Segment> clampToSource(List<Segment> segs, double sourceDuration) => [
 /// is cut from the source's own timeline: sound that starts late, or has a
 /// hole, stays silent where it really is silent instead of being pulled
 /// forward, so it stays in step with the picture cut from the same times.
+///
+/// With a [window] only that stretch comes out, and the fades at the very
+/// start and end are the window's own ([segs] is then not the whole recording).
 String audioGraph(
   List<Segment> segs,
   ExportSettings s, {
@@ -308,6 +339,7 @@ String audioGraph(
   int irInput = 1,
   List<double>? seekOffsets,
   int? fps,
+  AudioWindow? window,
 }) {
   final parts = <String>[];
   final n = segs.length;
@@ -379,7 +411,9 @@ String audioGraph(
   final post = <String>[];
   if (s.normalize) post.add('loudnorm=I=-16:TP=-1.5:LRA=11,aresample=$renderSampleRate');
   final total = stitchedDuration(segs, s, fps: fps);
-  if (s.fadeEdges && total > 1) {
+  if (window != null) {
+    post.add(window._filters);
+  } else if (s.fadeEdges && total > 1) {
     final d = min(edgeFadeSeconds, total / 4);
     post.add('afade=t=in:d=${_n(d)},afade=t=out:st=${_n(total - d)}:d=${_n(d)}');
   } else if (s.masjidReverb && total > reverbTailFadeSeconds) {
@@ -704,8 +738,9 @@ bool readsExactlyFromSeek({
 /// where it starts, instead of decoding the whole source once and holding
 /// everything between parts in memory. [seekEachPart] overrides the choice:
 /// the reverb preview sets it to skip straight to the stretch it plays, and
-/// false always reads from the start. Pass [fps] for the sound of an export
-/// with footage (see [audioGraph]).
+/// false always reads from the start. [readFrom] gives the second to start
+/// reading each part from, whatever the rest would choose. Pass [fps] for the sound of an export with
+/// footage, and [window] to keep only one stretch (see [audioGraph]).
 List<String> buildAudioArgs({
   required String input,
   required List<Segment> segments,
@@ -713,18 +748,21 @@ List<String> buildAudioArgs({
   required String output,
   ReverbRig? reverb,
   bool? seekEachPart,
+  List<double>? readFrom,
   int? fps,
+  AudioWindow? window,
 }) {
   final late = seekEachPart == null && seeksToLateCut(input, segments, fps: fps);
   final separate = seekEachPart ?? (late || !playsInSourceOrder(segments));
   // A late cut seeks to a whole second. That is a whole number of samples at
   // any sample rate, so the cut falls on the same sample as when reading from
   // the start; a seek point between two samples can move it by one.
-  final offsets = !separate
-      ? null
-      : late
-          ? [(segments.single.start - seekPreRollSeconds).floorToDouble()]
-          : [for (final s in segments) max(0.0, s.start - seekPreRollSeconds)];
+  final offsets = readFrom ??
+      (!separate
+          ? null
+          : late
+              ? [(segments.single.start - seekPreRollSeconds).floorToDouble()]
+              : [for (final s in segments) max(0.0, s.start - seekPreRollSeconds)]);
   return [
     '-y', '-hide_banner',
     if (offsets == null)
@@ -735,7 +773,7 @@ List<String> buildAudioArgs({
     if (settings.masjidReverb) ...reverb!.inputArgs(settings),
     '-filter_complex',
     audioGraph(segments, settings,
-        engine: reverb?.engine, irInput: offsets?.length ?? 1, seekOffsets: offsets, fps: fps),
+        engine: reverb?.engine, irInput: offsets?.length ?? 1, seekOffsets: offsets, fps: fps, window: window),
     '-map', '[aout]',
     '-vn', '-map_metadata', '-1',
     ...audioEncoderArgs(settings.format, settings.bitrateKbps),

@@ -29,6 +29,7 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
 3. **Export.** Choose:
    - **Audio format:** MP3 (default), M4A, Opus, WAV or FLAC.
    - **Between parts:** hard cut (default), fade, crossfade or a silent gap, with an adjustable length.
+     - **Hear a join** plays about 3 seconds either side of a join as the export will have it, with its gap, fade or crossfade and any reverb, without exporting the whole recording. Pick a join or step through them with the arrows, **Repeat** it, and switch between **As exported** and **Dry** (the parts back to back with nothing added). With **Normalise final audio** on, the preview's loudness is only approximate, because the export adjusts the overall loudness of the whole recording.
    - **Extras:** final audio normalisation, a fade at the start and end, and [masjid reverb](#masjid-reverb).
      - **Normalise final audio** adjusts the overall loudness of the whole export. It doesn't match parts to each other, so quiet parts may still sound quieter.
    - **Video:** none, a still image or title card, or the original footage. A still image or title card can be landscape 16:9 (854 × 480, 1280 × 720 or 1920 × 1080) or portrait 9:16 (480 × 854, 720 × 1280 or 1080 × 1920); **Preview at phone size** shows the frame before you export. Your own picture is never cropped or stretched: if its shape is different, the space left over is black. Original footage keeps its own shape.
