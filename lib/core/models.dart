@@ -100,6 +100,10 @@ class Project {
     segments = [];
   }
 
+  /// A separate copy, parts included, that later changes to this one don't
+  /// reach.
+  Project copy() => Project.fromJson(toJson());
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'title': title,
