@@ -18,6 +18,7 @@ import 'package:quran_clipper/platform/ffmpeg_runner.dart';
 import 'package:quran_clipper/services/downloader.dart';
 import 'package:quran_clipper/services/exporter.dart';
 import 'package:quran_clipper/services/storage.dart';
+import 'package:quran_clipper/services/title_card.dart';
 import 'package:quran_clipper/services/youtube_service.dart';
 import 'package:quran_clipper/ui/export_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -92,6 +93,23 @@ class _Footage extends YouTubeDownloader {
   }
 }
 
+/// System ffmpeg and ffprobe, or empty when not installed.
+final _systemFfmpeg = ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg']
+    .firstWhere((p) => File(p).existsSync(), orElse: () => '');
+final _systemFfprobe = _systemFfmpeg.replaceAll('ffmpeg', 'ffprobe');
+
+/// Lengths in seconds, and how the title card and the export screen both
+/// write them.
+const _lengthLabels = [
+  (29.0, '0:29'),
+  (30.0, '0:30'),
+  (31.387, '0:31'),
+  (59.96, '1:00'),
+  (60.0, '1:00'),
+  (90.0, '1:30'),
+  (3661.0, '1:01:01'),
+];
+
 void main() {
   late Directory dir;
   late FfmpegRunner previous;
@@ -136,6 +154,17 @@ void main() {
 
   Exporter exporter({CancelHandle? cancel, YouTubeDownloader? downloader}) =>
       Exporter(onStatus: (_) {}, onProgress: (_) {}, cancel: cancel, downloader: downloader);
+
+  /// A two-hour recording with [count] parts that last [total] seconds together.
+  Project lasting(double total, {int count = 1}) => project(parts: [
+        for (var i = 0; i < count; i++) Segment(id: '$i', start: 10 + i * total, end: 10 + i * total + total / count),
+      ])
+        ..duration = 7200;
+
+  /// A whole recording of [length] seconds, for the reverb only.
+  Project wholeFile(double length) => project()
+    ..duration = length
+    ..useWholeFile();
 
   group('exports', () {
     test('appear under their real names only when finished, with nothing left behind', () async {
@@ -269,6 +298,88 @@ void main() {
       final pr = project()..useOriginal();
       await File(audio).delete();
       await expectLater(exporter().run(pr, ExportSettings()), throwsA(isA<FileSystemException>()));
+    });
+  });
+
+  group('the title card', () {
+    /// Exports a still-image video and returns the subtitles its cards got.
+    Future<List<String?>> subtitles(Project pr, {ExportSettings? settings}) async {
+      ffmpeg.onProbe = (_) =>
+          const MediaInfo(duration: 7200, hasAudio: true, hasVideo: true, videoDuration: 7200, videoHeight: 1080);
+      final got = <String?>[];
+      await Exporter(
+        onStatus: (_) {},
+        onProgress: (_) {},
+        titleCard: ({required title, subtitle, required outputPath}) {
+          expect(title, 'Al-Mulk');
+          got.add(subtitle);
+          return File(outputPath).writeAsString('card');
+        },
+      ).run(pr, settings ?? ExportSettings(video: VideoMode.stillImage));
+      expect(leftovers(), isEmpty);
+      return got;
+    }
+
+    for (final (seconds, label) in _lengthLabels) {
+      test('says $label for $seconds seconds', () async {
+        expect(await subtitles(lasting(seconds)), ['1 part · $label']);
+        expect(await subtitles(lasting(seconds, count: 2)), ['2 parts · $label']);
+        // The reverb's tail is covered with the real ffmpeg below.
+        expect(await subtitles(wholeFile(seconds)), [label]);
+      });
+    }
+
+    test('counts only what is really cut from a part running past the end', () async {
+      final pr = project(parts: [Segment(id: 'a', start: 29.7, end: 60.4)]);
+      expect(await subtitles(pr), ['1 part · 0:30']);
+    });
+
+    test('is not drawn for an unchanged copy or a chosen picture', () async {
+      expect(await subtitles(project()..useOriginal()), isEmpty);
+      expect(ffmpeg.runs, isEmpty);
+      final image = p.join(dir.path, 'cover.png');
+      await File(image).writeAsString('picture');
+      expect(await subtitles(project(), settings: ExportSettings(video: VideoMode.stillImage, imagePath: image)), isEmpty);
+      expect(ffmpeg.runs.last, containsAllInOrder(['-i', image]));
+    });
+
+    group('with real ffmpeg', skip: _systemFfmpeg.isEmpty ? 'ffmpeg not installed' : null, () {
+      /// Exports [seconds] of a tone and checks that the subtitle is
+      /// [subtitle] and that both files really last [total] seconds.
+      Future<void> check(Project pr, ExportSettings s, {required double seconds, required String subtitle, required double total}) async {
+        final real = FfmpegRunner.instance = ProcessFfmpegRunner(ffmpeg: _systemFfmpeg, ffprobe: _systemFfprobe);
+        await real.run(['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=$seconds', '-c:a', 'aac', pr.audioPath]);
+        String? got;
+        final r = await Exporter(
+          onStatus: (_) {},
+          onProgress: (_) {},
+          titleCard: ({required title, subtitle, required outputPath}) {
+            got = subtitle;
+            return renderTitleCard(title: title, subtitle: subtitle, outputPath: outputPath);
+          },
+        ).run(pr, s);
+        expect(got, subtitle);
+        expect(r.duration, closeTo(total, 1e-6));
+        expect((await real.probe(r.audioPath)).duration, closeTo(total, 0.1));
+        final video = await real.probe(r.videoPath!);
+        expect(video.hasAudio, isTrue);
+        expect(video.videoHeight, 360);
+        expect(video.duration, closeTo(total, 0.6));
+        expect(video.videoDuration, closeTo(total, 0.6));
+        expect(leftovers(), isEmpty);
+      }
+
+      test('two parts of 31.387 seconds together', () async {
+        final pr = project(parts: [Segment(id: 'a', start: 1, end: 17), Segment(id: 'b', start: 20, end: 35.387)])
+          ..duration = 40;
+        await check(pr, ExportSettings(video: VideoMode.stillImage, videoHeight: 360),
+            seconds: 40, subtitle: '2 parts · 0:31', total: 31.387);
+      });
+
+      test('a whole file with the reverb and its tail', () async {
+        await check(wholeFile(22.387), ExportSettings(video: VideoMode.stillImage, videoHeight: 360).forWholeFile(),
+            seconds: 22.387, subtitle: '0:31', total: 22.387 + reverbTailSeconds);
+      });
     });
   });
 
@@ -710,6 +821,25 @@ void main() {
       await t.tap(find.text('MP3'));
       await t.pump();
       expect(find.text('256 kbps'), findsOneWidget, reason: 'the chosen value stays');
+    });
+
+    for (final (seconds, label) in _lengthLabels) {
+      testWidgets('says $label for $seconds seconds, like the title card', (t) async {
+        await show(t, lasting(seconds));
+        expect(find.text('1 part → $label long'), findsOneWidget);
+        await t.pumpWidget(const SizedBox());
+        await show(t, lasting(seconds, count: 2));
+        expect(find.text('2 parts → $label long'), findsOneWidget);
+        await t.pumpWidget(const SizedBox());
+        // This screen always adds the reverb, and so its tail.
+        await show(t, wholeFile(seconds - reverbTailSeconds));
+        expect(find.text('Whole file → $label long'), findsOneWidget);
+      });
+    }
+
+    testWidgets('counts only what is really cut from a part running past the end', (t) async {
+      await show(t, project(parts: [Segment(id: 'a', start: 29.7, end: 60.4)]));
+      expect(find.text('1 part → 0:30 long'), findsOneWidget);
     });
 
     testWidgets('an unchanged copy with no known length does not claim 0:00', (t) async {
