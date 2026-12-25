@@ -11,6 +11,7 @@ import '../platform/share_inbox.dart';
 import '../services/downloader.dart';
 import '../services/storage.dart';
 import 'choose_screen.dart';
+import 'export_results.dart';
 import 'import_screen.dart';
 import 'rename_dialog.dart';
 import 'settings_screen.dart';
@@ -170,6 +171,14 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  /// Runs [action] on project [id], if it's still there. A project's menu
+  /// can stay open while the list behind it changes.
+  void _on(String id, void Function(Project) action) {
+    for (final p in ProjectStore.instance.projects) {
+      if (p.id == id) return action(p);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -242,6 +251,10 @@ class _HomeScreenState extends State<HomeScreen> {
             sliver: SliverList.separated(
               itemCount: shown.length,
               separatorBuilder: (_, _) => const SizedBox(height: 10),
+              findItemIndexCallback: (key) {
+                final i = shown.indexWhere((r) => ValueKey(r.project.id) == key);
+                return i < 0 ? null : i;
+              },
               itemBuilder: (context, i) => _tile(theme, shown[i]),
             ),
           ),
@@ -275,14 +288,14 @@ class _HomeScreenState extends State<HomeScreen> {
         title: Text(p.title, maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: Text(part == null ? details : 'Part: $part\n$details'),
         trailing: PopupMenuButton<String>(
-          onSelected: (v) => switch (v) {
-            'rename' => _rename(p),
-            'delete' => _delete(p),
-            _ => null,
-          },
-          itemBuilder: (_) => const [
-            PopupMenuItem(value: 'rename', child: Text('Rename')),
-            PopupMenuItem(value: 'delete', child: Text('Delete')),
+          // Each item acts on the project the menu was opened for.
+          itemBuilder: (_) => [
+            PopupMenuItem(onTap: () => _on(p.id, _rename), child: const Text('Rename')),
+            PopupMenuItem(
+              onTap: () => _on(p.id, (p) => _open(PreviousExportsScreen(project: p))),
+              child: const Text('Previous exports'),
+            ),
+            PopupMenuItem(onTap: () => _on(p.id, _delete), child: const Text('Delete')),
           ],
         ),
         onTap: () => _open(screenFor(p)),
