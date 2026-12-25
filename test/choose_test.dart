@@ -153,7 +153,7 @@ void main() {
       expect(project.keepOriginal, isTrue);
       expect(find.text('Save unchanged copy'), findsOneWidget);
       expect(find.text('Audio format'), findsNothing);
-      expect(find.text('Even out the volume'), findsNothing);
+      expect(find.text('Normalise final audio'), findsNothing);
       expect(find.text('Masjid reverb'), findsNothing);
       expect(find.text('Between parts'), findsNothing);
       expect(find.text('Export and upload to YouTube'), findsNothing);
@@ -366,5 +366,57 @@ void main() {
       expect(find.text('Amount'), findsNothing);
       expect(find.text('1 part → 0:01 long'), findsOneWidget);
     });
+  });
+
+  group('normalise final audio', () {
+    final screens = <String, Project Function()>{
+      'clipping': () => sample(segments: [Segment(id: 'a', start: 1, end: 2), Segment(id: 'b', start: 5, end: 9)]),
+      'reverb-only': () => sample()..useWholeFile(),
+    };
+    final tile = find.widgetWithText(SwitchListTile, 'Normalise final audio');
+
+    /// Opens the screen afresh, with the defaults read back from storage.
+    Future<void> reopen(WidgetTester t, Project p) async {
+      await t.pumpWidget(const SizedBox());
+      await SettingsStore.init();
+      await show(t, ExportScreen(project: p));
+    }
+
+    for (final MapEntry(key: name, value: project) in screens.entries) {
+      testWidgets('the $name screen says it adjusts the whole export, not each part', (t) async {
+        await show(t, ExportScreen(project: project()));
+        expect(tile, findsOneWidget);
+        expect(
+          find.descendant(of: tile, matching: find.text('Adjusts overall loudness. Quiet parts may still sound quieter.')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Even out'), findsNothing);
+        expect(find.textContaining('different levels'), findsNothing);
+      });
+
+      testWidgets('the $name screen toggles it, saves it as a default and reopens with it', (t) async {
+        await show(t, ExportScreen(project: project()));
+        expect(t.widget<SwitchListTile>(tile).value, isFalse, reason: 'off unless chosen');
+
+        for (final on in [true, false]) {
+          await t.tap(tile);
+          await t.pump();
+          expect(t.widget<SwitchListTile>(tile).value, on);
+          expect(SettingsStore.instance.exportDefaults.normalize, !on, reason: 'only saved when asked');
+
+          await t.tap(find.text('Make these my defaults'));
+          await t.pump();
+          await reopen(t, project());
+          expect(t.widget<SwitchListTile>(tile).value, on);
+        }
+      });
+
+      testWidgets('the $name screen still reads defaults saved before the switch was renamed', (t) async {
+        SharedPreferences.setMockInitialValues({'exportDefaults': '{"format":"flac","normalize":true}'});
+        await reopen(t, project());
+        expect(t.widget<SwitchListTile>(tile).value, isTrue);
+        expect(find.text('Export FLAC'), findsOneWidget);
+      });
+    }
   });
 }
