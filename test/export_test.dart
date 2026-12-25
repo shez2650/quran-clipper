@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:googleapis/youtube/v3.dart' as yt;
 import 'package:googleapis_auth/googleapis_auth.dart';
@@ -23,6 +25,8 @@ import 'package:quran_clipper/services/youtube_service.dart';
 import 'package:quran_clipper/ui/export_screen.dart';
 import 'package:quran_clipper/ui/still_preview.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'tiny_gif.dart';
 
 class _Paths extends Fake with MockPlatformInterfaceMixin implements PathProviderPlatform {
   _Paths(this.path);
@@ -64,6 +68,40 @@ class _FakeFfmpeg extends FfmpegRunner {
   Future<MediaInfo> probe(String path) async =>
       onProbe?.call(path) ??
       const MediaInfo(duration: 3600, hasAudio: true, hasVideo: true, videoDuration: 3600, videoHeight: 1080);
+}
+
+/// A file picker in which [path] is always the one chosen.
+class _Picker extends FilePickerPlatform {
+  _Picker(this.path);
+  final String path;
+
+  @override
+  Future<PlatformFile?> pickFile({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async =>
+      _Picked(path);
+}
+
+base class _Picked extends PlatformFile {
+  _Picked(this.path);
+  @override
+  final String path;
+  @override
+  String get name => p.basename(path);
+  @override
+  Uri get uri => Uri.file(path);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 /// Lets a test act at the moment a job checks whether it was cancelled.
@@ -211,7 +249,7 @@ void main() {
       await exporter().run(project(),
           ExportSettings(video: VideoMode.stillImage, orientation: VideoOrientation.portrait, imagePath: cover, format: AudioFormat.wav));
       expect(ffmpeg.runs.last, containsAllInOrder(['-i', cover]));
-      expect(ffmpeg.runs.last.join(' '), contains('scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:'));
+      expect(ffmpeg.runs.last.join(' '), allOf(contains('min(720,1280*iw/ih)'), contains('pad=720:1280:')));
       expect(File(cover).existsSync(), isTrue);
       expect(leftovers(), isEmpty);
     });
@@ -890,6 +928,33 @@ void main() {
       expect(find.text('720p (720 × 1280)'), findsOneWidget, reason: 'the choice is still there on the way back');
     });
 
+    testWidgets('choosing the same file again after it was edited shows the new picture', (t) async {
+      final cover = p.join(dir.path, 'cover.gif');
+      final before = FilePickerPlatform.instance;
+      FilePickerPlatform.instance = _Picker(cover);
+      addTearDown(() => FilePickerPlatform.instance = before);
+      SettingsStore.instance.exportDefaults = ExportSettings(video: VideoMode.stillImage);
+      await show(t, project());
+
+      Future<List<int>> chosen() async {
+        await t.tap(find.text('Choose picture'));
+        for (var i = 0; i < 20; i++) {
+          await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await t.pump();
+        }
+        final image = t.widget<RawImage>(find.byType(RawImage)).image!.clone();
+        final bytes = await t.runAsync(() => image.toByteData());
+        image.dispose();
+        return bytes!.buffer.asUint8List().take(3).toList();
+      }
+
+      File(cover).writeAsBytesSync(redGif);
+      expect(await chosen(), [255, 0, 0]);
+      File(cover).writeAsBytesSync(blueGif);
+      expect(await chosen(), [0, 0, 255]);
+      expect(File(cover).existsSync(), isTrue, reason: "someone's own file is never deleted");
+    });
+
     testWidgets('an audio-only export says what shape of video YouTube would get', (t) async {
       SettingsStore.instance.exportDefaults = ExportSettings(orientation: VideoOrientation.portrait);
       await show(t, project());
@@ -910,6 +975,52 @@ void main() {
         await t.pumpAndSettle();
         expect(find.byType(Dialog), findsNothing);
       });
+
+      for (final scale in [1.5, 2.0]) {
+        for (final whole in [false, true]) {
+          testWidgets('${whole ? 'a whole file' : 'clipping'} on a small phone with text $scale times bigger fits, ${o.name}', (t) async {
+            t.platformDispatcher.textScaleFactorTestValue = scale;
+            addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+            SettingsStore.instance.exportDefaults = ExportSettings(video: VideoMode.stillImage, orientation: o, videoHeight: 1080);
+            final pr = project();
+            if (whole) pr.useWholeFile();
+            await show(t, pr, size: const Size(360, 6000));
+            expect(t.takeException(), isNull);
+            final size = o == VideoOrientation.portrait ? '480 × 854' : '854 × 480';
+            // Text cut short by a box of fixed height is no layout error.
+            void showsAllOf(Finder text) {
+              for (final label in t.renderObjectList<RenderParagraph>(text)) {
+                expect(label.size.height, greaterThanOrEqualTo(label.getMaxIntrinsicHeight(label.size.width)));
+              }
+            }
+
+            showsAllOf(find.textContaining('p (', skipOffstage: false));
+
+            t.view.physicalSize = const Size(360, 640);
+            await t.pump();
+            final scroll = find.byType(Scrollable).first;
+            await t.scrollUntilVisible(find.text('Make these my defaults'), 150, scrollable: scroll);
+            await t.pumpAndSettle();
+            await t.tap(find.byType(DropdownButton<int>).last);
+            await t.pumpAndSettle();
+            expect(t.takeException(), isNull);
+            showsAllOf(find.textContaining('p (', skipOffstage: false));
+            await t.tap(find.text('480p ($size)').last);
+            await t.pumpAndSettle();
+            expect(t.takeException(), isNull);
+
+            await t.scrollUntilVisible(find.text('Preview at phone size'), -150, scrollable: scroll);
+            await t.pumpAndSettle();
+            await t.tap(find.text('Preview at phone size'));
+            await t.pumpAndSettle();
+            final dialog = find.byType(Dialog);
+            expect(find.descendant(of: dialog, matching: find.textContaining(size)), findsOneWidget);
+            final frame = t.getSize(find.descendant(of: dialog, matching: find.byType(StillFrame)));
+            expect(frame.aspectRatio, closeTo(o == VideoOrientation.portrait ? 9 / 16 : 16 / 9, 0.01));
+            expect(t.takeException(), isNull);
+          });
+        }
+      }
 
       testWidgets('on a small phone the ${o.name} controls and preview fit', (t) async {
         // The test font is about twice as wide as a real one.

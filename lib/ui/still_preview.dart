@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -16,9 +16,13 @@ String stillSizeText(ExportSettings s, {int? resolution}) {
 /// where it's put. Drawn by what draws the video's own frame, so the framing
 /// and line breaks are the same.
 class StillFrame extends StatelessWidget {
-  const StillFrame({super.key, required this.project, required this.settings});
+  const StillFrame({super.key, required this.project, required this.settings, this.coverRevision = 0});
   final Project project;
   final ExportSettings settings;
+
+  /// Changed to read the cover again when its path is the same but the file
+  /// may not be.
+  final int coverRevision;
 
   @override
   Widget build(BuildContext context) {
@@ -31,19 +35,76 @@ class StillFrame extends StatelessWidget {
         aspectRatio: f.width / f.height,
         child: cover == null
             ? CustomPaint(painter: _TitleCardPainter(project.title, titleCardSubtitle(project, settings)))
-            : ColoredBox(
-                color: coverMatte,
-                child: Image.file(
-                  File(cover),
-                  fit: coverFit,
-                  excludeFromSemantics: true,
-                  filterQuality: FilterQuality.medium,
-                  errorBuilder: (_, _, _) => const Center(child: Icon(Icons.broken_image_outlined, color: Colors.white70)),
-                ),
-              ),
+            : _Cover(path: cover, revision: coverRevision, width: f.width, height: f.height),
       ),
     );
   }
+}
+
+/// A chosen picture as [decodeCover] reads it for the video.
+class _Cover extends StatefulWidget {
+  const _Cover({required this.path, required this.revision, required this.width, required this.height});
+  final String path;
+  final int revision;
+  final int width;
+  final int height;
+
+  @override
+  State<_Cover> createState() => _CoverState();
+}
+
+class _CoverState extends State<_Cover> {
+  /// Owned by this state, which disposes of it once replaced or gone.
+  ui.Image? _image;
+  bool _failed = false;
+
+  /// Counts the reads, so one overtaken by a later one is thrown away.
+  int _reads = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _read();
+  }
+
+  @override
+  void didUpdateWidget(_Cover old) {
+    super.didUpdateWidget(old);
+    if ((old.path, old.revision, old.width, old.height) != (widget.path, widget.revision, widget.width, widget.height)) _read();
+  }
+
+  @override
+  void dispose() {
+    _image?.dispose();
+    super.dispose();
+  }
+
+  /// Reads the picture, leaving the one before it in place until it's ready.
+  Future<void> _read() async {
+    final read = ++_reads;
+    ui.Image? image;
+    try {
+      image = await decodeCover(widget.path, width: widget.width, height: widget.height);
+    } catch (_) {}
+    if (!mounted || read != _reads) {
+      image?.dispose();
+      return;
+    }
+    final replaced = _image;
+    setState(() {
+      _image = image;
+      _failed = image == null;
+    });
+    replaced?.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ColoredBox(
+        color: coverMatte,
+        child: _failed
+            ? const Center(child: Icon(Icons.broken_image_outlined, color: Colors.white70))
+            : SizedBox.expand(child: RawImage(image: _image, fit: coverFit, filterQuality: coverQuality)),
+      );
 }
 
 class _TitleCardPainter extends CustomPainter {

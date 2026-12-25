@@ -170,26 +170,37 @@ Future<File> renderTitleCard({
 }) =>
     _savePng(width, height, outputPath, (canvas, size) => paintTitleCard(canvas, size, title: title, subtitle: subtitle));
 
-/// Draws the picture at [image] into a [width] x [height] PNG, framed as
-/// [coverFit] says. Reading it here rather than in ffmpeg turns a phone photo
-/// the right way up and shows transparency just as the preview does.
-Future<File> renderCover({required String image, required int width, required int height, required String outputPath}) async {
-  final buffer = await ui.ImmutableBuffer.fromFilePath(image);
-  // Shrunk while reading, so a huge photo doesn't need its full size in memory.
+const coverQuality = FilterQuality.medium;
+
+/// Reads the picture at [path] for a [width] x [height] frame, for both the
+/// preview and the video: the first frame if it's animated, the right way up,
+/// and shrunk while reading so a huge photo is never whole in memory. The
+/// file is read afresh every time. Whoever asked disposes of the result.
+Future<ui.Image> decodeCover(String path, {required int width, required int height}) async {
+  final buffer = await ui.ImmutableBuffer.fromFilePath(path);
   final codec = await ui.instantiateImageCodecWithSize(buffer, getTargetSize: (w, h) {
     final scale = min(1.0, min(width / w, height / h));
     return ui.TargetImageSize(width: max(1, (w * scale).round()), height: max(1, (h * scale).round()));
   });
-  ui.Image? picture;
   try {
-    final cover = picture = (await codec.getNextFrame()).image;
+    return (await codec.getNextFrame()).image;
+  } finally {
+    codec.dispose();
+  }
+}
+
+/// Draws the picture at [image] into a [width] x [height] PNG, framed as
+/// [coverFit] says. Reading it here rather than in ffmpeg turns a phone photo
+/// the right way up and shows transparency just as the preview does.
+Future<File> renderCover({required String image, required int width, required int height, required String outputPath}) async {
+  final cover = await decodeCover(image, width: width, height: height);
+  try {
     return await _savePng(width, height, outputPath, (canvas, size) {
       canvas.drawRect(Offset.zero & size, Paint()..color = coverMatte);
-      paintImage(canvas: canvas, rect: Offset.zero & size, image: cover, fit: coverFit, filterQuality: FilterQuality.medium);
+      paintImage(canvas: canvas, rect: Offset.zero & size, image: cover, fit: coverFit, filterQuality: coverQuality);
     });
   } finally {
-    picture?.dispose();
-    codec.dispose();
+    cover.dispose();
   }
 }
 

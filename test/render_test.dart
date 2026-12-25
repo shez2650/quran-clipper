@@ -955,6 +955,38 @@ void main() {
       });
     }
 
+    for (final (size, fitted) in const [('3001x1', (720, 2)), ('1x3001', (2, 1280)), ('301x201', (720, 480))]) {
+      test('ffmpeg fits a $size picture into the frame itself', () async {
+        final s = ExportSettings(video: VideoMode.stillImage, orientation: VideoOrientation.portrait);
+        final audio = '${dir.path}/odd.wav';
+        final image = '${dir.path}/odd.png';
+        final out = '${dir.path}/odd.mp4';
+        await run(['-y', '-f', 'lavfi', '-i', 'color=c=white:s=$size,format=rgb24', '-frames:v', '1', image]);
+        await run(['-y', '-f', 'lavfi', '-i', 'sine=duration=2', audio]);
+        await run(buildStillImageArgs(image: image, audio: audio, durationSeconds: 2, settings: s, output: out));
+        final found = await probe(out);
+        final streams = (found['streams'] as List).cast<Map>();
+        final picture = streams.singleWhere((e) => e['codec_type'] == 'video');
+        expect([picture['width'], picture['height']], [720, 1280]);
+        expect([picture['pix_fmt'], picture['sample_aspect_ratio']], ['yuv420p', '1:1']);
+        expect(streams.where((e) => e['codec_type'] == 'audio'), hasLength(1));
+        expect(durationOf(found), closeTo(2, 0.6));
+
+        // The white picture is as big as it should be, centred on black.
+        final r = await Process.run(ffmpeg, ['-v', 'error', '-i', out, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+            stdoutEncoding: null);
+        final gray = r.stdout as List<int>;
+        expect(gray, hasLength(720 * 1280));
+        final lit = [for (var i = 0; i < gray.length; i++) if (gray[i] > 128) i];
+        final left = lit.map((i) => i % 720).reduce(min), right = lit.map((i) => i % 720).reduce(max) + 1;
+        final top = lit.first ~/ 720, bottom = lit.last ~/ 720 + 1;
+        expect((right - left, bottom - top), fitted);
+        // Within the pixel it takes to start on an even row or column.
+        expect((left + right) / 2, closeTo(360, 1));
+        expect((top + bottom) / 2, closeTo(640, 1));
+      });
+    }
+
     test('footage stays landscape when the still image shape is portrait', () async {
       final s = ExportSettings(video: VideoMode.original, videoHeight: 240, orientation: VideoOrientation.portrait);
       final out = '${dir.path}/footage_shape.mp4';

@@ -1,9 +1,8 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +11,8 @@ import 'package:quran_clipper/core/models.dart';
 import 'package:quran_clipper/core/render.dart';
 import 'package:quran_clipper/services/title_card.dart';
 import 'package:quran_clipper/ui/still_preview.dart';
+
+import 'tiny_gif.dart';
 
 /// The pixels of a picture, for looking at what was really drawn.
 class Pixels {
@@ -72,6 +73,16 @@ class Pixels {
     }
     return worst;
   }
+}
+
+/// Lets a [StillFrame]'s cover be read, which takes real time.
+Future<void> coverRead(WidgetTester t) async {
+  for (var i = 0; i < 200; i++) {
+    await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+    await t.pump();
+    if (t.widget<RawImage>(find.byType(RawImage)).image != null) return;
+  }
+  fail('The cover was never shown');
 }
 
 void main() {
@@ -149,15 +160,6 @@ void main() {
       final f = stillFrameSize(s.videoHeight, s.orientation);
       final key = GlobalKey();
       final ratio = s.videoHeight / 360;
-      if (s.imagePath != null) {
-        // Loaded before it's shown: reading a file needs real time to pass.
-        await t.runAsync(() {
-          final loaded = Completer<void>();
-          FileImage(File(s.imagePath!)).resolve(ImageConfiguration.empty).addListener(ImageStreamListener(
-              (_, _) => loaded.isCompleted ? null : loaded.complete(), onError: loaded.completeError));
-          return loaded.future;
-        });
-      }
       t.view.physicalSize = const Size(1000, 1000);
       t.view.devicePixelRatio = 1;
       addTearDown(t.view.reset);
@@ -170,6 +172,7 @@ void main() {
           ),
         ),
       ));
+      if (s.imagePath != null) await coverRead(t);
       final boundary = key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
       return (await t.runAsync(() async => Pixels.of(await boundary.toImage(pixelRatio: ratio))))!;
     }
@@ -214,6 +217,121 @@ void main() {
         }
       });
     }
+  });
+
+  group('a chosen picture on screen', () {
+    late String cover;
+    setUp(() => cover = p.join(dir.path, 'cover.gif'));
+
+    Future<void> show(WidgetTester t, {int revision = 0, int resolution = 720}) => t.pumpWidget(MaterialApp(
+          home: Center(
+            child: StillFrame(
+              project: project('t'),
+              settings: ExportSettings(video: VideoMode.stillImage, videoHeight: resolution,
+                  orientation: VideoOrientation.portrait, imagePath: cover),
+              coverRevision: revision,
+            ),
+          ),
+        ));
+
+    ui.Image shown(WidgetTester t) => t.widget<RawImage>(find.byType(RawImage)).image!;
+
+    Future<(int, int, int)> colour(WidgetTester t) async =>
+        (await t.runAsync(() async => (await Pixels.of(shown(t).clone())).at(0, 0)))!;
+
+    /// Time for frames to come and go, both on the test's clock and for real.
+    Future<void> wait(WidgetTester t) async {
+      for (var i = 0; i < 10; i++) {
+        await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+        await t.pump(const Duration(milliseconds: 70));
+      }
+    }
+
+    testWidgets('holds the first frame of an animation, as the video does', (t) async {
+      File(cover).writeAsBytesSync(redThenBlueGif);
+      // The file really has a second, different frame.
+      final second = await t.runAsync(() async {
+        final codec = await ui.instantiateImageCodec(redThenBlueGif);
+        (await codec.getNextFrame()).image.dispose();
+        final px = await Pixels.of((await codec.getNextFrame()).image);
+        codec.dispose();
+        return px.at(0, 0);
+      });
+      expect(second, (0, 0, 255));
+
+      await show(t);
+      await coverRead(t);
+      expect(await colour(t), (255, 0, 0));
+      final first = shown(t);
+      await wait(t);
+      expect(shown(t), same(first), reason: 'nothing moves');
+      expect(await colour(t), (255, 0, 0));
+
+      final encoded = (await t.runAsync(() async =>
+          Pixels.read(await renderCover(image: cover, width: 720, height: 1280, outputPath: p.join(dir.path, 'f.png')))))!;
+      expect(encoded.at(360, 640), (255, 0, 0));
+    });
+
+    testWidgets('is read again when chosen again, and every picture is let go of', (t) async {
+      final alive = <Object>{};
+      void track(ObjectEvent e) {
+        if (e.object is! ui.Image) return;
+        if (e is ObjectCreated) alive.add(e.object);
+        if (e is ObjectDisposed) alive.remove(e.object);
+      }
+
+      FlutterMemoryAllocations.instance.addListener(track);
+      addTearDown(() => FlutterMemoryAllocations.instance.removeListener(track));
+
+      File(cover).writeAsBytesSync(redGif);
+      await show(t);
+      await coverRead(t);
+      expect(await colour(t), (255, 0, 0));
+      final red = shown(t);
+
+      File(cover).writeAsBytesSync(blueGif);
+      await show(t);
+      await wait(t);
+      expect(shown(t), same(red), reason: 'the same choice is not read over and over');
+
+      await show(t, revision: 1);
+      expect(shown(t), same(red), reason: 'no blank while the new one is read');
+      await wait(t);
+      expect(await colour(t), (0, 0, 255));
+      expect(red.debugDisposed, isTrue);
+
+      // Overtaken reads, a file that can't be read, and leaving mid-read.
+      await show(t, revision: 2);
+      await show(t, revision: 3, resolution: 1080);
+      await wait(t);
+      expect(await colour(t), (0, 0, 255));
+      File(cover).writeAsStringSync('not a picture');
+      await show(t, revision: 4);
+      await wait(t);
+      expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+      expect(alive, isEmpty);
+      File(cover).writeAsBytesSync(redGif);
+      await show(t, revision: 5);
+      await wait(t);
+      expect(await colour(t), (255, 0, 0), reason: 'recovers once it can be read');
+      await show(t, revision: 6);
+      await t.pumpWidget(const SizedBox());
+      await wait(t);
+      expect(alive, isEmpty);
+    });
+
+    testWidgets('is never held bigger than the frame', (t) async {
+      await t.runAsync(() async {
+        final recorder = ui.PictureRecorder();
+        Canvas(recorder).drawRect(const Rect.fromLTWH(0, 0, 4000, 3000), Paint()..color = const Color(0xFFFFFFFF));
+        final image = await recorder.endRecording().toImage(4000, 3000);
+        await File(cover).writeAsBytes((await image.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List());
+        image.dispose();
+      });
+      await show(t);
+      await coverRead(t);
+      expect([shown(t).width, shown(t).height], [720, 540]);
+    });
   });
 
   test('a picture bigger than the frame is shrunk whole, and a smaller one enlarged', () async {

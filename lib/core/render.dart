@@ -874,7 +874,9 @@ List<String> buildStillImageArgs({
     '-loop', '1', '-framerate', '2', '-i', image,
     '-i', audio,
     '-filter_complex',
-    '[0:v]scale=$w:$h:force_original_aspect_ratio=decrease,'
+    // Fitted by hand, to even sides of at least 2: a very long, thin picture
+    // would otherwise be rounded down to no height or width at all.
+    "[0:v]scale=w='max(2,2*round(min($w,$h*iw/ih)/2))':h='max(2,2*round(min($h,$w*ih/iw)/2))',"
         'pad=$w:$h:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[v]',
     '-map', '[v]', '-map', '1:a',
     '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-r', '2',
