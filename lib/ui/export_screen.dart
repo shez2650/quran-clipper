@@ -21,6 +21,7 @@ import '../services/storage.dart';
 import 'mark_screen.dart';
 import 'reverb_preview.dart';
 import 'stall_hint.dart';
+import 'still_preview.dart';
 import 'upload_sheet.dart';
 
 class ExportScreen extends StatefulWidget {
@@ -395,51 +396,22 @@ class _ExportScreenState extends State<ExportScreen> {
                     ],
                   ),
                 ),
-                if (s.video == VideoMode.stillImage)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Row(
-                      children: [
-                        if (s.imagePath != null)
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: Image.file(File(s.imagePath!), width: 96, height: 54, fit: BoxFit.cover),
-                          )
-                        else
-                          Container(
-                            width: 96,
-                            height: 54,
-                            decoration: BoxDecoration(color: const Color(0xFF123C33), borderRadius: BorderRadius.circular(8)),
-                            alignment: Alignment.center,
-                            child: const Text('Title card', style: TextStyle(color: Color(0xFFC9A75A), fontSize: 11)),
-                          ),
-                        const SizedBox(width: 12),
-                        OutlinedButton(onPressed: _running ? null : _pickImage, child: const Text('Choose picture')),
-                        if (s.imagePath != null)
-                          TextButton(
-                            onPressed: _running
-                                ? null
-                                : () => setState(() {
-                                      _forgetCover(s.imagePath);
-                                      s.imagePath = null;
-                                    }),
-                            child: const Text('Use title card'),
-                          ),
-                      ],
-                    ),
-                  ),
+                if (s.video == VideoMode.stillImage) ..._stillControls(t),
                 if (s.video != VideoMode.none)
-                  Row(
+                  Wrap(
+                    spacing: 16,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       const Text('Resolution'),
-                      const SizedBox(width: 16),
                       DropdownButton<int>(
                         value: s.videoHeight,
                         onChanged: _running ? null : (v) => setState(() => s.videoHeight = v!),
-                        items: const [
-                          DropdownMenuItem(value: 480, child: Text('480p')),
-                          DropdownMenuItem(value: 720, child: Text('720p')),
-                          DropdownMenuItem(value: 1080, child: Text('1080p')),
+                        items: [
+                          for (final r in const [480, 720, 1080])
+                            DropdownMenuItem(
+                              value: r,
+                              child: Text(s.video == VideoMode.stillImage ? '${r}p (${stillSizeText(s, resolution: r)})' : '${r}p'),
+                            ),
                         ],
                       ),
                     ],
@@ -481,7 +453,8 @@ class _ExportScreenState extends State<ExportScreen> {
                   Padding(
                     padding: const EdgeInsets.only(top: 6),
                     child: Text(
-                      'YouTube needs a video, so a still-image video is made automatically for the upload.',
+                      'YouTube needs a video, so a ${s.orientation.label.toLowerCase()} still-image video '
+                      '(${stillSizeText(s)}) is made automatically for the upload.',
                       style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
                       textAlign: TextAlign.center,
                     ),
@@ -492,6 +465,74 @@ class _ExportScreenState extends State<ExportScreen> {
         ),
       ),
     );
+  }
+
+  /// The shape and picture of a still-image video, with a small look at the
+  /// frame that opens at phone size.
+  List<Widget> _stillControls(ThemeData t) {
+    final portrait = s.orientation == VideoOrientation.portrait;
+    void preview() => showStillPreview(context, project: project, settings: s.copy());
+    return [
+      SegmentedButton<VideoOrientation>(
+        segments: [
+          for (final o in VideoOrientation.values)
+            ButtonSegment(
+              value: o,
+              icon: Icon(o == VideoOrientation.portrait ? Icons.crop_portrait : Icons.crop_landscape),
+              label: Text('${o.label} ${o.ratio}'),
+            ),
+        ],
+        selected: {s.orientation},
+        onSelectionChanged: _running ? null : (v) => setState(() => s.orientation = v.first),
+      ),
+      const SizedBox(height: 12),
+      Row(
+        children: [
+          Tooltip(
+            message: 'Preview at phone size',
+            child: InkWell(
+              onTap: preview,
+              child: SizedBox(
+                width: portrait ? 90 : 144,
+                height: portrait ? 160 : 81,
+                child: StillFrame(project: project, settings: s),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                OutlinedButton(onPressed: _running ? null : _pickImage, child: const Text('Choose picture')),
+                if (s.imagePath != null)
+                  TextButton(
+                    onPressed: _running
+                        ? null
+                        : () => setState(() {
+                              _forgetCover(s.imagePath);
+                              s.imagePath = null;
+                            }),
+                    child: const Text('Use title card'),
+                  ),
+                TextButton(onPressed: preview, child: const Text('Preview at phone size')),
+              ],
+            ),
+          ),
+        ],
+      ),
+      if (s.imagePath != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Text(
+            'The whole picture is shown without cropping or stretching. '
+            'If its shape is not ${s.orientation.ratio}, the space left over is black.',
+            style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.onSurfaceVariant),
+          ),
+        ),
+      const SizedBox(height: 8),
+    ];
   }
 
   /// What the chosen resolution will really give with the footage saved.
