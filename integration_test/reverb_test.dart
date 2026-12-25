@@ -100,6 +100,41 @@ void main() {
     }
   }, timeout: const Timeout(Duration(minutes: 10)));
 
+  testWidgets('each part in a file of its own, stopped part-way and finished later', (t) async {
+    final pr = project('separate test ${newId()}', parts: [
+      Segment(id: 'a', start: 6, end: 8, label: 'سورة الملك 🕌'),
+      Segment(id: 'b', start: 1, end: 4, label: 'Same'),
+      Segment(id: 'c', start: 100, end: 105, label: 'Same'),
+      Segment(id: 'd', start: 10, end: 11),
+    ]);
+    // Two seconds with the volume evened out is what FLAC needs help with.
+    for (final s in [ExportSettings(format: AudioFormat.flac, normalize: true), ExportSettings(masjidReverb: true, fadeEdges: true)]) {
+      Exporter exporter(CancelHandle cancel, {void Function(String)? onStatus}) =>
+          Exporter(onStatus: onStatus ?? (_) {}, onProgress: (_) {}, cancel: cancel);
+      final cancel = CancelHandle();
+      SeparateIncomplete? stopped;
+      try {
+        await exporter(cancel, onStatus: (v) {
+          if (v.startsWith('Part 2')) cancel.cancel();
+        }).runSeparate(pr, s);
+      } on SeparateIncomplete catch (e) {
+        stopped = e;
+      }
+      expect(stopped?.cancelled, isTrue);
+      expect(stopped!.tracks, hasLength(1));
+      final r = await exporter(CancelHandle()).runSeparate(pr, s, resume: stopped);
+      final ext = s.format.extension;
+      expect(Directory(r.folder).listSync().map((e) => p.basename(e.path)).toSet(),
+          {'01 - سورة الملك 🕌.$ext', '02 - Same.$ext', '03 - Same.$ext', '04 - Part 4.$ext'});
+      for (final (i, length) in [2, 3, 5, 1].indexed) {
+        expect((await ffmpeg.probe(r.tracks[i].path)).duration, closeTo(length + (s.masjidReverb ? reverbTailSeconds : 0), 0.1),
+            reason: '$ext ${i + 1}');
+      }
+      Directory(r.folder).deleteSync(recursive: true);
+    }
+    await ProjectStore.instance.delete(pr);
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
   testWidgets('original footage holds the last frame for the tail', (t) async {
     final s = ExportSettings(masjidReverb: true, video: VideoMode.original, videoHeight: 180);
     final r = await export(project('footage test', videoPath: video, parts: parts()), s);

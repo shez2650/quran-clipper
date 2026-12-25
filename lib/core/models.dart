@@ -228,6 +228,12 @@ class ExportSettings {
     ..masjidReverb = true
     ..join = JoinMode.hardCut;
 
+  /// These settings for one part in an audio file of its own: nothing is
+  /// joined to it, and there is no picture.
+  ExportSettings forSeparateFiles() => copy()
+    ..join = JoinMode.hardCut
+    ..video = VideoMode.none;
+
   /// What "make these my defaults" saves from the reverb-only screen. That
   /// screen forces the reverb on and has no join options, so those stay as
   /// they were in [saved] and ordinary exports aren't changed by accident.
@@ -235,6 +241,16 @@ class ExportSettings {
     ..masjidReverb = saved.masjidReverb
     ..join = saved.join
     ..joinSeconds = saved.joinSeconds;
+
+  /// What "make these my defaults" saves for separate files. How parts are
+  /// joined and the picture aren't shown then, so they stay as they were in
+  /// [saved], whatever has happened to them out of sight.
+  ExportSettings separateDefaultsKeeping(ExportSettings saved) => copy()
+    ..join = saved.join
+    ..joinSeconds = saved.joinSeconds
+    ..video = saved.video
+    ..imagePath = saved.imagePath
+    ..videoHeight = saved.videoHeight;
 
   Map<String, dynamic> toJson() => {
         'format': format.name,

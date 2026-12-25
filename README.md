@@ -27,6 +27,7 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
    - **Preview all** plays the parts back to back.
    - On a computer: `Space` play/pause, `I`/`O` mark start/end, `←`/`→` seek, `,`/`.` fine seek, `+`/`−` zoom, `P` preview, `Ctrl/⌘ Z` undo.
 3. **Export.** Choose:
+   - **Save as:** one joined file (default), or [separate files](#separate-files), one for each part.
    - **Audio format:** MP3 (default), M4A, Opus, WAV or FLAC.
    - **Between parts:** hard cut (default), fade, crossfade or a silent gap, with an adjustable length.
    - **Extras:** volume levelling, a fade at the start and end, and [masjid reverb](#masjid-reverb).
@@ -34,6 +35,16 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
    - **Make these my defaults** saves your choices.
 
 Projects save automatically. On a computer, exports go to `Downloads/Quran Clipper`. On Android, use **Save** or **Share** after exporting: exports stay inside the app until you do, and deleting the project deletes them too.
+
+## Separate files
+
+Choose **Separate files** at the top of the Export screen to get a numbered audio file for each part instead of one joined recitation, for a revision set or an archive. Every export starts on **One joined file**, whatever your saved defaults are.
+
+- **Check first.** The names, order and lengths are listed before you start: `01 - Al-Fatiha.mp3`, `02 - Al-Fatiha.mp3`, `03 - Part 3.mp3`. The number keeps them in order and apart when labels repeat, a part without a label is called `Part 3`, and very long labels are shortened. Go back to the parts to rename or reorder them.
+- **What applies.** The format, volume levelling, edge fades (on files longer than a second) and masjid reverb are done to each file on its own, so every file gets its own 9-second echo. Transitions between parts and video aren't used.
+- **If it stops.** Files are made one at a time. If you cancel, or something goes wrong, the finished ones are kept, and **Make the missing files** carries on from there.
+- **On a computer** they are saved in a new folder named after the project in `Downloads/Quran Clipper`, with **Open folder** when it's done. If that folder exists, the new one is numbered: `Al-Mulk (2)`.
+- **On Android**, **Save all to a folder** asks once where to save and makes a new folder there for the whole set. **Share all** sends them all to another app together.
 
 ## Masjid reverb
 
