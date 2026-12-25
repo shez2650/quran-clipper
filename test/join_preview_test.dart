@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
@@ -11,7 +12,9 @@ import 'package:quran_clipper/platform/ffmpeg_runner.dart';
 import 'package:quran_clipper/services/storage.dart';
 import 'package:quran_clipper/ui/export_screen.dart';
 import 'package:quran_clipper/ui/join_preview.dart';
+import 'package:quran_clipper/ui/preview_player.dart';
 import 'package:quran_clipper/ui/preview_turn.dart';
+import 'package:quran_clipper/ui/reverb_preview.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _Paths extends Fake with MockPlatformInterfaceMixin implements PathProviderPlatform {
@@ -57,8 +60,9 @@ class _Renderer {
   }
 }
 
-class _Player implements JoinPlayer {
+class _Player implements PreviewPlayer {
   final positions = StreamController<double>.broadcast(sync: true);
+  final durations = StreamController<double>.broadcast(sync: true);
   final ends = StreamController<void>.broadcast(sync: true);
   final opened = <(String path, double start)>[];
   bool repeat = false;
@@ -69,8 +73,13 @@ class _Player implements JoinPlayer {
   Completer<void>? opening;
   Object? failure;
 
+  /// When set, a pause only takes hold once it completes.
+  Completer<void>? pausing;
+
   @override
   Stream<double> get position => positions.stream;
+  @override
+  Stream<double> get duration => durations.stream;
   @override
   Stream<void> get finished => ends.stream;
 
@@ -83,6 +92,17 @@ class _Player implements JoinPlayer {
     playing = true;
   }
 
+  @override
+  Future<void> play() async => playing = true;
+  @override
+  Future<void> pause() async {
+    final wait = pausing;
+    if (wait != null) await wait.future;
+    playing = false;
+  }
+
+  @override
+  Future<void> seek(double seconds) async => positions.add(seconds);
   @override
   Future<void> setRepeat(bool v) async => repeat = v;
   @override
@@ -290,6 +310,28 @@ void main() {
     await until(t, () => player.opened.length == 3);
     expect(player.opened.last, (wet.path, 6.5));
     expect(renderer.jobs, hasLength(2), reason: 'both are kept');
+  });
+
+  testWidgets('switches in the gap or the second of two very short parts without starting over', (t) async {
+    project.segments = [Segment(id: 'a', start: 10, end: 10.2), Segment(id: 'b', start: 100, end: 100.2)];
+    await show(t);
+    final wet = await play(t);
+    player.positions.add(1); // In the 2 second gap.
+    await t.tap(find.text('Dry'));
+    final dry = await job(t, 2);
+    await finish(t, dry);
+    expect(player.opened.last.$1, dry.path);
+    expect(player.opened.last.$2, closeTo(0.2, 1e-9), reason: 'where the second part starts');
+
+    await t.tap(find.text('As exported'));
+    await until(t, () => player.opened.length == 3);
+    expect(player.opened.last.$1, wet.path);
+    expect(player.opened.last.$2, closeTo(2.2, 1e-9));
+    player.positions.add(2.3); // Half way through the second part.
+    await t.pump();
+    await t.tap(find.text('Dry'));
+    await until(t, () => player.opened.length == 4);
+    expect(player.opened.last.$2, closeTo(0.3, 1e-9));
   });
 
   testWidgets('switching back before the dry sound is ready just carries on', (t) async {
@@ -529,12 +571,207 @@ void main() {
     expect(find.byTooltip('Play this join'), findsOneWidget);
   });
 
-  testWidgets('fits a small phone', (t) async {
-    project.segments[1].label = 'A very long name for a part that never fits on one line';
-    settings.normalize = true;
-    await show(t, width: 288);
+  testWidgets('the time is beside the bar while there is room', (t) async {
+    await show(t);
     await play(t);
-    expect(t.takeException(), isNull);
+    final time = t.getRect(find.text('0:00 / 0:08'));
+    expect(time.center.dy, closeTo(t.getCenter(find.byTooltip('Stop')).dy, 1));
+    expect(time.left, greaterThan(t.getRect(find.byType(LinearProgressIndicator)).right));
+  });
+
+  for (final scale in [1.0, 2.0, 3.0]) {
+    testWidgets('fits a small phone with text at $scale times its size', (t) async {
+      project.segments[1].label = 'A very long name for a part that never fits on one line';
+      settings.normalize = true;
+      t.view.physicalSize = const Size(320, 640);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      await t.pumpWidget(MaterialApp(
+        builder: (context, child) =>
+            MediaQuery(data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)), child: child!),
+        home: Scaffold(
+          body: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: JoinPreview(project: project, settings: settings, enabled: true, render: renderer.call, player: () => player),
+          ),
+        ),
+      ));
+      expect(t.getSize(find.byType(JoinPreview)).width, 288);
+      expect(t.takeException(), isNull);
+      await t.ensureVisible(find.byTooltip('Play this join'));
+      await play(t);
+      player.positions.add(4);
+      await t.pump();
+      expect(t.takeException(), isNull);
+      final time = t.getRect(find.text('0:04 / 0:08'));
+      final bar = t.getRect(find.byType(LinearProgressIndicator));
+      expect(bar.width, greaterThan(70));
+      expect(time.right, lessThanOrEqualTo(320 - 16 - 12));
+      // Letters are twice as wide in tests, so even at 1 there's no room beside.
+      expect(time.top, greaterThanOrEqualTo(t.getRect(find.byTooltip('Stop')).bottom));
+      // On one line, not broken mid-word.
+      final label = t.renderObject<RenderParagraph>(find.text('As exported'));
+      expect(label.size.height, lessThan(label.getMaxIntrinsicHeight(double.infinity) * 1.5));
+
+      await t.ensureVisible(find.byType(DropdownButton<int>));
+      await t.pump();
+      await t.tap(find.byType(DropdownButton<int>));
+      await t.pump();
+      await t.pump(const Duration(seconds: 1));
+      expect(find.textContaining('Part 3'), findsWidgets);
+      expect(t.takeException(), isNull);
+    });
+  }
+
+  group('beside the reverb preview', () {
+    late PreviewTurn turn;
+    late _Player reverb;
+    late List<ReverbAmount> made;
+
+    setUp(() {
+      turn = PreviewTurn();
+      reverb = _Player();
+      made = [];
+      settings = ExportSettings(join: JoinMode.gap, joinSeconds: 2, masjidReverb: true);
+    });
+    tearDown(() => turn.dispose());
+
+    Widget both({bool enabled = true}) => MaterialApp(
+          home: Scaffold(
+            body: ListView(
+              children: [
+                JoinPreview(
+                  project: project,
+                  settings: settings,
+                  enabled: enabled,
+                  turn: turn,
+                  render: renderer.call,
+                  player: () => player,
+                ),
+                ReverbPreview(
+                  project: project,
+                  settings: settings,
+                  enabled: enabled,
+                  turn: turn,
+                  player: () => reverb,
+                  render: ({
+                    required Project project,
+                    required ExportSettings settings,
+                    required bool withReverb,
+                    required Directory dir,
+                    double seconds = 20,
+                    CancelHandle? cancel,
+                  }) async {
+                    made.add(settings.reverbAmount);
+                    final file = File('${dir.path}/${made.length}.wav')..writeAsStringSync('sound');
+                    return file.path;
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+
+    Future<void> playReverb(WidgetTester t) async {
+      await t.pumpWidget(both());
+      await t.tap(find.text('Hear a 20-second preview'));
+      await until(t, () => reverb.playing);
+      await t.pump();
+      expect(find.byTooltip('Pause'), findsOneWidget);
+    }
+
+    testWidgets('a slow pause and a change of amount do not take the turn back', (t) async {
+      await playReverb(t);
+      final pausing = reverb.pausing = Completer<void>();
+      // Dry, which the amount of reverb doesn't change.
+      await t.tap(find.text('Dry'));
+      await t.pump();
+      await play(t);
+      expect(reverb.playing, isTrue, reason: 'told to pause, but not there yet');
+      expect(find.byTooltip('Pause'), findsNothing, reason: 'it no longer counts as playing');
+
+      settings.reverbAmount = ReverbAmount.strong;
+      await t.pumpWidget(both());
+      await t.pump();
+      await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await t.pump();
+      expect(player.playing, isTrue);
+      expect(find.byTooltip('Stop'), findsOneWidget);
+      expect(made, [ReverbAmount.normal], reason: 'nothing was made again');
+      expect(reverb.opened, hasLength(1));
+
+      // Playing it again takes the turn, even though the pause is only just done.
+      await t.tap(find.byTooltip('Play'));
+      pausing.complete();
+      reverb.pausing = null;
+      await t.pump();
+      expect(player.playing, isFalse);
+      expect(find.byTooltip('Pause'), findsOneWidget);
+      await t.tap(find.byTooltip('Pause'));
+      await t.pump();
+      expect(reverb.playing, isFalse);
+      expect(find.byTooltip('Play'), findsOneWidget);
+    });
+
+    testWidgets('a reload already queued is dropped when the turn is lost first', (t) async {
+      await playReverb(t);
+      final other = Object();
+      settings.reverbAmount = ReverbAmount.light;
+      // Runs after the frame that queues the reload, but before the reload.
+      t.binding.addPostFrameCallback((_) => turn.take(other));
+      await t.pumpWidget(both());
+      await t.pump();
+      await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await t.pump();
+      expect(turn.isHeldBy(other), isTrue);
+      expect(made, [ReverbAmount.normal]);
+      expect(reverb.playing, isFalse);
+    });
+
+    testWidgets('a change of amount still reloads what is playing, at the same moment', (t) async {
+      await playReverb(t);
+      reverb.positions.add(7);
+      settings.reverbAmount = ReverbAmount.light;
+      await t.pumpWidget(both());
+      await until(t, () => reverb.opened.length == 2);
+      await t.pump();
+      expect(made, [ReverbAmount.normal, ReverbAmount.light]);
+      expect(reverb.opened.last.$2, 7);
+      expect(find.byTooltip('Pause'), findsOneWidget);
+
+      // Paused, it waits to be asked.
+      await t.tap(find.byTooltip('Pause'));
+      settings.reverbAmount = ReverbAmount.strong;
+      await t.pumpWidget(both());
+      await t.pump();
+      expect(made, hasLength(2));
+      expect(find.text('Settings changed: update the preview'), findsOneWidget);
+    });
+
+    testWidgets('losing the turn while a file is opening leaves it paused', (t) async {
+      await t.pumpWidget(both());
+      final opening = reverb.opening = Completer<void>();
+      await t.tap(find.text('Hear a 20-second preview'));
+      await until(t, () => reverb.opened.isNotEmpty);
+      final pausing = reverb.pausing = Completer<void>(); // Queued behind the opening.
+      turn.take(Object());
+      opening.complete();
+      await t.pump();
+      pausing.complete();
+      await t.pump();
+      expect(reverb.playing, isFalse);
+      expect(find.byTooltip('Play'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+    });
+
+    testWidgets('playing the reverb preview stops the join', (t) async {
+      await t.pumpWidget(both());
+      await play(t);
+      await t.tap(find.text('Hear a 20-second preview'));
+      await until(t, () => reverb.playing);
+      expect(player.playing, isFalse);
+      expect(find.byTooltip('Play this join'), findsOneWidget);
+    });
   });
 
   group('on the export screen', () {

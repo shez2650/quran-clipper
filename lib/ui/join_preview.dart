@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../core/join_excerpt.dart';
@@ -10,6 +9,7 @@ import '../core/models.dart';
 import '../core/time_format.dart';
 import '../platform/ffmpeg_runner.dart';
 import '../services/reverb.dart';
+import 'preview_player.dart';
 import 'preview_turn.dart';
 import 'stall_hint.dart';
 
@@ -23,50 +23,6 @@ typedef JoinRenderer = Future<String> Function({
 /// Finished previews kept for playing again, such as the exported and dry
 /// sound of a join or two. Others are quick to make again.
 const _filesKept = 6;
-
-/// What [JoinPreview] needs of a media player. A stand-in in tests, which have
-/// no real one.
-abstract class JoinPlayer {
-  /// Seconds into the open file.
-  Stream<double> get position;
-
-  /// The end was reached. Never while repeating.
-  Stream<void> get finished;
-
-  /// Plays [path] from [start] seconds in, instead of what was open before.
-  Future<void> open(String path, {double start = 0});
-
-  /// Whether to start over at the end. Can change while playing.
-  Future<void> setRepeat(bool repeat);
-
-  /// Stops and lets go of the file.
-  Future<void> stop();
-
-  Future<void> dispose();
-}
-
-class MediaKitJoinPlayer implements JoinPlayer {
-  final _player = Player();
-
-  @override
-  Stream<double> get position => _player.stream.position.map((p) => p.inMicroseconds / 1e6);
-
-  @override
-  Stream<void> get finished => _player.stream.completed.where((done) => done);
-
-  @override
-  Future<void> open(String path, {double start = 0}) =>
-      _player.open(Media(path, start: Duration(microseconds: (start * 1e6).round())));
-
-  @override
-  Future<void> setRepeat(bool repeat) => _player.setPlaylistMode(repeat ? PlaylistMode.single : PlaylistMode.none);
-
-  @override
-  Future<void> stop() => _player.stop();
-
-  @override
-  Future<void> dispose() => _player.dispose();
-}
 
 /// Plays a few seconds around one join as the export will have it, so a gap,
 /// fade or reverb can be judged without exporting the whole recording. It can
@@ -96,16 +52,16 @@ class JoinPreview extends StatefulWidget {
   @visibleForTesting
   final JoinRenderer? render;
 
-  /// Makes the player. [MediaKitJoinPlayer] by default; a stand-in for tests.
+  /// Makes the player. [MediaKitPreviewPlayer] by default; a stand-in for tests.
   @visibleForTesting
-  final JoinPlayer Function()? player;
+  final PreviewPlayer Function()? player;
 
   @override
   State<JoinPreview> createState() => _JoinPreviewState();
 }
 
 class _JoinPreviewState extends State<JoinPreview> with AutomaticKeepAliveClientMixin {
-  JoinPlayer? _player;
+  PreviewPlayer? _player;
   final _subs = <StreamSubscription<dynamic>>[];
 
   /// Finished renders by [JoinExcerpt.key], oldest first, all in [_dir].
@@ -291,10 +247,10 @@ class _JoinPreviewState extends State<JoinPreview> with AutomaticKeepAliveClient
     return path;
   }
 
-  JoinPlayer _ensurePlayer() {
+  PreviewPlayer _ensurePlayer() {
     final existing = _player;
     if (existing != null) return existing;
-    final player = _player = (widget.player ?? MediaKitJoinPlayer.new)();
+    final player = _player = (widget.player ?? MediaKitPreviewPlayer.new)();
     _subs.addAll([
       player.position.listen(_onPosition),
       player.finished.listen((_) {
@@ -420,7 +376,6 @@ class _JoinPreviewState extends State<JoinPreview> with AutomaticKeepAliveClient
     if (joins == 0) return const SizedBox.shrink();
     final t = Theme.of(context);
     final on = widget.enabled;
-    final playing = _playing;
     return Card(
       margin: const EdgeInsets.only(top: 8, bottom: 8),
       child: Padding(
@@ -440,6 +395,8 @@ class _JoinPreviewState extends State<JoinPreview> with AutomaticKeepAliveClient
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<int>(
                       isExpanded: true,
+                      // As tall as large text needs.
+                      itemHeight: null,
                       value: _join,
                       onChanged: on ? (v) => _choose(v!) : null,
                       items: [
@@ -459,47 +416,16 @@ class _JoinPreviewState extends State<JoinPreview> with AutomaticKeepAliveClient
                 ),
               ],
             ),
-            Row(
-              children: [
-                IconButton.filled(
-                  tooltip: _active ? 'Stop' : 'Play this join',
-                  icon: Icon(_active ? Icons.stop : Icons.play_arrow),
-                  onPressed: !on ? null : _active ? () => setState(_halt) : _start,
-                ),
-                IconButton(
-                  tooltip: 'Repeat',
-                  isSelected: _repeat,
-                  icon: const Icon(Icons.repeat),
-                  selectedIcon: Icon(Icons.repeat_on, color: t.colorScheme.primary),
-                  onPressed: on ? () => _setRepeat(!_repeat) : null,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: LinearProgressIndicator(
-                    value: _next != null
-                        ? null
-                        : playing == null
-                            ? 0
-                            : (_position / playing.length).clamp(0.0, 1.0),
-                    minHeight: 6,
-                    borderRadius: BorderRadius.circular(3),
-                    semanticsLabel: _next != null ? 'Making a preview' : 'Preview',
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Text(
-                  playing == null
-                      ? ''
-                      : '${formatTime(_position, decimals: 0)} / ${formatTime(playing.length, decimals: 0)}',
-                  style: t.textTheme.labelMedium?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
-                ),
-              ],
-            ),
+            _transport(t),
             const SizedBox(height: 4),
             SegmentedButton<bool>(
+              // Shrunk to fit, as very large text would break mid-word instead.
               segments: const [
-                ButtonSegment(value: false, label: Text('As exported')),
-                ButtonSegment(value: true, label: Text('Dry')),
+                ButtonSegment(
+                  value: false,
+                  label: FittedBox(fit: BoxFit.scaleDown, child: Text('As exported')),
+                ),
+                ButtonSegment(value: true, label: FittedBox(fit: BoxFit.scaleDown, child: Text('Dry'))),
               ],
               selected: {_dry},
               onSelectionChanged: on ? (v) => _setDry(v.first) : null,
@@ -518,6 +444,64 @@ class _JoinPreviewState extends State<JoinPreview> with AutomaticKeepAliveClient
           ],
         ),
       ),
+    );
+  }
+
+  /// Play, repeat and how far it is. The time goes below the rest when large
+  /// text on a narrow screen leaves no room for it beside them.
+  Widget _transport(ThemeData t) {
+    final on = widget.enabled;
+    final playing = _playing;
+    final style = t.textTheme.labelMedium?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]);
+    final time = Text(
+      playing == null
+          ? ''
+          : '${formatTime(_position, decimals: 0)} / ${formatTime(playing.length, decimals: 0)}',
+      style: style,
+      textAlign: TextAlign.end,
+    );
+    return LayoutBuilder(
+      builder: (context, box) {
+        final widest = TextPainter(
+          text: TextSpan(text: '0:00 / 0:00', style: style),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+        )..layout();
+        // Two buttons, the spaces between, and a bar worth looking at.
+        final beside = box.maxWidth - widest.width >= 2 * kMinInteractiveDimension + 8 + 12 + 72;
+        widest.dispose();
+        final row = Row(
+          children: [
+            IconButton.filled(
+              tooltip: _active ? 'Stop' : 'Play this join',
+              icon: Icon(_active ? Icons.stop : Icons.play_arrow),
+              onPressed: !on ? null : _active ? () => setState(_halt) : _start,
+            ),
+            IconButton(
+              tooltip: 'Repeat',
+              isSelected: _repeat,
+              icon: const Icon(Icons.repeat),
+              selectedIcon: Icon(Icons.repeat_on, color: t.colorScheme.primary),
+              onPressed: on ? () => _setRepeat(!_repeat) : null,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: LinearProgressIndicator(
+                value: _next != null
+                    ? null
+                    : playing == null
+                        ? 0
+                        : (_position / playing.length).clamp(0.0, 1.0),
+                minHeight: 6,
+                borderRadius: BorderRadius.circular(3),
+                semanticsLabel: _next != null ? 'Making a preview' : 'Preview',
+              ),
+            ),
+            if (beside) ...[const SizedBox(width: 12), time],
+          ],
+        );
+        return beside ? row : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [row, time]);
+      },
     );
   }
 

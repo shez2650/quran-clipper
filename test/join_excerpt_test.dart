@@ -32,6 +32,31 @@ double placeInExport(Project p, ExportSettings s, int join, JoinExcerpt e) {
   return stitchedStarts(segs, used, fps: fps)[join] + segs[join].length - e.outgoingEnd;
 }
 
+/// Notes what is asked of the real ffmpeg, and can get in the way of seeking.
+class _SpyRunner extends FfmpegRunner {
+  _SpyRunner(this.real);
+  final FfmpegRunner real;
+  final runs = <List<String>>[];
+  bool exact = true;
+  void Function()? onOutputProbe;
+  Future<void> Function(List<String> args)? whenSeeking;
+
+  @override
+  Future<void> run(List<String> args, {void Function(double seconds)? onProgress, CancelHandle? cancel}) async {
+    runs.add(args);
+    final broken = whenSeeking;
+    if (broken != null && args.contains('-ss')) return broken(args);
+    return real.run(args, onProgress: onProgress, cancel: cancel);
+  }
+
+  @override
+  Future<MediaInfo> probe(String path) async {
+    if (runs.isNotEmpty && path == runs.last.last) onOutputProbe?.call();
+    final info = await real.probe(path);
+    return MediaInfo(duration: info.duration, hasAudio: info.hasAudio, hasVideo: info.hasVideo, seeksExactly: exact);
+  }
+}
+
 void main() {
   group('what is heard', () {
     final p = project([[10, 60], [100, 150], [200, 250]]);
@@ -222,9 +247,26 @@ void main() {
       expect(dry.sameSpotIn(wet, 6), 4);
     });
 
+    test('parts of 0.2 seconds carry on too, right up to their end', () {
+      final tiny = project([[10, 10.2], [100, 100.2]]);
+      final s = ExportSettings(join: JoinMode.gap, joinSeconds: 1);
+      final wet = joinExcerpt(tiny, s, 0), dry = joinExcerpt(tiny, s, 0, dry: true);
+      expect(wet.length, closeTo(1.4, 1e-9));
+      expect(dry.length, closeTo(0.4, 1e-9));
+      expect(wet.sameSpotIn(dry, 0.1), closeTo(0.1, 1e-9));
+      expect(wet.sameSpotIn(dry, 0.7), closeTo(0.2, 1e-9), reason: 'in the gap: the second part is next');
+      expect(wet.sameSpotIn(dry, 1.25), closeTo(0.25, 1e-9), reason: 'inside the second part');
+      expect(wet.sameSpotIn(dry, 1.38), closeTo(0.38, 1e-9));
+      expect(wet.sameSpotIn(dry, 1.4 - 1 / renderSampleRate), closeTo(0.4 - 1 / renderSampleRate, 1e-9));
+      expect(wet.sameSpotIn(dry, 1.4), 0, reason: 'all of it has been heard');
+      expect(dry.sameSpotIn(wet, 0.1), closeTo(0.1, 1e-9));
+      expect(dry.sameSpotIn(wet, 0.35), closeTo(1.35, 1e-9));
+    });
+
     test('from the start when there is nothing left to hear', () {
       final s = ExportSettings(join: JoinMode.gap, joinSeconds: 2);
-      expect(of(s).sameSpotIn(of(s, dry: true), 7.9), 0);
+      expect(of(s).sameSpotIn(of(s, dry: true), 7.9), closeTo(5.9, 1e-9));
+      expect(of(s).sameSpotIn(of(s, dry: true), 8), 0);
       final echo = ExportSettings(masjidReverb: true);
       final short = project([[10, 60], [100, 101]]);
       expect(joinExcerpt(short, echo, 0).sameSpotIn(joinExcerpt(short, echo, 0, dry: true), 5), 0);
@@ -252,16 +294,21 @@ void main() {
     tearDownAll(() => dir.delete(recursive: true));
 
     var n = 0;
-    Future<Float32List> render(List<String> Function(String out) args) async {
-      final wav = '${dir.path}/${n++}.wav', raw = '$wav.raw';
-      await runner.run(args(wav));
+    Future<Float32List> samplesOf(String wav) async {
+      final raw = '$wav.raw';
       await runner.run(['-y', '-i', wav, '-ac', '1', '-c:a', 'pcm_f32le', '-f', 'f32le', raw]);
       final bytes = File(raw).readAsBytesSync();
       return bytes.buffer.asFloat32List(0, bytes.length ~/ 4);
     }
 
+    Future<Float32List> render(List<String> Function(String out) args) async {
+      final wav = '${dir.path}/${n++}.wav';
+      await runner.run(args(wav));
+      return samplesOf(wav);
+    }
+
     Future<Float32List> renderExcerpt(JoinExcerpt e) =>
-        render((out) => buildJoinExcerptArgs(e, output: out, reverb: e.settings.masjidReverb ? rig : null));
+        render((out) => buildJoinExcerptArgs(e, output: out, seek: true, reverb: e.settings.masjidReverb ? rig : null));
 
     Future<Float32List> renderExport(Project p, ExportSettings s) {
       final fps = s.video == VideoMode.original ? videoFrameRate : null;
@@ -334,8 +381,6 @@ void main() {
     test('footage, on its frame grid', () => expectSameAsExport(
           project([[80.013, 100.02], [20.127, 21.345], [50.5, 66.777]], audioPath: src, duration: 120),
           ExportSettings(join: JoinMode.crossfade, joinSeconds: 0.77, video: VideoMode.original),
-          // Each part's clock is matched to the frames from where it is read.
-          within: -50,
         ));
 
     test('the end of a part that runs past the recording is cut the same', () => expectSameAsExport(
@@ -374,6 +419,75 @@ void main() {
       }
     });
 
+    group('recordings that change when read from a seek point', () {
+      // Chronological, so the export reads the recording once from the start;
+      // then not, so it reads every part from just before it.
+      const inOrder = [[4.0, 9.0], [31.5, 52.0], [64.25, 88.0], [90.0, 91.0], [97.0, 110.0]];
+      const outOfOrder = [[64.25, 88.0], [31.5, 52.0], [97.0, 110.0], [4.0, 9.0]];
+      late FfmpegRunner before;
+      setUp(() {
+        before = FfmpegRunner.instance;
+        FfmpegRunner.instance = runner;
+      });
+      tearDown(() => FfmpegRunner.instance = before);
+
+      Future<String> make(String name, List<String> args) async {
+        final out = '${dir.path}/$name';
+        await runner.run(['-y', ...args, out]);
+        return out;
+      }
+
+      /// Two files one after the other: the clock starts again half way.
+      Future<String> twice(String name, List<String> args) async {
+        final halves = [
+          for (final at in [0, 60]) await make('$at$name', ['-ss', '$at', '-t', '60', '-i', src, ...args]),
+        ];
+        final out = File('${dir.path}/$name');
+        await out.writeAsBytes([for (final h in halves) ...File(h).readAsBytesSync()]);
+        return out.path;
+      }
+
+      final sources = <String, Future<String> Function()>{
+        'picture that starts after the sound': () => make('late picture.mp4', [
+              '-i', src, '-itsoffset', '20', '-f', 'lavfi', '-i', 'testsrc=size=64x64:rate=5:duration=100',
+              '-map', '0:a', '-map', '1:v', '-c:a', 'aac', '-aac_pns', '0', '-c:v', 'libx264', '-g', '100', '-pix_fmt', 'yuv420p',
+            ]),
+        'sound that starts late, in a transport stream': () => make('late sound.ts', [
+              '-itsoffset', '3.3', '-i', src, '-f', 'lavfi', '-i', 'testsrc=size=64x64:rate=5:duration=120',
+              '-map', '0:a', '-map', '1:v', '-c:a', 'aac', '-aac_pns', '0', '-c:v', 'libx264', '-g', '25', '-pix_fmt', 'yuv420p',
+            ]),
+        'joined Ogg files': () => twice('joined.ogg', ['-c:a', 'libopus']),
+        'WebM, whose clock is rounded': () => make('rounded.webm', ['-i', src, '-c:a', 'libopus']),
+      };
+
+      sources.forEach((name, make) {
+        test('$name: the preview is still the same as the export', () async {
+          final input = await make();
+          expect((await runner.probe(input)).seeksExactly, isFalse);
+          for (final (parts, linear) in [
+            (inOrder, true),
+            // The export itself loses parts of joined Ogg files out of order.
+            if (!input.endsWith('.ogg')) (outOfOrder, false),
+          ]) {
+            for (final s in [
+              ExportSettings(join: JoinMode.crossfade, joinSeconds: 1),
+              ExportSettings(join: JoinMode.gap, joinSeconds: 0.7, video: VideoMode.original),
+            ]) {
+              final p = project(parts, audioPath: input);
+              final full = await renderExport(p, s);
+              for (var i = 0; i < joinCount(p); i++) {
+                final e = joinExcerpt(p, s, i);
+                expect(buildJoinExcerptArgs(e, output: 'o.wav', seek: false), linear ? isNot(contains('-ss')) : contains('-ss'));
+                final path = await renderJoinPreview(project: p, excerpt: e, dir: dir);
+                expect(difference(await samplesOf(path), full, placeInExport(p, s, i, e)), lessThan(-80),
+                    reason: '${linear ? 'in order' : 'out of order'}, ${s.join.name}, join $i');
+              }
+            }
+          }
+        });
+      });
+    });
+
     group('renderJoinPreview', () {
       late Directory out;
       late FfmpegRunner before;
@@ -390,6 +504,56 @@ void main() {
         final path = await renderJoinPreview(project: p, excerpt: e, dir: out);
         expect(File(path).parent.path, out.path);
         expect((await runner.probe(path)).duration, closeTo(e.length, 0.002));
+      });
+
+      test('skips straight to the join only where that is exact', () async {
+        final spy = _SpyRunner(runner);
+        FfmpegRunner.instance = spy;
+        final p = project([[1, 50], [60, 110]], audioPath: src, duration: 120);
+        final e = joinExcerpt(p, ExportSettings(), 0);
+        await renderJoinPreview(project: p, excerpt: e, dir: out);
+        expect(spy.runs.single, containsAllInOrder(['-ss', '44.000000', '-i', src, '-ss', '59.000000', '-i', src]));
+        spy
+          ..runs.clear()
+          ..exact = false;
+        await renderJoinPreview(project: p, excerpt: e, dir: out);
+        expect(spy.runs.single, isNot(contains('-ss')));
+      });
+
+      test('reads it as the export does when skipping to it fails or finds too little', () async {
+        final p = project([[1, 50], [60, 110]], audioPath: src, duration: 120);
+        final e = joinExcerpt(p, ExportSettings(), 0);
+        for (final broken in [
+          (List<String> args) => throw FfmpegException('nothing there'),
+          (List<String> args) => runner.run(['-y', '-i', src, '-t', '1', args.last]),
+        ]) {
+          final spy = _SpyRunner(runner)..whenSeeking = broken;
+          FfmpegRunner.instance = spy;
+          final path = await renderJoinPreview(project: p, excerpt: e, dir: out);
+          expect(spy.runs, hasLength(2));
+          expect(spy.runs.last, isNot(contains('-ss')));
+          expect((await runner.probe(path)).duration, closeTo(e.length, 0.002));
+          expect(out.listSync().map((f) => f.path), [path], reason: 'the short one is gone');
+          File(path).deleteSync();
+        }
+      });
+
+      test('discards a seek result when its probe fails or is cancelled', () async {
+        final p = project([[1, 50], [60, 110]], audioPath: src, duration: 120);
+        final e = joinExcerpt(p, ExportSettings(), 0);
+        final spy = _SpyRunner(runner)..onOutputProbe = () => throw FfmpegException('bad output');
+        FfmpegRunner.instance = spy;
+        final path = await renderJoinPreview(project: p, excerpt: e, dir: out);
+        expect(spy.runs, hasLength(2));
+        expect(out.listSync().single.path, path);
+        File(path).deleteSync();
+
+        final cancel = CancelHandle();
+        spy.onOutputProbe = cancel.cancel;
+        await expectLater(renderJoinPreview(project: p, excerpt: e, dir: out, cancel: cancel),
+            throwsA(isA<CancelledException>()));
+        expect(spy.runs, hasLength(3), reason: 'no retry after cancellation');
+        expect(out.listSync(), isEmpty);
       });
 
       test('leaves nothing behind when cancelled or failed', () async {

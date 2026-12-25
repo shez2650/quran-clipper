@@ -214,9 +214,13 @@ Future<String> renderPreview({
   );
 }
 
-/// Renders [excerpt], a join of [project], to a WAV in [dir] for listening.
-/// As fast near the end of a long recording as at the start, and a cancelled
-/// or failed render leaves no file behind. Refuses what an export would.
+/// Renders [excerpt], a join of [project], to a WAV in [dir] for listening. A
+/// cancelled or failed render leaves no file behind. Refuses what an export
+/// would.
+///
+/// Quick anywhere in the recording where it can be read from a seek point
+/// without changing a sample. Other recordings are read the way the export
+/// reads them, which takes longer the later in them the join is.
 Future<String> renderJoinPreview({
   required Project project,
   required JoinExcerpt excerpt,
@@ -230,6 +234,32 @@ Future<String> renderJoinPreview({
   }
   cancel?.throwIfCancelled();
   final reverb = excerpt.settings.masjidReverb ? await MasjidReverb.instance.rig(cancel: cancel) : null;
+  var exact = false;
+  try {
+    exact = (await FfmpegRunner.instance.probe(excerpt.input)).seeksExactly;
+  } catch (_) {}
   cancel?.throwIfCancelled();
-  return _renderWav(dir, (output) => buildJoinExcerptArgs(excerpt, output: output, reverb: reverb), cancel);
+  Future<String> render({required bool seek}) => _renderWav(
+      dir, (output) => buildJoinExcerptArgs(excerpt, output: output, seek: seek, reverb: reverb), cancel);
+  if (exact) {
+    String? candidate;
+    try {
+      candidate = await render(seek: true);
+      cancel?.throwIfCancelled();
+      // A damaged file can seek to the wrong place, and find less there.
+      final info = await FfmpegRunner.instance.probe(candidate);
+      cancel?.throwIfCancelled();
+      if (info.duration >= excerpt.length - 0.1) {
+        final path = candidate;
+        candidate = null;
+        return path;
+      }
+    } on FfmpegException catch (_) {
+      // Retry with the export's read positions.
+    } finally {
+      if (candidate != null) await _deleteQuietly(File(candidate));
+    }
+    cancel?.throwIfCancelled();
+  }
+  return render(seek: false);
 }

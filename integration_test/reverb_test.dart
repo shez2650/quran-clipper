@@ -219,6 +219,13 @@ void main() {
         }
       }
     }
+    // A video can't be read from a seek point exactly, so it's read from the start.
+    expect((await ffmpeg.probe(audio)).seeksExactly, isTrue);
+    expect((await ffmpeg.probe(video)).seeksExactly, isFalse);
+    final fromVideo = Project(id: newId(), title: 'join from video', audioPath: video, duration: 20, segments: parts());
+    final excerpt = joinExcerpt(fromVideo, ExportSettings(join: JoinMode.crossfade), 1);
+    final path = await renderJoinPreview(project: fromVideo, excerpt: excerpt, dir: dir);
+    expect((await ffmpeg.probe(path)).duration, closeTo(excerpt.length, 0.01));
   });
 
   testWidgets('cancelling removes the unfinished file', (t) async {

@@ -737,8 +737,9 @@ bool readsExactlyFromSeek({
 /// is exact ([seeksToLateCut]), each part is read separately from just before
 /// where it starts, instead of decoding the whole source once and holding
 /// everything between parts in memory. [seekEachPart] overrides the choice:
-/// the previews set it to skip straight to the stretch they play, and false
-/// always reads from the start. Pass [fps] for the sound of an export with
+/// the reverb preview sets it to skip straight to the stretch it plays, and
+/// false always reads from the start. [readFrom] gives the second to start
+/// reading each part from, whatever the rest would choose. Pass [fps] for the sound of an export with
 /// footage, and [window] to keep only one stretch (see [audioGraph]).
 List<String> buildAudioArgs({
   required String input,
@@ -747,6 +748,7 @@ List<String> buildAudioArgs({
   required String output,
   ReverbRig? reverb,
   bool? seekEachPart,
+  List<double>? readFrom,
   int? fps,
   AudioWindow? window,
 }) {
@@ -755,11 +757,12 @@ List<String> buildAudioArgs({
   // A late cut seeks to a whole second. That is a whole number of samples at
   // any sample rate, so the cut falls on the same sample as when reading from
   // the start; a seek point between two samples can move it by one.
-  final offsets = !separate
-      ? null
-      : late
-          ? [(segments.single.start - seekPreRollSeconds).floorToDouble()]
-          : [for (final s in segments) max(0.0, s.start - seekPreRollSeconds)];
+  final offsets = readFrom ??
+      (!separate
+          ? null
+          : late
+              ? [(segments.single.start - seekPreRollSeconds).floorToDouble()]
+              : [for (final s in segments) max(0.0, s.start - seekPreRollSeconds)]);
   return [
     '-y', '-hide_banner',
     if (offsets == null)

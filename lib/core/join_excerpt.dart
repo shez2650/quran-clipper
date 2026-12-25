@@ -17,6 +17,9 @@ const double _warmUpSeconds = 14;
 /// 3 seconds ahead.
 const double _levellingLookAhead = 3;
 
+/// Positions within half a sample of the end round to the end itself.
+const double _endSeconds = 0.5 / renderSampleRate;
+
 /// A short stretch of the finished recording around one join, and what has to
 /// be rendered to hear it.
 ///
@@ -30,6 +33,7 @@ class JoinExcerpt {
     required this.input,
     required this.dry,
     required this.parts,
+    required this.exportReadsFrom,
     required this.settings,
     required this.fps,
     required this.window,
@@ -46,6 +50,11 @@ class JoinExcerpt {
   /// The shortened recording to render, and how. Only settings that change
   /// this excerpt are carried over; the rest are left at their defaults.
   final List<Segment> parts;
+
+  /// Where in the recording the export starts reading for each of [parts],
+  /// when it reads them one by one; null when it reads once from the start.
+  /// The same place in some files is only reached the same way.
+  final List<double>? exportReadsFrom;
   final ExportSettings settings;
   final int? fps;
   final AudioWindow window;
@@ -62,17 +71,18 @@ class JoinExcerpt {
     input,
     fps,
     [for (final p in parts) [p.start, p.end]],
+    exportReadsFrom,
     settings.toJson(),
     [window.start, window.length, window.fadeIn, window.fadeOut?.$1, window.fadeOut?.$2],
   ]);
 
   /// Where the sound [at] seconds into this excerpt is in [other], another
-  /// excerpt of the same join. From the start when that is at its very end.
+  /// excerpt of the same join. The start when that is past its end.
   double sameSpotIn(JoinExcerpt other, double at) {
     final to = at < incomingStart
         ? min(other.outgoingEnd, other.outgoingEnd - outgoingEnd + at)
         : other.incomingStart + at - incomingStart;
-    return to > other.length - 0.25 ? 0 : max(0, to);
+    return to >= other.length - _endSeconds ? 0 : max(0, to);
   }
 }
 
@@ -139,31 +149,35 @@ JoinExcerpt joinExcerpt(Project project, ExportSettings settings, int join, {boo
   final warmUp = max(s.masjidReverb || s.normalize ? _warmUpSeconds : edgeFadeSeconds, dry ? 0.0 : blend(a));
   final runOn = max(s.normalize ? _levellingLookAhead : 0.5, dry ? 0.0 : blend(b));
 
-  /// How much of [p] to render to have [wanted] seconds of it: never so little
-  /// that its fades or crossfades would be made shorter to fit.
-  double keep(Segment p, double wanted) {
-    var k = max(wanted, dry ? 0.0 : 2 * blend(p) + 0.1);
-    if (fps != null) k = (k * fps).ceil() / fps;
-    return k > p.length - 1e-6 ? p.length : k;
+  /// How much of [p] can be left out and still leave [wanted] seconds of it.
+  /// Never so much that its fades or crossfades would be made shorter to fit,
+  /// and in tenths of a second: whole milliseconds, samples and frames, so
+  /// everything is rounded just as in the export.
+  double spare(Segment p, double wanted) {
+    final least = max(wanted, dry ? 0.0 : 2 * blend(p) + 0.1);
+    return max(0, ((p.length - least) * 10).floor() / 10);
   }
 
   // Back from the join, then on from it, until there is enough.
   final parts = <Segment>[];
+  final from = <double>[]; // Where the export reads each from.
   var first = join;
   for (var i = join, wanted = before + warmUp; i >= 0 && wanted > 0; i--) {
     final p = segs[i];
-    final kept = keep(p, wanted);
+    final skip = spare(p, wanted);
     first = i;
-    parts.insert(0, kept == p.length ? p.copy() : Segment(id: p.id, start: p.end - kept, end: p.end, label: p.label));
-    if (kept < p.length) break;
+    from.insert(0, max(0, p.start - seekPreRollSeconds));
+    parts.insert(0, p.copy()..start += skip);
+    if (skip > 0) break;
     wanted -= p.length + spacing;
   }
   final outgoing = parts.length - 1;
   for (var i = join + 1, wanted = after + runOn; i < n && wanted > 0; i++) {
     final p = segs[i];
-    final kept = keep(p, wanted);
-    parts.add(kept == p.length ? p.copy() : Segment(id: p.id, start: p.start, end: p.start + kept, label: p.label));
-    if (kept < p.length) break;
+    final skip = spare(p, wanted);
+    from.add(max(0, p.start - seekPreRollSeconds));
+    parts.add(p.copy()..end -= skip);
+    if (skip > 0) break;
     wanted -= p.length + spacing;
   }
 
@@ -187,6 +201,7 @@ JoinExcerpt joinExcerpt(Project project, ExportSettings settings, int join, {boo
     input: project.audioPath,
     dry: dry,
     parts: parts,
+    exportReadsFrom: playsInSourceOrder(segs) ? null : from,
     settings: s,
     fps: fps,
     window: AudioWindow(start: start, length: length, fadeIn: fadeIn, fadeOut: fadeOut),
@@ -196,13 +211,23 @@ JoinExcerpt joinExcerpt(Project project, ExportSettings settings, int join, {boo
 }
 
 /// ffmpeg arguments that render [excerpt] into [output].
-List<String> buildJoinExcerptArgs(JoinExcerpt excerpt, {required String output, ReverbRig? reverb}) => buildAudioArgs(
+///
+/// With [seek], for recordings where that is exact ([readsExactlyFromSeek]),
+/// only the few seconds needed are read. Otherwise the recording is read just
+/// as the export reads it, however long that takes: elsewhere a seek can land
+/// off the mark or find nothing.
+List<String> buildJoinExcerptArgs(JoinExcerpt excerpt, {required String output, required bool seek, ReverbRig? reverb}) =>
+    buildAudioArgs(
       input: excerpt.input,
       segments: excerpt.parts,
       settings: excerpt.settings,
       output: output,
       reverb: reverb,
-      seekEachPart: true,
+      seekEachPart: false,
+      // Whole seconds are whole samples at any rate, so nothing moves.
+      readFrom: seek
+          ? [for (final p in excerpt.parts) max(0, (p.start - seekPreRollSeconds).floorToDouble())]
+          : excerpt.exportReadsFrom,
       fps: excerpt.fps,
       window: excerpt.window,
     );

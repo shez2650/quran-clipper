@@ -21,6 +21,7 @@ import '../services/exporter.dart';
 import '../services/storage.dart';
 import 'join_preview.dart';
 import 'mark_screen.dart';
+import 'preview_player.dart';
 import 'preview_turn.dart';
 import 'reverb_preview.dart';
 import 'stall_hint.dart';
@@ -34,7 +35,7 @@ class ExportScreen extends StatefulWidget {
   @visibleForTesting
   final JoinRenderer? joinRender;
   @visibleForTesting
-  final JoinPlayer Function()? joinPlayer;
+  final PreviewPlayer Function()? joinPlayer;
 
   @override
   State<ExportScreen> createState() => _ExportScreenState();
