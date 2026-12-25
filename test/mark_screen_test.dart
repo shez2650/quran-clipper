@@ -249,11 +249,17 @@ void main() {
       double textScale = 1,
       TextDirection direction = TextDirection.ltr,
       bool video = true,
+      bool loading = false,
+      double sideInsets = 0,
+      Future<void> Function(Project)? save,
     }) async {
       player = _Player();
       File(pr.audioPath).writeAsStringSync('');
       t.view.physicalSize = size;
       t.view.devicePixelRatio = 1;
+      final insets = FakeViewPadding(left: sideInsets, right: sideInsets);
+      t.view.padding = insets;
+      t.view.viewPadding = insets;
       t.platformDispatcher.textScaleFactorTestValue = textScale;
       addTearDown(t.view.reset);
       addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
@@ -263,8 +269,9 @@ void main() {
           project: pr,
           player: player,
           video: video ? const ColoredBox(key: Key('video'), color: Colors.black) : null,
-          waveform: wave,
-          save: (_) async {},
+          // Files are never read in a test's own time, so this keeps loading.
+          waveform: loading ? null : wave,
+          save: save ?? (_) async {},
         ),
       ));
       await t.pump();
@@ -290,17 +297,24 @@ void main() {
             find.descendant(of: find.byType(ReorderableListView), matching: find.byType(Scrollable)).first)
         .position;
 
-    /// The names of the parts at least partly in view, from the top.
-    List<String> partsInView(WidgetTester t) {
-      final view = t.getRect(find.byType(ReorderableListView));
-      final cards = [
-        for (final e in find.byType(Card).evaluate()) (e, t.getRect(find.byElementPredicate((x) => x == e))),
-      ]..sort((a, b) => a.$2.top.compareTo(b.$2.top));
-      return [
-        for (final (e, rect) in cards)
-          if (rect.overlaps(view))
-            t.widget<Text>(find.descendant(of: find.byWidget(e.widget), matching: find.textContaining('Part ')).first).data!,
-      ];
+    /// The part at the top of the list, how much of its card is above the top
+    /// edge, and how tall the card is.
+    ({String id, double above, double height}) topPart(WidgetTester t, Project pr) {
+      final top = t.getRect(find.byType(ReorderableListView)).top;
+      for (final s in pr.segments) {
+        final card = find.byKey(ValueKey(s.id));
+        if (card.evaluate().isEmpty) continue;
+        final rect = t.getRect(card);
+        if (rect.bottom > top + 0.01) return (id: s.id, above: (top - rect.top) / rect.height, height: rect.height);
+      }
+      throw StateError('No part in view');
+    }
+
+    /// Checks the place in the list is [before], whatever the cards' height.
+    void expectPlace(WidgetTester t, Project pr, ({String id, double above, double height}) before) {
+      final now = topPart(t, pr);
+      expect(now.id, before.id);
+      expect(now.above, closeTo(before.above, 0.02));
     }
 
     List<Segment> many(int n) => [for (var i = 0; i < n; i++) Segment(id: '$i', start: i * 8.0, end: i * 8.0 + 5)];
@@ -384,7 +398,7 @@ void main() {
         await open(t, pr, size: portrait, textScale: scale);
         list(t).jumpTo(700);
         await t.pump();
-        final selected = find.text(partsInView(t).last);
+        final selected = find.text('Part ${int.parse(topPart(t, pr).id) + 1}');
         await t.ensureVisible(selected);
         await t.pump();
         await t.tap(selected);
@@ -398,8 +412,8 @@ void main() {
         // Reported by the player, so the playhead is known to have moved on.
         player.at(started);
         player.at(started + 4);
-        final (top, offset) = (partsInView(t).first, list(t).pixels);
-        expect(offset, greaterThan(400));
+        expect(list(t).pixels, greaterThan(400));
+        final place = topPart(t, pr);
         final zoom = t.state<WaveformViewState>(find.byType(WaveformView))..zoom(0.5);
         final (viewStart, viewSeconds) = (zoom.viewStart, zoom.viewSeconds);
         final (seeks, plays, pauses) = (player.seeks.length, player.plays, player.pauses);
@@ -414,9 +428,141 @@ void main() {
           expect((player.seeks.length, player.plays, player.pauses), (seeks, plays, pauses));
           final view = t.state<WaveformViewState>(find.byType(WaveformView));
           expect((view.viewStart, view.viewSeconds), (viewStart, viewSeconds));
-          expect(partsInView(t).first, top);
-          expect(list(t).pixels, closeTo(offset, 1));
+          expectPlace(t, pr, place);
         }
+      });
+    }
+
+    for (final (name, scale, sizes) in [
+      // Start and End are next to each other in the wider cards.
+      ('widening', 1.0, [const Size(620, 1000), const Size(860, 1000), const Size(620, 1000)]),
+      ('narrowing', 1.0, [const Size(860, 1000), const Size(620, 1000), const Size(860, 1000)]),
+      // The buttons take more lines in the narrower pane.
+      ('rotating into narrower panes', 1.5, [const Size(480, 800), const Size(640, 360), const Size(480, 800)]),
+      ('rotating a small tablet', 2.0, [const Size(600, 960), const Size(960, 600), const Size(600, 960)]),
+    ]) {
+      testWidgets('$name keeps the place in the list though the cards change height', (t) async {
+        final pr = project(many(14));
+        await open(t, pr, size: sizes.first, textScale: scale, video: false);
+        for (final part in ['4', '9']) {
+          await t.scrollUntilVisible(find.byKey(ValueKey(part)), 100,
+              scrollable: find
+                  .descendant(of: find.byType(ReorderableListView), matching: find.byType(Scrollable))
+                  .first);
+          await t.pump();
+          final place = topPart(t, pr);
+          expect(place.id, isNot('0'));
+          for (final size in sizes.skip(1)) {
+            final height = topPart(t, pr).height;
+            await rotate(t, size);
+            expect(topPart(t, pr).height, isNot(closeTo(height, 10)), reason: 'the cards change height');
+            expectPlace(t, pr, place);
+          }
+        }
+      });
+    }
+
+    testWidgets('the end of the list is still the place after a taller screen cannot scroll that far', (t) async {
+      final pr = project(many(5));
+      await open(t, pr, video: false);
+      list(t).jumpTo(list(t).maxScrollExtent);
+      await t.pump();
+      list(t).jumpTo(list(t).maxScrollExtent);
+      await t.pump();
+      final place = topPart(t, pr);
+      await rotate(t, const Size(390, 1200));
+      expect(topPart(t, pr).id, isNot(place.id));
+      await rotate(t, landscape);
+      expectPlace(t, pr, place);
+    });
+
+    testWidgets('side insets never leave too little room for the controls', (t) async {
+      final pr = project(many(2));
+      await open(t, pr, size: const Size(568, 320), sideInsets: 24);
+      await t.tap(find.text('Mark start'));
+      await settle(t);
+      expect(t.takeException(), isNull);
+      for (final control in ['Back 5s', 'Back 1s', 'Play (Space)', 'Forward 1s', 'Forward 5s', 'More', 'Preview all']) {
+        expect(find.byTooltip(control).hitTestable(), findsOneWidget, reason: control);
+      }
+      expect(t.getTopLeft(find.byTooltip('Back 5s')).dy, t.getTopLeft(find.byTooltip('Forward 5s')).dy);
+      expect(find.text('Part 1').hitTestable(), findsOneWidget);
+      // Every width around where the layout changes, and well below it.
+      for (var width = 280.0; width <= 960; width += 10) {
+        for (final height in [320.0, 560.0, 700.0]) {
+          t.view.physicalSize = Size(width, height);
+          await t.pump();
+          expect(t.takeException(), isNull, reason: '$width × $height');
+          await t.ensureVisible(find.byTooltip('Forward 5s'));
+          await t.pump();
+          expect(find.byTooltip('Forward 5s').hitTestable(), findsOneWidget, reason: '$width × $height');
+        }
+      }
+    });
+
+    for (final size in [const Size(568, 320), const Size(640, 360), landscape, portrait, const Size(320, 568)]) {
+      for (final scale in [1.0, 2.0]) {
+        testWidgets('the waveform loads beside a video with text at $scale× on ${size.width} × ${size.height}', (t) async {
+          final semantics = t.ensureSemantics();
+          await open(t, project(many(2)), size: size, textScale: scale, loading: true);
+          await t.tap(find.text('Mark start'));
+          await settle(t);
+          expect(t.takeException(), isNull);
+          expect(find.byKey(const Key('video')), findsOneWidget);
+          await t.ensureVisible(find.byType(CircularProgressIndicator));
+          await t.pump();
+          expect(find.byType(CircularProgressIndicator).hitTestable(), findsOneWidget);
+          expect(find.bySemanticsLabel('Drawing waveform…'), findsOneWidget);
+          semantics.dispose();
+        });
+      }
+    }
+
+    for (final (size, scale) in [
+      (const Size(320, 568), 1.0),
+      (const Size(360, 640), 2.0),
+      (const Size(568, 320), 1.0),
+      (const Size(568, 320), 2.0),
+      (landscape, 2.0),
+    ]) {
+      testWidgets('a failed save shows above a scrolled editor with text at $scale× on ${size.width} × ${size.height}',
+          (t) async {
+        final saves = _Saves();
+        final pr = project(many(3));
+        await open(t, pr, size: size, textScale: scale, save: saves.call);
+        await t.tap(find.text('Mark start'));
+        await settle(t);
+        final nudge = find.byTooltip('Part 1 end, +1 s');
+        await t.ensureVisible(nudge);
+        await t.pump();
+        await t.tap(nudge);
+        await t.pump();
+        // Down to the waveform, away from the video, as far as it goes.
+        final editor = Scrollable.of(t.element(find.byType(WaveformView))).position;
+        editor.jumpTo(editor.maxScrollExtent);
+        await t.pump(const Duration(milliseconds: 700));
+        saves.asked.single.done.completeError(const FileSystemException('Cannot write', '/x'));
+        await settle(t);
+        expect(t.takeException(), isNull);
+        expect(find.text('Your latest edits are not saved').hitTestable(), findsOneWidget);
+        expect(find.text('Retry').hitTestable(), findsOneWidget);
+        expect(find.byType(ReorderableListView).hitTestable(), findsOneWidget);
+        editor.jumpTo(editor.maxScrollExtent);
+        await t.pump();
+        expect(find.text('Retry').hitTestable(), findsOneWidget);
+
+        // Retry saves the latest edits, including any made since.
+        await t.ensureVisible(nudge);
+        await t.pump();
+        await t.tap(nudge);
+        await t.pump();
+        await t.tap(find.text('Retry'));
+        saves.asked.last.done.complete();
+        await settle(t);
+        expect(find.text('Retry'), findsNothing);
+        expect(saves.reopen().segments.first.end, 7);
+        await t.pump(const Duration(seconds: 1));
+        expect(saves.asked, hasLength(2));
       });
     }
 

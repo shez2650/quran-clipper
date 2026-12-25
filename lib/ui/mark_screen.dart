@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -85,6 +86,15 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   /// A problem the player reported while playing (it may carry on).
   String? _playerNotice;
 
+  final _partsScroll = ScrollController();
+
+  /// The user's place in the parts list: the part at its top, and how much of
+  /// that part's card (0 to 1) is above the top edge.
+  ({String id, double above})? _place;
+
+  /// The scroll offset [_place] was last put back at.
+  double? _placedAt;
+
   final position = ValueNotifier<double>(0);
   bool _playing = false;
   double _rate = 1;
@@ -143,6 +153,15 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     } else {
       _initWaveform();
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // The screen was turned or resized, or the text size changed. The cards may
+    // be about to change height, but are still laid out as they were.
+    _notePlace();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _returnToPlace());
   }
 
   Future<void> _initPlayer() async {
@@ -242,6 +261,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     _ticker.dispose();
     _playerInstance?.dispose();
     _focus.dispose();
+    _partsScroll.dispose();
     position.dispose();
     super.dispose();
   }
@@ -301,6 +321,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   }
 
   void _changed() {
+    _place = null;
     if (mounted) setState(() {});
     _saver.changed();
   }
@@ -576,6 +597,59 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     builder: (c) => const _HelpSheet(),
   );
 
+  // ---- place in the parts list ----
+
+  /// The cards built now, from the top, and the scroll offset each starts at.
+  List<({String id, double start, double height})> _cards() {
+    final cards = <({String id, double start, double height})>[];
+    void visit(Element e) {
+      final widget = e.widget;
+      if (widget is! _PartTile) return e.visitChildren(visit);
+      final box = e.renderObject;
+      if (box is! RenderBox || !box.hasSize) return;
+      final start = RenderAbstractViewport.of(box).getOffsetToReveal(box, 0).offset;
+      cards.add((id: widget.segment.id, start: start, height: box.size.height));
+    }
+
+    (_partsKey.currentContext as Element?)?.visitChildren(visit);
+    return cards;
+  }
+
+  void _notePlace() {
+    if (!_partsScroll.hasClients) {
+      _place = null;
+      return;
+    }
+    final at = _partsScroll.position.pixels;
+    // Not scrolled since it was put back, perhaps only as near as the end of
+    // the list allowed: the place is still the one before that.
+    if (_place != null && at == _placedAt) return;
+    final top = _cards().where((c) => c.start + c.height > at).firstOrNull;
+    _place = top == null ? null : (id: top.id, above: (at - top.start) / top.height);
+  }
+
+  void _returnToPlace([int tries = 3]) {
+    final place = _place;
+    if (!mounted || place == null || !_partsScroll.hasClients) return;
+    final index = project.segments.indexWhere((s) => s.id == place.id);
+    if (index < 0) return;
+    final list = _partsScroll.position;
+    final card = _cards().where((c) => c.id == place.id).firstOrNull;
+    final to = card != null
+        ? card.start + place.above * card.height
+        // So many cards changed height that this one is too far off to be
+        // built. Go about there first.
+        : (list.maxScrollExtent + list.viewportDimension) * index / project.segments.length;
+    final at = to.clamp(list.minScrollExtent, list.maxScrollExtent).toDouble();
+    if ((at - list.pixels).abs() > 0.5) list.jumpTo(at);
+    _placedAt = list.pixels;
+    if (card == null && tries > 0) {
+      WidgetsBinding.instance
+        ..addPostFrameCallback((_) => _returnToPlace(tries - 1))
+        ..scheduleFrame();
+    }
+  }
+
   // ---- UI ----
 
   /// Keys that may auto-repeat while held.
@@ -641,15 +715,11 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
     final width = screen.width - insets.horizontal;
     // A phone on its side, or a very low window.
     final short = screen.height < 500;
-    final sideBySide = screen.width >= 900 || (screen.width >= 560 && screen.height < 600);
-    final toolbarHeight = short ? kMinInteractiveDimension : kToolbarHeight;
-    final bodyHeight = screen.height - insets.vertical - toolbarHeight;
+    final saveError = _saver.unsaved ? _saver.error : null;
     // With large text on a narrow phone, "Export" would run into the buttons
     // beside it.
     final exportWord = width >= 244 + 64 * _textScale(context);
     final onExport = project.segments.isEmpty ? null : _export;
-    final editor = KeyedSubtree(key: _editorKey, child: _editor(t, sideBySide: sideBySide, short: short));
-    final parts = KeyedSubtree(key: _partsKey, child: _partsPanel(t, short: short));
     return PopScope<Object?>(
       canPop: !_saver.unsaved && !_saver.saving,
       onPopInvokedWithResult: (didPop, _) {
@@ -662,7 +732,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
           // Text is only typed in dialogs, which avoid the keyboard themselves.
           resizeToAvoidBottomInset: false,
           appBar: AppBar(
-            toolbarHeight: toolbarHeight,
+            toolbarHeight: short ? kMinInteractiveDimension : kToolbarHeight,
             title: GestureDetector(
               onTap: _renameProject,
               child: Text(_leaving ? 'Saving…' : project.title, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -690,29 +760,66 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
             ],
           ),
           body: SafeArea(
-            child: sideBySide
-                ? Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Expanded(child: editor),
-                      VerticalDivider(width: 1, color: t.colorScheme.outlineVariant),
-                      SizedBox(width: min(width / 2, (width * 0.45).clamp(320.0, 400.0)), child: parts),
-                    ],
-                  )
-                : Column(
-                    children: [
-                      ConstrainedBox(
-                        // Large text or a video must not push the parts away.
-                        constraints: BoxConstraints(maxHeight: max(0, bodyHeight - min(200, bodyHeight * 0.4))),
-                        child: editor,
-                      ),
-                      Divider(height: 1, color: t.colorScheme.outlineVariant),
-                      Expanded(child: parts),
-                    ],
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Above everything that scrolls, so it's seen as it appears.
+                if (saveError != null)
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(12, short ? 4 : 8, 12, 0),
+                    child: _saveProblem(t, saveError, short: short),
                   ),
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (context, c) => _panes(t, c.biggest, short: short, saveFailed: saveError != null),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
+    );
+  }
+
+  /// The least room for the five playback buttons in a row, and for the four
+  /// that move a part's edge, each with the padding around them.
+  static const _minEditorWidth = 265.0, _minPartsWidth = 240.0;
+
+  /// The editor and the parts, next to each other or one above the other,
+  /// in [room]: what the notch, the app bar and so on leave.
+  Widget _panes(ThemeData t, Size room, {required bool short, required bool saveFailed}) {
+    final sideBySide = room.width >= 900 ||
+        (room.width > _minEditorWidth + _minPartsWidth && MediaQuery.sizeOf(context).height < 600);
+    final editor = KeyedSubtree(
+      key: _editorKey,
+      child: _editor(t, sideBySide: sideBySide, short: short, saveFailed: saveFailed),
+    );
+    final parts = KeyedSubtree(key: _partsKey, child: _partsPanel(t, short: short));
+    if (sideBySide) {
+      const divider = 1.0;
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(child: editor),
+          VerticalDivider(width: divider, color: t.colorScheme.outlineVariant),
+          SizedBox(
+            width: min(room.width - divider - _minEditorWidth, (room.width * 0.45).clamp(320.0, 400.0)),
+            child: parts,
+          ),
+        ],
+      );
+    }
+    return Column(
+      children: [
+        ConstrainedBox(
+          // Large text or a video must not push the parts away.
+          constraints: BoxConstraints(maxHeight: room.height - min(200, room.height * 0.35)),
+          child: editor,
+        ),
+        Divider(height: 1, color: t.colorScheme.outlineVariant),
+        Expanded(child: parts),
+      ],
     );
   }
 
@@ -720,15 +827,14 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   static double _textScale(BuildContext context) => MediaQuery.textScalerOf(context).scale(14) / 14;
 
   /// Shown until the latest edits are saved, once saving them has failed.
-  Widget _saveProblem(ThemeData t, Object error) {
+  Widget _saveProblem(ThemeData t, Object error, {required bool short}) {
     final on = t.colorScheme.onErrorContainer;
     final reason = error is FileSystemException ? error.osError?.message ?? error.message : '$error';
     return Semantics(
       container: true,
       liveRegion: true,
       child: Container(
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+        padding: const EdgeInsetsDirectional.fromSTEB(12, 4, 4, 4),
         decoration: BoxDecoration(color: t.colorScheme.errorContainer, borderRadius: BorderRadius.circular(12)),
         child: Row(
           children: [
@@ -736,10 +842,15 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('Your latest edits are not saved', style: t.textTheme.titleSmall?.copyWith(color: on)),
+                  Text(
+                    'Your latest edits are not saved',
+                    maxLines: short ? 1 : 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: t.textTheme.titleSmall?.copyWith(color: on),
+                  ),
                   Text(
                     'Check there is free space, then retry. ($reason)',
-                    maxLines: MediaQuery.sizeOf(context).height < 600 ? 1 : 2,
+                    maxLines: MediaQuery.sizeOf(context).height < 600 || _textScale(context) > 1.3 ? 1 : 2,
                     overflow: TextOverflow.ellipsis,
                     style: t.textTheme.bodySmall?.copyWith(color: on),
                   ),
@@ -759,10 +870,9 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   /// The video and waveform, above the playback and marking buttons.
   ///
   /// The buttons always stay in view: the waveform gives up its room first,
-  /// and past its smallest height it scrolls (with the video and messages).
-  Widget _editor(ThemeData t, {required bool sideBySide, required bool short}) {
+  /// and past its smallest height it scrolls (with the video).
+  Widget _editor(ThemeData t, {required bool sideBySide, required bool short, required bool saveFailed}) {
     final hasVideo = _video != null || widget.video != null;
-    final saveError = _saver.unsaved ? _saver.error : null;
     final playerProblem = _playerError ?? _playerNotice;
     return Padding(
       padding: short ? const EdgeInsets.fromLTRB(12, 4, 12, 8) : const EdgeInsets.fromLTRB(12, 8, 12, 12),
@@ -775,7 +885,6 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                 shrinkWrap: true,
                 primary: false,
                 slivers: [
-                  if (saveError != null) SliverToBoxAdapter(child: _saveProblem(t, saveError)),
                   if (playerProblem != null)
                     SliverToBoxAdapter(
                       child: Container(
@@ -791,7 +900,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                       child: _media(
                         Size(s.crossAxisExtent, s.viewportMainAxisExtent - s.precedingScrollExtent),
                         video: hasVideo && _showVideo,
-                        saveFailed: saveError != null,
+                        saveFailed: saveFailed,
                         sideBySide: sideBySide,
                         short: short,
                       ),
@@ -802,20 +911,25 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
             ),
             const SizedBox(height: 8),
             ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: max(c.maxHeight * 0.65, c.maxHeight - _minWaveHeight - 8)),
-              child: SingleChildScrollView(
-                primary: false,
-                // Where not even these fit, the buttons are what shows.
-                reverse: short,
-                child: Column(
-                  children: [
-                    // Below, it would push the buttons up as it appears.
-                    if (short) _pendingMark(t, const EdgeInsets.only(bottom: 4)),
-                    _transport(t, hasVideo),
-                    SizedBox(height: short ? 6 : 10),
-                    _markButtons(t, height: short ? kMinInteractiveDimension : 54),
-                    if (!short) _pendingMark(t, const EdgeInsets.only(top: 8)),
-                  ],
+              constraints: BoxConstraints(maxHeight: max(c.maxHeight * 0.7, c.maxHeight - _minWaveHeight - 8)),
+              // The app bar colours itself when something scrolls under it.
+              // These never do.
+              child: NotificationListener<Notification>(
+                onNotification: (n) => n is ScrollNotification || n is ScrollMetricsNotification,
+                child: SingleChildScrollView(
+                  primary: false,
+                  // Where not even these fit, the buttons are what shows.
+                  reverse: short,
+                  child: Column(
+                    children: [
+                      // Below, it would push the buttons up as it appears.
+                      if (short) _pendingMark(t, const EdgeInsets.only(bottom: 4)),
+                      _transport(t, hasVideo),
+                      SizedBox(height: short ? 6 : 10),
+                      _markButtons(t, height: short ? kMinInteractiveDimension : 54),
+                      if (!short) _pendingMark(t, const EdgeInsets.only(top: 8)),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -886,7 +1000,12 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   Widget _wave() => _waveform == null && _waveError == null
       ? _WaveLoading(theme: Theme.of(context))
       : _waveError != null
-      ? Center(child: Text('Waveform unavailable: $_waveError', textAlign: TextAlign.center))
+      ? Center(
+          child: SingleChildScrollView(
+            primary: false,
+            child: Text('Waveform unavailable: $_waveError', textAlign: TextAlign.center),
+          ),
+        )
       : WaveformView(
           key: _waveKey,
           waveform: _waveform,
@@ -916,8 +1035,9 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
         // Earlier is on the left, as on the waveform.
         final controls = Directionality(
           textDirection: TextDirection.ltr,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
+          // On two lines in the narrowest of windows.
+          child: Wrap(
+            alignment: WrapAlignment.center,
             children: [
               IconButton(tooltip: 'Back 5s', icon: const Icon(Icons.replay_5), onPressed: () => _skip(-5)),
               IconButton(tooltip: 'Back 1s', icon: const Icon(Icons.keyboard_arrow_left), onPressed: () => _skip(-1)),
@@ -935,13 +1055,8 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
         final menu = _moreMenu(hasVideo);
         const buttons = kMinInteractiveDimension * 6;
         // Measured at its longest, so nothing moves while playing.
-        final widest = TextPainter(
-          text: TextSpan(text: '${formatTime(_duration)} / $total', style: style),
-          textDirection: TextDirection.ltr,
-          textScaler: MediaQuery.textScalerOf(context),
-        )..layout();
-        final oneRow = c.maxWidth >= widest.width + 16 + buttons;
-        widest.dispose();
+        final widest = _textSize(context, '${formatTime(_duration)} / $total', style: style).width;
+        final oneRow = c.maxWidth >= widest + 16 + buttons;
         if (oneRow) return Row(children: [time, Expanded(child: Center(child: controls)), menu]);
         // The menu moves up too where all six buttons don't fit in a row.
         final menuBelow = c.maxWidth >= buttons;
@@ -1115,6 +1230,7 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
                 )
               : ReorderableListView.builder(
                   padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
+                  scrollController: _partsScroll,
                   buildDefaultDragHandles: false,
                   itemCount: parts.length,
                   onReorderItem: (from, to) {
@@ -1405,9 +1521,25 @@ class _EdgeEditor extends StatelessWidget {
   }
 }
 
+/// The room [text] takes as the user has it set, on lines up to [maxWidth].
+Size _textSize(BuildContext context, String text, {TextStyle? style, double maxWidth = double.infinity}) {
+  var shown = DefaultTextStyle.of(context).style.merge(style);
+  if (MediaQuery.boldTextOf(context)) shown = shown.copyWith(fontWeight: FontWeight.bold);
+  final painter = TextPainter(
+    text: TextSpan(text: text, style: shown),
+    textDirection: TextDirection.ltr,
+    textScaler: MediaQuery.textScalerOf(context),
+  )..layout(maxWidth: maxWidth);
+  final size = painter.size;
+  painter.dispose();
+  return size;
+}
+
 class _WaveLoading extends StatelessWidget {
   const _WaveLoading({required this.theme});
   final ThemeData theme;
+
+  static const _text = 'Drawing waveform…';
 
   @override
   Widget build(BuildContext context) => Container(
@@ -1415,15 +1547,23 @@ class _WaveLoading extends StatelessWidget {
       color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
       borderRadius: BorderRadius.circular(12),
     ),
+    padding: const EdgeInsets.symmetric(horizontal: 8),
     alignment: Alignment.center,
-    child: const Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5)),
-        SizedBox(height: 10),
-        Text('Drawing waveform…'),
-      ],
-    ),
+    child: LayoutBuilder(builder: (context, c) {
+      const size = 24.0, gap = 10.0;
+      Widget spinner({String? label}) => SizedBox(
+            width: size,
+            height: size,
+            child: CircularProgressIndicator(strokeWidth: 2.5, semanticsLabel: label),
+          );
+      // Beside a video, large text may leave room for the spinner only.
+      final words = _textSize(context, _text, maxWidth: c.maxWidth).height;
+      if (size + gap + words > c.maxHeight) return spinner(label: _text);
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [spinner(), const SizedBox(height: gap), const Text(_text, textAlign: TextAlign.center)],
+      );
+    }),
   );
 }
 
