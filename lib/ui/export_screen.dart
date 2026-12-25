@@ -350,8 +350,8 @@ class _ExportScreenState extends State<ExportScreen> {
                 _section(t, 'Extras'),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Even out the volume'),
-                  subtitle: const Text('Loudness normalisation, useful when parts were recorded at different levels'),
+                  title: const Text('Normalise final audio'),
+                  subtitle: const Text('Adjusts overall loudness. Quiet parts may still sound quieter.'),
                   value: s.normalize,
                   onChanged: _running ? null : (v) => setState(() => s.normalize = v),
                 ),
