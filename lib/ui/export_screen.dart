@@ -4,20 +4,19 @@ import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
-import 'package:share_plus/share_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../core/description.dart';
+import '../core/export_receipt.dart';
 import '../core/models.dart';
 import '../core/render.dart';
 import '../core/time_format.dart';
 import '../platform/ffmpeg_runner.dart';
-import '../platform/file_save.dart';
 import '../platform/stay_awake.dart';
+import '../services/export_history.dart';
 import '../services/exporter.dart';
 import '../services/storage.dart';
+import 'export_results.dart';
 import 'mark_screen.dart';
 import 'reverb_preview.dart';
 import 'stall_hint.dart';
@@ -45,7 +44,7 @@ class _ExportScreenState extends State<ExportScreen> {
   bool _cancelled = false;
 
   /// Finished audio from an export whose video then failed or was cancelled.
-  String? _partialAudio;
+  ExportReceipt? _partialAudio;
 
   /// The settings of the last export, for its upload description.
   ExportSettings? _lastSettings;
@@ -130,7 +129,7 @@ class _ExportScreenState extends State<ExportScreen> {
       // The audio was saved; only the video is missing.
       if (mounted) {
         setState(() {
-          _partialAudio = e.audioPath;
+          _partialAudio = e.audio;
           if (e.cancelled) {
             _cancelled = true;
           } else {
@@ -268,6 +267,8 @@ class _ExportScreenState extends State<ExportScreen> {
                 const SizedBox(height: 12),
                 _statusCard(t),
               ],
+              // Keyed, so it stays as it is when the status card comes and goes.
+              PreviousExportsCard(key: const ValueKey('previous exports'), project: project),
               if (_reverbOnly) ...[
                 _section(t, 'Reverb'),
                 Text(
@@ -573,7 +574,7 @@ class _ExportScreenState extends State<ExportScreen> {
             children: [
               SelectableText(partial == null ? 'Export failed:\n$_error' : _error!,
                   style: TextStyle(color: t.colorScheme.onErrorContainer)),
-              if (partial != null) ...[const SizedBox(height: 8), _FileRow(path: partial)],
+              if (partial != null) ...[const SizedBox(height: 8), ExportFileList(files: [PastExport(partial)])],
             ],
           ),
         ),
@@ -598,7 +599,7 @@ class _ExportScreenState extends State<ExportScreen> {
                   ),
                 ],
               ),
-              if (partial != null) ...[const SizedBox(height: 8), _FileRow(path: partial)],
+              if (partial != null) ...[const SizedBox(height: 8), ExportFileList(files: [PastExport(partial)])],
             ],
           ),
         ),
@@ -632,9 +633,8 @@ class _ExportScreenState extends State<ExportScreen> {
               Text(r.notice!, style: t.textTheme.bodyMedium),
             ],
             const SizedBox(height: 8),
-            _FileRow(path: r.audioPath),
+            ExportFileList(files: [for (final f in r.files) PastExport(f)]),
             if (r.videoPath != null) ...[
-              if (r.videoPath != r.audioPath) _FileRow(path: r.videoPath!),
               const SizedBox(height: 8),
               if (!_keepOriginal || project.videoPath == project.audioPath)
                 FilledButton.icon(
@@ -645,91 +645,6 @@ class _ExportScreenState extends State<ExportScreen> {
             ],
           ],
         ),
-      ),
-    );
-  }
-}
-
-/// One exported file with open / share / save actions.
-class _FileRow extends StatefulWidget {
-  const _FileRow({required this.path});
-  final String path;
-
-  @override
-  State<_FileRow> createState() => _FileRowState();
-}
-
-class _FileRowState extends State<_FileRow> {
-  bool _saving = false;
-  String get path => widget.path;
-
-  Future<void> _reveal() async {
-    if (Platform.isMacOS) {
-      await Process.run('open', ['-R', path]);
-    } else if (Platform.isWindows) {
-      // explorer splits "/select," arguments at commas unless the path is
-      // quoted, which only happens when it contains a space; otherwise open
-      // the folder instead of selecting the file.
-      if (path.contains(',') && !path.contains(RegExp(r'\s'))) {
-        await launchUrl(Uri.file(p.dirname(path)));
-      } else {
-        await Process.run('explorer', ['/select,', path]);
-      }
-    }
-  }
-
-  /// Streams the file to where the user chooses, without reading it into
-  /// memory (exports can be hundreds of megabytes).
-  Future<void> _saveAs() async {
-    if (_saving) return;
-    setState(() => _saving = true);
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      final saved = await NativeFileSave().save(path);
-      if (saved) messenger.showSnackBar(const SnackBar(content: Text('Saved')));
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('Could not save: ${e is PlatformException ? e.message ?? e.code : e}')));
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final t = Theme.of(context);
-    final name = p.basename(path);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          Icon(name.endsWith('.mp4') ? Icons.movie_outlined : Icons.audio_file_outlined, size: 20),
-          const SizedBox(width: 8),
-          Expanded(child: Text(name, style: t.textTheme.bodyMedium, overflow: TextOverflow.ellipsis)),
-          if (isDesktop) ...[
-            IconButton(
-              tooltip: 'Open',
-              icon: const Icon(Icons.play_arrow),
-              onPressed: () => launchUrl(Uri.file(path)),
-            ),
-            IconButton(
-              tooltip: Platform.isMacOS ? 'Show in Finder' : 'Show in folder',
-              icon: const Icon(Icons.folder_open),
-              onPressed: _reveal,
-            ),
-          ] else ...[
-            _saving
-                ? const Padding(
-                    padding: EdgeInsets.all(12),
-                    child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
-                  )
-                : IconButton(tooltip: 'Save to…', icon: const Icon(Icons.save_alt), onPressed: _saveAs),
-          ],
-          IconButton(
-            tooltip: 'Share',
-            icon: const Icon(Icons.share),
-            onPressed: () => SharePlus.instance.share(ShareParams(files: [XFile(path)])),
-          ),
-        ],
       ),
     );
   }

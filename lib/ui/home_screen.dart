@@ -10,6 +10,7 @@ import '../platform/share_inbox.dart';
 import '../services/downloader.dart';
 import '../services/storage.dart';
 import 'choose_screen.dart';
+import 'export_results.dart';
 import 'import_screen.dart';
 import 'settings_screen.dart';
 
@@ -129,6 +130,14 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  /// Runs [action] on project [id], if it's still there. A project's menu
+  /// can stay open while the list behind it changes.
+  void _on(String id, void Function(Project) action) {
+    for (final p in ProjectStore.instance.projects) {
+      if (p.id == id) return action(p);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -168,9 +177,16 @@ class _HomeScreenState extends State<HomeScreen> {
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 120),
       itemCount: projects.length,
       separatorBuilder: (_, _) => const SizedBox(height: 10),
+      // Rows follow their project when the order changes.
+      findItemIndexCallback: (key) {
+        final i = projects.indexWhere((p) => ValueKey(p.id) == key);
+        return i < 0 ? null : i;
+      },
       itemBuilder: (context, i) {
         final p = projects[i];
+        final id = p.id;
         return Card(
+          key: ValueKey(id),
           clipBehavior: Clip.antiAlias,
           child: ListTile(
             contentPadding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
@@ -192,8 +208,14 @@ class _HomeScreenState extends State<HomeScreen> {
                       ' · ${_ago(p.updated)}',
             ),
             trailing: PopupMenuButton<String>(
-              onSelected: (v) => v == 'delete' ? _delete(p) : null,
-              itemBuilder: (_) => const [PopupMenuItem(value: 'delete', child: Text('Delete'))],
+              // Each item acts on the project the menu was opened for.
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  onTap: () => _on(id, (p) => _open(PreviousExportsScreen(project: p))),
+                  child: const Text('Previous exports'),
+                ),
+                PopupMenuItem(onTap: () => _on(id, _delete), child: const Text('Delete')),
+              ],
             ),
             onTap: () => _open(screenFor(p)),
           ),
