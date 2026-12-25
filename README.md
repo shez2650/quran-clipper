@@ -35,6 +35,8 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
 
 Projects save automatically. On a computer, exports go to `Downloads/Quran Clipper`. On Android, use **Save** or **Share** after exporting: exports stay inside the app until you do, and deleting the project deletes them too.
 
+**Previous exports**, in a project's ⋮ menu and on its Export screen, lists every finished file so you can save, share or open it later without exporting again. If a file was moved, deleted or replaced since, it says so.
+
 ## Masjid reverb
 
 Turn on **Masjid reverb** under Extras on the Export screen for a long, dark, wide echo with a faint shimmer, and a light clean-up of the voice before it. It adds 9 seconds at the end for the echo to ring out; a video holds its last frame for those seconds.
@@ -97,6 +99,7 @@ Keep a backup of the key. Without it, future APKs can't install over an existing
 | YouTube download | Bundled yt-dlp + Deno on Windows/macOS; packaged yt-dlp/Python/QuickJS on Android |
 | Google sign-in | Loopback OAuth (`googleapis_auth`), the same flow on every device |
 | Upload | YouTube Data API v3 (`googleapis`), resumable upload |
+| Previous exports | One small JSON receipt per finished file in the project's `receipts` folder ([lib/core/export_receipt.dart](lib/core/export_receipt.dart)), separate from `project.json`. Files in the project's own `exports` folder are listed even without one; files in the shared Downloads folder never are, as they could be another project's |
 
 Windows downloader versions, source, licenses, update steps and clean-runner verification are documented in [Windows downloader packaging](docs/windows-downloader.md). Browser URL drag-and-drop is not supported; use the clipboard-prefilled link form.
 

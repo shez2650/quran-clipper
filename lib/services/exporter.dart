@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path/path.dart' as p;
 
+import '../core/export_receipt.dart';
 import '../core/models.dart';
 import '../core/render.dart';
 import '../platform/ffmpeg_runner.dart';
@@ -15,6 +17,7 @@ class ExportResult {
   ExportResult({
     required this.audioPath,
     this.videoPath,
+    required this.files,
     required this.duration,
     required this.took,
     this.videoHeight,
@@ -22,6 +25,9 @@ class ExportResult {
   });
   final String audioPath;
   final String? videoPath;
+
+  /// Every file made, the sound first.
+  final List<ExportReceipt> files;
   final double duration;
 
   /// How long the export took.
@@ -38,10 +44,11 @@ class ExportResult {
 /// The audio file was finished and kept, but making the video then failed or
 /// was cancelled ([cause] is then a [CancelledException]).
 class ExportIncomplete implements Exception {
-  ExportIncomplete({required this.audioPath, required this.duration, required this.cause});
-  final String audioPath;
-  final double duration;
+  ExportIncomplete({required this.audio, required this.cause});
+  final ExportReceipt audio;
   final Object cause;
+
+  String get audioPath => audio.path;
 
   bool get cancelled => cause is CancelledException;
 
@@ -59,8 +66,9 @@ class ExportIncomplete implements Exception {
 /// creating the file, so two exports finishing together never get the same
 /// name.
 class Exporter {
-  Exporter({required this.onStatus, required this.onProgress, CancelHandle? cancel, this.downloader})
-      : cancel = cancel ?? CancelHandle();
+  Exporter({required this.onStatus, required this.onProgress, CancelHandle? cancel, this.downloader, bool? intoProject})
+      : cancel = cancel ?? CancelHandle(),
+        intoProject = intoProject ?? !isDesktop;
 
   final void Function(String status) onStatus;
 
@@ -70,6 +78,10 @@ class Exporter {
 
   /// Fetches footage that isn't on disk. A new one by default.
   final YouTubeDownloader? downloader;
+
+  /// Whether finished files go into the project's own folder, as on a phone,
+  /// instead of the shared Downloads folder. By platform by default.
+  final bool intoProject;
 
   /// Unique to this export, for its staging and scratch files.
   final String _job = newId();
@@ -94,16 +106,8 @@ class Exporter {
     return result;
   }
 
-  Future<Directory> _outputDir(Project project) async {
-    if (isDesktop) return desktopExportDir();
-    final projectDir = await ProjectStore.instance.createDir(project.id);
-    final dir = Directory(p.join(projectDir.path, 'exports'));
-    if (await FileSystemEntity.isLink(dir.path)) {
-      throw FileSystemException('Refusing to save into an exports folder that links elsewhere', dir.path);
-    }
-    await dir.create();
-    return dir;
-  }
+  Future<Directory> _outputDir(Project project) =>
+      intoProject ? ProjectStore.instance.createExportsDir(project.id) : desktopExportDir();
 
   /// A new file name in [dir] that only this export uses.
   String _scratch(Directory dir, String kind, String ext) {
@@ -161,6 +165,39 @@ class Exporter {
         }
         throw FileSystemException('Could not find a free name for the export', p.join(dir.path, '$base.$ext'));
       });
+
+  /// Records the file just published at [path], so it can be found again
+  /// after a restart. The file is what matters: if this fails, the export
+  /// still counts as finished.
+  Future<ExportReceipt> _record(Project project, ExportKind kind, String path,
+      {required double duration, int? parts, int? videoHeight, ExportSettings? settings}) async {
+    final file = _published[path]!;
+    final receipt = ExportReceipt(
+      projectId: project.id,
+      kind: kind,
+      path: path,
+      inProject: intoProject,
+      size: file.size,
+      modified: file.modified,
+      created: DateTime.now(),
+      duration: duration,
+      parts: parts,
+      videoHeight: videoHeight,
+      settings: settings?.copy(),
+    );
+    try {
+      await ProjectStore.instance.addReceipt(receipt);
+    } catch (e) {
+      debugPrint('Could not record the export $path: $e');
+      // One inside the project is found without a receipt too.
+      if (!intoProject) {
+        _notices.add('"${p.basename(path)}" was saved, but could not be added to this project\'s previous exports.');
+      }
+    }
+    return receipt;
+  }
+
+  String? get _notice => _notices.isEmpty ? null : _notices.join('\n');
 
   /// Removes what this export published, but only files still exactly as it
   /// left them: never one that something else has put there since.
@@ -272,11 +309,15 @@ class Exporter {
         published.add(await _publish(staging, outDir, base, ext));
       }
       cancel.throwIfCancelled();
+      // Only now that all of it is there to stay.
+      final files = [
+        for (final path in published) await _record(project, ExportKind.original, path, duration: project.duration),
+      ];
       onStatus('Done');
       onProgress(1);
       return ExportResult(audioPath: published.first,
-          videoPath: project.videoPath == null ? null : published.last,
-          duration: project.duration, took: clock.elapsed);
+          videoPath: project.videoPath == null ? null : published.last, files: files,
+          duration: project.duration, took: clock.elapsed, notice: _notice);
     } catch (_) {
       // All or nothing: a half-saved pair is no use.
       await _unpublish();
@@ -545,12 +586,15 @@ class Exporter {
     } else {
       audioOut = await _publish(rendered, outDir, base, s.format.extension);
     }
+    final parts = project.reverbOnly ? null : segs.length;
+    // Straight away: the audio is kept whatever becomes of the video.
+    final audio = await _record(project, ExportKind.audio, audioOut, duration: total, parts: parts, settings: s);
     // The video is made from the master if there is one, else the saved file.
     final videoAudio = master ? rendered : audioOut;
     final copyAudio = p.extension(videoAudio).toLowerCase() == '.m4a';
 
     // 3. Optional video.
-    String? videoOut;
+    ExportReceipt? videoFile;
     int? videoHeight;
     if (withVideo) {
       try {
@@ -583,18 +627,20 @@ class Exporter {
         if (footage && videoHeight != null && videoHeight < s.videoHeight) {
           _notices.add('The video is ${videoHeight}p: the source has nothing sharper.');
         }
-        videoOut = await _publish(staging, outDir, base, 'mp4');
+        final videoOut = await _publish(staging, outDir, base, 'mp4');
+        videoFile = await _record(project, ExportKind.video, videoOut,
+            duration: total, parts: parts, videoHeight: videoHeight, settings: s);
       } catch (e) {
         // The audio is finished and saved: keep it, and say what happened.
-        throw ExportIncomplete(audioPath: audioOut, duration: total, cause: e);
+        throw ExportIncomplete(audio: audio, cause: e);
       }
       done += wVideo;
     }
 
     onProgress(1);
     onStatus('Done');
-    return ExportResult(audioPath: audioOut, videoPath: videoOut, duration: total, took: clock.elapsed,
-        videoHeight: videoHeight, notice: _notices.isEmpty ? null : _notices.join('\n'));
+    return ExportResult(audioPath: audioOut, videoPath: videoFile?.path, files: [audio, ?videoFile], duration: total,
+        took: clock.elapsed, videoHeight: videoHeight, notice: _notice);
   }
 
   static String _mins(double sec) {

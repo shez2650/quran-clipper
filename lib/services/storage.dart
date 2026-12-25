@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/export_receipt.dart';
 import '../core/models.dart';
 
 /// Where the Google client secret and sign-in tokens are kept.
@@ -209,7 +210,8 @@ class SettingsStore extends ChangeNotifier {
 }
 
 /// Projects live in `<app documents>/Quran Clipper/projects/<id>/project.json`
-/// alongside any downloaded media and exports.
+/// alongside any downloaded media, exports (on a phone) and a receipt for
+/// each finished export.
 class ProjectStore extends ChangeNotifier {
   ProjectStore._(this.root, {this.temporary = false});
   static late ProjectStore instance;
@@ -260,6 +262,9 @@ class ProjectStore extends ChangeNotifier {
 
   /// Deleted for good: later saves are dropped instead of bringing it back.
   final _deleted = <String>{};
+
+  /// Goes up whenever a finished export has been recorded.
+  final exportsRecorded = ValueNotifier(0);
 
   static void _checkId(String id) {
     if (!isValidId(id)) throw ArgumentError.value(id, 'id', 'Not a valid project id');
@@ -340,6 +345,23 @@ class ProjectStore extends ChangeNotifier {
     return _ownDir(id);
   }
 
+  /// Where a phone's exports go: a folder in the project that holds nothing
+  /// else.
+  Directory exportsDirFor(String id) => Directory(p.join(dirFor(id).path, 'exports'));
+  Directory _receiptsDirFor(String id) => Directory(p.join(dirFor(id).path, 'receipts'));
+
+  Future<Directory> createExportsDir(String id) async {
+    await createDir(id);
+    return _createInside(exportsDirFor(id));
+  }
+
+  /// Creates [dir], directly inside a project's folder, unless a link to
+  /// somewhere else is in its place.
+  Future<Directory> _createInside(Directory dir) async {
+    if (await FileSystemEntity.isLink(dir.path)) throw _linked(dir.path);
+    return dir.create();
+  }
+
   /// Runs [fn] after everything already queued for project [id].
   Future<void> _enqueue(String id, Future<void> Function() fn) {
     final next = (_queue[id] ?? Future<void>.value()).catchError((Object _) {}).then((_) => fn());
@@ -368,12 +390,21 @@ class ProjectStore extends ChangeNotifier {
   Future<void> _write(Project project, String json) async {
     if (_deleted.contains(project.id)) return;
     final dir = await _ownDir(project.id);
-    final f = File(p.join(dir.path, 'project.json'));
-    final tmp = File(p.join(dir.path, 'project.${newId()}.tmp'));
+    await _writeWhole(File(p.join(dir.path, 'project.json')), json);
+    if (_deleted.contains(project.id)) return;
+    projects.removeWhere((e) => e.id == project.id);
+    projects.insert(0, project);
+    notifyListeners();
+  }
+
+  /// Writes [f] through a temporary file next to it, so it's never there
+  /// half-written.
+  Future<void> _writeWhole(File f, String json) async {
+    final tmp = File('${p.withoutExtension(f.path)}.${newId()}.tmp');
     try {
       await tmp.writeAsString(json, flush: true);
-      // Replaces project.json itself, even if it was a link: never what a
-      // link points to.
+      // Replaces [f] itself, even if it was a link: never what a link
+      // points to.
       await tmp.rename(f.path);
     } catch (_) {
       try {
@@ -381,10 +412,42 @@ class ProjectStore extends ChangeNotifier {
       } catch (_) {}
       rethrow;
     }
-    if (_deleted.contains(project.id)) return;
-    projects.removeWhere((e) => e.id == project.id);
-    projects.insert(0, project);
-    notifyListeners();
+  }
+
+  /// Remembers a finished export, in order with the project's saves and
+  /// deletion. Each receipt is a new file and project.json isn't touched, so
+  /// exports finishing together, another copy of the app, and edits being
+  /// saved can't overwrite one another. Dropped if the project was deleted.
+  Future<void> addReceipt(ExportReceipt receipt) {
+    final id = receipt.projectId;
+    _checkId(id);
+    final json = const JsonEncoder.withIndent('  ').convert(receipt.toJson());
+    return _enqueue(id, () async {
+      if (_deleted.contains(id)) return;
+      await _ownDir(id);
+      final dir = await _createInside(_receiptsDirFor(id));
+      await _writeWhole(File(p.join(dir.path, '${newId()}.json')), json);
+      exportsRecorded.value++;
+    });
+  }
+
+  /// The receipts of project [id], in no particular order. Any that can't be
+  /// read, or that belong to another project, are skipped and left alone.
+  Future<List<ExportReceipt>> receipts(String id) async {
+    final dir = _receiptsDirFor(id);
+    if (await FileSystemEntity.type(dir.path, followLinks: false) != FileSystemEntityType.directory) return [];
+    final found = <ExportReceipt>[];
+    await for (final e in dir.list(followLinks: false)) {
+      if (e is! File || p.extension(e.path) != '.json') continue;
+      try {
+        final r = ExportReceipt.fromJson(jsonDecode(await e.readAsString()) as Map<String, dynamic>,
+            exportsDir: exportsDirFor(id).path);
+        if (r.projectId == id) found.add(r);
+      } catch (err) {
+        debugPrint('Skipping broken receipt ${e.path}: $err');
+      }
+    }
+    return found;
   }
 
   /// Deletes the project and every file inside its folder. Source files

@@ -10,6 +10,7 @@ import '../platform/share_inbox.dart';
 import '../services/downloader.dart';
 import '../services/storage.dart';
 import 'choose_screen.dart';
+import 'export_results.dart';
 import 'import_screen.dart';
 import 'settings_screen.dart';
 
@@ -192,8 +193,15 @@ class _HomeScreenState extends State<HomeScreen> {
                       ' · ${_ago(p.updated)}',
             ),
             trailing: PopupMenuButton<String>(
-              onSelected: (v) => v == 'delete' ? _delete(p) : null,
-              itemBuilder: (_) => const [PopupMenuItem(value: 'delete', child: Text('Delete'))],
+              onSelected: (v) => switch (v) {
+                'exports' => _open(PreviousExportsScreen(project: p)),
+                'delete' => _delete(p),
+                _ => null,
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'exports', child: Text('Previous exports')),
+                PopupMenuItem(value: 'delete', child: Text('Delete')),
+              ],
             ),
             onTap: () => _open(screenFor(p)),
           ),
