@@ -18,6 +18,7 @@ import '../services/waveform.dart';
 import 'export_screen.dart';
 import 'part_playback.dart';
 import 'project_saver.dart';
+import 'rename_dialog.dart';
 import 'waveform_view.dart';
 
 class MarkScreen extends StatefulWidget {
@@ -468,22 +469,9 @@ class _MarkScreenState extends State<MarkScreen> with SingleTickerProviderStateM
   }
 
   Future<void> _renameProject() async {
-    final v = await showDialog<String>(
-      context: context,
-      builder: (_) => _TextDialog(
-        text: project.title,
-        builder: (c, ctrl) => AlertDialog(
-          title: const Text('Title'),
-          content: TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-            FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Save')),
-          ],
-        ),
-      ),
-    );
-    if (v == null || v.trim().isEmpty || !mounted) return;
-    project.title = v.trim();
+    final title = await askProjectTitle(context, project.title);
+    if (title == null || !mounted) return;
+    project.title = title;
     _changed();
   }
 

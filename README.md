@@ -33,7 +33,7 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
    - **Video:** none, a still image or title card, or the original footage.
    - **Make these my defaults** saves your choices.
 
-Projects save automatically. On a computer, exports go to `Downloads/Quran Clipper`. On Android, use **Save** or **Share** after exporting: exports stay inside the app until you do, and deleting the project deletes them too.
+Projects save automatically and are listed on the first screen, most recent first. Search there by a project's title or the name of one of its parts, in English or Arabic (tashkeel is ignored), and use a project's ⋮ menu to rename or delete it. On a computer, exports go to `Downloads/Quran Clipper`. On Android, use **Save** or **Share** after exporting: exports stay inside the app until you do, and deleting the project deletes them too.
 
 ## Masjid reverb
 
