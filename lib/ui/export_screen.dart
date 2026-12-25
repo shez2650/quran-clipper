@@ -10,6 +10,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/description.dart';
+import '../core/join_excerpt.dart';
 import '../core/models.dart';
 import '../core/render.dart';
 import '../core/time_format.dart';
@@ -18,14 +19,23 @@ import '../platform/file_save.dart';
 import '../platform/stay_awake.dart';
 import '../services/exporter.dart';
 import '../services/storage.dart';
+import 'join_preview.dart';
 import 'mark_screen.dart';
+import 'preview_player.dart';
+import 'preview_turn.dart';
 import 'reverb_preview.dart';
 import 'stall_hint.dart';
 import 'upload_sheet.dart';
 
 class ExportScreen extends StatefulWidget {
-  const ExportScreen({super.key, required this.project});
+  const ExportScreen({super.key, required this.project, this.joinRender, this.joinPlayer});
   final Project project;
+
+  /// Stand-ins for tests: see [JoinPreview].
+  @visibleForTesting
+  final JoinRenderer? joinRender;
+  @visibleForTesting
+  final PreviewPlayer Function()? joinPlayer;
 
   @override
   State<ExportScreen> createState() => _ExportScreenState();
@@ -40,6 +50,7 @@ class _ExportScreenState extends State<ExportScreen> {
   double _progress = 0;
   CancelHandle? _cancel;
   final _scroll = ScrollController();
+  final _previewTurn = PreviewTurn();
   ExportResult? _result;
   String? _error;
   bool _cancelled = false;
@@ -86,6 +97,7 @@ class _ExportScreenState extends State<ExportScreen> {
     _cancel?.cancel();
     _stallTimer?.cancel();
     _scroll.dispose();
+    _previewTurn.dispose();
     super.dispose();
   }
 
@@ -346,6 +358,18 @@ class _ExportScreenState extends State<ExportScreen> {
                         ),
                       ],
                     ),
+                  if (joinCount(project) > 0)
+                    JoinPreview(
+                      // Found by this when rows above it come and go, so it
+                      // stays on the chosen join.
+                      key: const ValueKey('join preview'),
+                      project: project,
+                      settings: s,
+                      enabled: !_running,
+                      turn: _previewTurn,
+                      render: widget.joinRender,
+                      player: widget.joinPlayer,
+                    ),
                 ],
                 _section(t, 'Extras'),
                 SwitchListTile(
@@ -528,7 +552,7 @@ class _ExportScreenState extends State<ExportScreen> {
           value: s.reverbSparkle,
           onChanged: _running ? null : (v) => setState(() => s.reverbSparkle = v),
         ),
-        ReverbPreview(project: project, settings: s, enabled: !_running),
+        ReverbPreview(project: project, settings: s, enabled: !_running, turn: _previewTurn),
       ];
 
   Widget _section(ThemeData t, String title) => Padding(

@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../core/models.dart';
@@ -11,6 +10,8 @@ import '../core/render.dart';
 import '../core/time_format.dart';
 import '../platform/ffmpeg_runner.dart';
 import '../services/reverb.dart';
+import 'preview_player.dart';
+import 'preview_turn.dart';
 import 'stall_hint.dart';
 
 const _previewSeconds = 20.0;
@@ -28,22 +29,37 @@ typedef PreviewRenderer = Future<String> Function({
 /// by ear without a full export. Switches between "with reverb" and "original"
 /// at the same moment, to compare them.
 class ReverbPreview extends StatefulWidget {
-  const ReverbPreview({super.key, required this.project, required this.settings, required this.enabled, this.render});
+  const ReverbPreview({
+    super.key,
+    required this.project,
+    required this.settings,
+    required this.enabled,
+    this.turn,
+    this.render,
+    this.player,
+  });
 
   final Project project;
   final ExportSettings settings;
   final bool enabled;
 
+  /// Shared with the other previews on the screen.
+  final PreviewTurn? turn;
+
   /// Makes the preview file. [renderPreview] by default; a stand-in for tests.
   @visibleForTesting
   final PreviewRenderer? render;
+
+  /// Makes the player. [MediaKitPreviewPlayer] by default; a stand-in for tests.
+  @visibleForTesting
+  final PreviewPlayer Function()? player;
 
   @override
   State<ReverbPreview> createState() => _ReverbPreviewState();
 }
 
 class _ReverbPreviewState extends State<ReverbPreview> {
-  Player? _player;
+  PreviewPlayer? _player;
   final _subs = <StreamSubscription<dynamic>>[];
   final _files = <String, String>{};
   Directory? _dir;
@@ -59,11 +75,14 @@ class _ReverbPreviewState extends State<ReverbPreview> {
 
   /// What's loaded (or was asked for last, before anything is loaded).
   bool _withReverb = true;
+
+  /// Whether the player was last told to play. Its own reports come late, so
+  /// going by them it could still seem to play after giving up its turn.
   bool _playing = false;
   String? _loaded;
   String? _error;
-  Duration _position = Duration.zero;
-  Duration _duration = Duration.zero;
+  double _position = 0;
+  double _duration = 0;
   late ReverbAmount _amount;
   late bool _sparkle;
 
@@ -72,6 +91,30 @@ class _ReverbPreviewState extends State<ReverbPreview> {
     super.initState();
     _amount = widget.settings.reverbAmount;
     _sparkle = widget.settings.reverbSparkle;
+    widget.turn?.addListener(_onTurn);
+  }
+
+  bool get _hasTurn => widget.turn?.isHeldBy(this) ?? true;
+
+  /// Another preview has started playing.
+  void _onTurn() {
+    if (!_hasTurn) setState(_standDown);
+  }
+
+  /// Stops playing, and makes sure a preview still being made can't start
+  /// playing once it's ready.
+  void _standDown() {
+    _pause();
+    _request++;
+    _cancel?.cancel();
+    _stallTimer?.cancel();
+    _busy = false;
+    _stalled = false;
+  }
+
+  void _pause() {
+    _playing = false;
+    _player?.pause().ignore();
   }
 
   /// Everything that changes what the preview sounds like.
@@ -92,35 +135,30 @@ class _ReverbPreviewState extends State<ReverbPreview> {
   @override
   void didUpdateWidget(ReverbPreview old) {
     super.didUpdateWidget(old);
-    if (!widget.enabled && old.enabled) {
-      // An export is starting: stop playing, and make sure a preview still
-      // being made can't start playing over it once it's ready.
-      _player?.pause();
-      _request++;
-      _cancel?.cancel();
-      _stallTimer?.cancel();
-      if (_busy || _stalled) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            setState(() {
-              _busy = false;
-              _stalled = false;
-            });
-          }
-        });
-      }
+    if (!identical(old.turn, widget.turn)) {
+      old.turn?.removeListener(_onTurn);
+      widget.turn?.addListener(_onTurn);
     }
+    // An export is starting.
+    if (!widget.enabled && old.enabled) _standDown();
     // Trying Light against Strong should just keep playing.
     final s = widget.settings;
     if (s.reverbAmount != _amount || s.reverbSparkle != _sparkle) {
       _amount = s.reverbAmount;
       _sparkle = s.reverbSparkle;
-      if (_playing && _withReverb) WidgetsBinding.instance.addPostFrameCallback((_) => _load(true));
+      if (_playing && _withReverb) {
+        final request = _request;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          // Unless it has been stopped or replaced since.
+          if (mounted && request == _request && widget.enabled && _playing && _hasTurn) _load(true);
+        });
+      }
     }
   }
 
   @override
   void dispose() {
+    widget.turn?.removeListener(_onTurn);
     _cancel?.cancel();
     _stallTimer?.cancel();
     for (final s in _subs) {
@@ -146,18 +184,17 @@ class _ReverbPreviewState extends State<ReverbPreview> {
     return _dir = dir;
   }
 
-  Player _ensurePlayer() {
+  PreviewPlayer _ensurePlayer() {
     final existing = _player;
     if (existing != null) return existing;
-    final player = _player = Player();
+    final player = _player = (widget.player ?? MediaKitPreviewPlayer.new)();
     _subs.addAll([
-      player.stream.playing.listen((v) => mounted ? setState(() => _playing = v) : null),
-      player.stream.position.listen((v) => mounted ? setState(() => _position = v) : null),
-      player.stream.duration.listen((v) => mounted ? setState(() => _duration = v) : null),
-      player.stream.completed.listen((done) async {
-        if (!done) return;
-        await player.pause();
-        await player.seek(Duration.zero);
+      player.position.listen((v) => mounted ? setState(() => _position = v) : null),
+      player.duration.listen((v) => mounted ? setState(() => _duration = v) : null),
+      player.finished.listen((_) {
+        if (!mounted) return;
+        setState(_pause);
+        player.seek(0).ignore();
       }),
     ]);
     return player;
@@ -167,6 +204,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
   /// fails, what was playing stays as it was.
   Future<void> _load(bool withReverb) async {
     if (!mounted) return;
+    widget.turn?.take(this);
     final key = _key(withReverb);
     final request = ++_request;
     final cancelPrevious = _cancel;
@@ -183,6 +221,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
     _stallTimer = Timer(stallHintAfter, () {
       if (mounted && _busy && request == _request) setState(() => _stalled = true);
     });
+    var opening = false;
     try {
       var path = _files[key];
       if (path == null || !File(path).existsSync()) {
@@ -198,19 +237,26 @@ class _ReverbPreviewState extends State<ReverbPreview> {
       }
       if (!mounted || cancel.cancelled || request != _request || !widget.enabled) return;
       // Carry on from where playback has got to by now.
-      var at = _loaded == null ? Duration.zero : _position;
+      var at = _loaded == null ? 0.0 : _position;
       if (!withReverb) {
         // The original has no tail, so don't start past its end.
         final dry = widget.settings.copy()..masjidReverb = false;
         final end = stitchedDuration(previewSegments(widget.project.segments, _previewSeconds), dry) - 1;
-        if (at.inMilliseconds / 1000 > end) at = Duration.zero;
+        if (at > end) at = 0;
       }
-      await _ensurePlayer().open(Media(path, start: at));
-      if (!mounted || request != _request) return;
-      _stallTimer?.cancel();
+      final player = _ensurePlayer();
+      opening = true;
+      await player.open(path, start: at);
+      if (!mounted) return;
+      // What the player has now, even if it was told to pause meanwhile.
       setState(() {
         _loaded = key;
         _withReverb = withReverb;
+      });
+      if (request != _request) return;
+      _stallTimer?.cancel();
+      setState(() {
+        _playing = true;
         _busy = false;
         _stalled = false;
       });
@@ -220,11 +266,22 @@ class _ReverbPreviewState extends State<ReverbPreview> {
       if (!mounted || request != _request) return;
       _stallTimer?.cancel();
       setState(() {
+        if (opening) _playing = false;
         _busy = false;
         _stalled = false;
         _error = e.toString();
       });
     }
+  }
+
+  void _playOrPause() {
+    if (_playing) {
+      setState(_pause);
+      return;
+    }
+    widget.turn?.take(this);
+    setState(() => _playing = true);
+    _player?.play().ignore();
   }
 
   @override
@@ -251,8 +308,7 @@ class _ReverbPreviewState extends State<ReverbPreview> {
       );
     }
 
-    final total = _duration.inMilliseconds;
-    final fraction = total == 0 ? 0.0 : (_position.inMilliseconds / total).clamp(0.0, 1.0);
+    final fraction = _duration <= 0 ? 0.0 : (_position / _duration).clamp(0.0, 1.0);
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       child: Padding(
@@ -270,19 +326,18 @@ class _ReverbPreviewState extends State<ReverbPreview> {
                     : IconButton.filled(
                         tooltip: _playing ? 'Pause' : 'Play',
                         icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
-                        onPressed: ready ? () => _player?.playOrPause() : null,
+                        onPressed: ready ? _playOrPause : null,
                       ),
                 Expanded(
                   child: Slider(
                     value: fraction,
-                    onChanged: ready && !_busy && total > 0
-                        ? (v) => _player?.seek(Duration(milliseconds: (v * total).round()))
+                    onChanged: ready && !_busy && _duration > 0
+                        ? (v) => _player?.seek(v * _duration)
                         : null,
                   ),
                 ),
                 Text(
-                  '${formatTime(_position.inMilliseconds / 1000, decimals: 0)} / '
-                  '${formatTime(total / 1000, decimals: 0)}',
+                  '${formatTime(_position, decimals: 0)} / ${formatTime(_duration, decimals: 0)}',
                   style: t.textTheme.labelMedium?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
                 ),
               ],
