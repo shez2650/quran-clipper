@@ -274,6 +274,20 @@ void main() {
       expect(ffmpeg.runs, isEmpty);
     });
 
+    test('a snapshot is what gets exported, not what the project has become since', () async {
+      final pr = project();
+      final snapshot = pr.copy();
+      pr
+        ..title = 'Renamed'
+        ..duration = 3
+        ..segments.first.end = 2
+        ..segments.removeLast();
+      final r = await exporter().run(pr, ExportSettings(format: AudioFormat.wav), snapshot: snapshot);
+      expect(p.basename(r.audioPath), 'Al-Mulk.wav');
+      expect(r.duration, closeTo(5.86, 0.001));
+      expect(ffmpeg.runs.single.join(' '), allOf(contains('start=1.01'), contains('end=4.37'), contains('end=12.5')));
+    });
+
     test('an unchanged copy of a missing recording says so', () async {
       final pr = project()..useOriginal();
       await File(audio).delete();
@@ -573,6 +587,28 @@ void main() {
       expect(r.notice, contains('480p'));
     });
 
+    test('changes made to the project meanwhile are kept, and not mixed into the export', () async {
+      heights['download'] = 1080;
+      final probe = ffmpeg.onProbe!;
+      ffmpeg.onProbe = (path) {
+        if (path.contains('.sharper-')) {
+          pr
+            ..title = 'Renamed'
+            ..duration = 11
+            ..segments.removeLast();
+        }
+        return probe(path);
+      };
+      final r = await export1080();
+      expect(p.basename(r.videoPath!), 'Al-Mulk.mp4');
+      expect(r.duration, closeTo(5.86, 0.05), reason: 'both parts, uncut');
+      // The sharper footage is remembered with the project as it is now.
+      final saved = jsonDecode(File(p.join(p.dirname(old), 'project.json')).readAsStringSync()) as Map;
+      expect([saved['videoPath'], saved['videoHeight'], saved['videoRequestedHeight']], [pr.videoPath, 1080, 1080]);
+      expect(pr.videoPath, isNot(old));
+      expect([saved['title'], saved['duration'], saved['segments']], ['Renamed', 11, hasLength(1)]);
+    });
+
     test('a quality already asked for is not asked for again', () async {
       pr.videoRequestedHeight = 1080;
       final r = await export1080();
@@ -735,12 +771,17 @@ void main() {
       late List<String> clipboard;
       Object? refuse;
 
+      /// Keeps the clipboard from answering until it's completed.
+      Completer<void>? hold;
+
       setUp(() {
         clipboard = [];
         refuse = null;
+        hold = null;
         final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
         messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
           if (call.method != 'Clipboard.setData') return null;
+          await hold?.future;
           if (refuse case final e?) throw e;
           clipboard.add((call.arguments as Map)['text'] as String);
           return null;
@@ -755,30 +796,44 @@ void main() {
             Segment(id: 'b', start: 300, end: 345),
           ];
 
-      Project clips({List<Segment>? parts, String? sourceUrl = 'https://youtu.be/BaW_jenozKc'}) => Project(
+      Project clips({List<Segment>? parts, String? sourceUrl = 'https://youtu.be/BaW_jenozKc', String? video}) => Project(
             id: newId(),
             title: 'Private working title',
             audioPath: audio,
-            videoPath: audio,
+            videoPath: video ?? audio,
             videoHeight: 1080,
             sourceUrl: sourceUrl,
             duration: 3600,
             segments: parts ?? reordered(),
           );
 
-      /// Presses [button] and waits for the export. It works on real files and
-      /// queues for its names behind other exports, so it starts outside the
-      /// test's own time.
-      Future<void> export(WidgetTester t, String button) async {
-        await t.runAsync(() => t.tap(find.text(button)));
+      /// Presses [button] and waits until the export says [outcome]. It works
+      /// on real files and queues for its names behind other exports, so it
+      /// starts outside the test's own time. [meanwhile] happens as soon as it
+      /// has started, before it has read any file.
+      Future<void> export(WidgetTester t, String button, {String outcome = 'took ', void Function()? meanwhile}) async {
+        final press = t
+            .widget<ButtonStyleButton>(
+                find.ancestor(of: find.text(button), matching: find.bySubtype<ButtonStyleButton>()))
+            .onPressed!;
+        await t.runAsync(() async {
+          press();
+          meanwhile?.call();
+        });
         await t.pump();
-        for (var i = 0; i < 300 && find.textContaining('took ').evaluate().isEmpty; i++) {
+        for (var i = 0; i < 300 && find.textContaining(outcome).evaluate().isEmpty; i++) {
           await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
           await t.pump();
         }
         await t.pumpAndSettle();
-        expect(find.textContaining('took '), findsOneWidget);
+        expect(find.textContaining(outcome), findsOneWidget);
       }
+
+      /// How each ffmpeg run since the first [skip] cut and joined the parts.
+      List<String> graphs({int skip = 0}) => [
+            for (final a in ffmpeg.runs.skip(skip))
+              if (a.contains('-filter_complex')) a[a.indexOf('-filter_complex') + 1],
+          ];
 
       List<String> exported() => [
             for (final f in Directory(p.join(dir.path, 'Downloads')).listSync(recursive: true).whereType<File>()) f.path,
@@ -833,6 +888,36 @@ void main() {
         expect(find.text(copiedNotice), findsOneWidget);
       });
 
+      testWidgets('is of what was rendered, even if the project changes during the export', (t) async {
+        SettingsStore.instance.exportDefaults =
+            ExportSettings(join: JoinMode.gap, joinSeconds: 2, video: VideoMode.original);
+        final pr = clips();
+        await show(t, pr);
+        await export(t, 'Export MP3 + video');
+        await pressCopy(t);
+        final undisturbed = graphs();
+        expect(undisturbed, isNotEmpty);
+        expect(find.textContaining('Done: 2:21 long'), findsOneWidget);
+
+        final before = ffmpeg.runs.length;
+        await export(t, 'Export MP3 + video', meanwhile: () {
+          pr
+            // The player finds the recording is shorter, which would cut the
+            // first part from 62 to 30 seconds...
+            ..duration = 1030
+            // ...and the parts are edited.
+            ..segments[1].label = 'Renamed'
+            ..segments[1].end = 105
+            ..segments.removeLast();
+        });
+        await pressCopy(t);
+        expect(graphs(skip: before), undisturbed);
+        expect(find.textContaining('Done: 2:21 long'), findsOneWidget);
+        expect(clipboard.last, contains('Chapters:\n0:00 An-Nas\n1:04 Al-Fatiha\n1:36 Part 3\n'));
+        expect(clipboard.last, clipboard.first);
+        expect([pr.duration, pr.segments.length], [1030, 2], reason: 'the changes themselves are kept');
+      });
+
       testWidgets('follows crossfades, and the latest export rather than an earlier one', (t) async {
         SettingsStore.instance.exportDefaults =
             ExportSettings(join: JoinMode.crossfade, joinSeconds: 1, video: VideoMode.original);
@@ -879,6 +964,17 @@ void main() {
         expect(ffmpeg.runs, isEmpty);
       });
 
+      testWidgets('credits the source of an unchanged YouTube import, whose silent video still cannot be uploaded', (t) async {
+        final video = File(p.join(dir.path, 'video.mp4'))..writeAsStringSync('picture');
+        await show(t, clips(video: video.path)..useOriginal());
+        await export(t, 'Save unchanged copy');
+        expect(find.text('Private working title (original).m4a'), findsOneWidget);
+        expect(find.text('Private working title (original video).mp4'), findsOneWidget);
+        expect(find.text('Upload video to YouTube'), findsNothing);
+        await pressCopy(t);
+        expect(clipboard.single.trim(), 'Source: https://youtu.be/BaW_jenozKc');
+      });
+
       testWidgets('says so when an unchanged video has nothing to copy', (t) async {
         await show(t, clips(sourceUrl: null)..useOriginal());
         await export(t, 'Save unchanged copy');
@@ -891,6 +987,30 @@ void main() {
         SettingsStore.instance.exportDefaults = ExportSettings();
         await show(t, clips());
         await export(t, 'Export MP3');
+        expect(find.text(copy), findsNothing);
+        expect(find.textContaining('YouTube description'), findsNothing);
+      });
+
+      testWidgets('goes when the next export is only sound', (t) async {
+        SettingsStore.instance.exportDefaults = ExportSettings(video: VideoMode.original);
+        await show(t, clips());
+        await export(t, 'Export MP3 + video');
+        expect(find.text(copy), findsOneWidget);
+        await t.tap(find.text('Audio only'));
+        await t.pump();
+        await export(t, 'Export MP3');
+        expect(find.text(copy), findsNothing);
+        expect(find.textContaining('YouTube description'), findsNothing);
+      });
+
+      testWidgets('goes when the next export saves the sound but fails to make the video', (t) async {
+        SettingsStore.instance.exportDefaults = ExportSettings(video: VideoMode.original);
+        await show(t, clips());
+        await export(t, 'Export MP3 + video');
+        expect(find.text(copy), findsOneWidget);
+        ffmpeg.onProbe = (_) => const MediaInfo(duration: 3600, hasAudio: true, hasVideo: false);
+        await export(t, 'Export MP3 + video', outcome: 'The audio was saved, but the video could not be made');
+        expect(find.text('Private working title (2).mp3'), findsOneWidget);
         expect(find.text(copy), findsNothing);
         expect(find.textContaining('YouTube description'), findsNothing);
       });
@@ -923,6 +1043,31 @@ void main() {
         expect(clipboard, hasLength(1));
         expect(find.text(copiedNotice), findsOneWidget);
         expect(find.textContaining('Could not copy'), findsNothing);
+      });
+
+      testWidgets('says nothing once the export screen has been left', (t) async {
+        t.view.physicalSize = const Size(1000, 3200);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+        SettingsStore.instance.exportDefaults = ExportSettings(video: VideoMode.original);
+        await t.pumpWidget(const MaterialApp(home: Scaffold(body: Text('Editor'))));
+        final navigator = t.state<NavigatorState>(find.byType(Navigator));
+        for (final fails in [false, true]) {
+          final answer = hold = Completer<void>();
+          refuse = fails ? PlatformException(code: 'Clipboard error') : null;
+          unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => ExportScreen(project: clips()))));
+          await t.pumpAndSettle();
+          await export(t, 'Export MP3 + video');
+          await t.tap(find.text(copy));
+          await t.pump();
+          navigator.pop();
+          await t.pumpAndSettle();
+          expect(find.text('Editor'), findsOneWidget);
+          answer.complete();
+          await t.pumpAndSettle();
+          expect(find.byType(SnackBar), findsNothing);
+          expect(t.takeException(), isNull);
+        }
       });
     });
   });

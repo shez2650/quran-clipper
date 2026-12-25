@@ -206,10 +206,16 @@ class Exporter {
     }
   }
 
-  Future<ExportResult> run(Project project, ExportSettings s) async {
+  /// Exports [project] as it is now, or as it was in [snapshot], a copy of it
+  /// taken earlier. Either way it's read only once: the editor stays open
+  /// underneath and can still change the project, such as when the player
+  /// finds the recording's real length. [project] itself is only used for the
+  /// footage saved with it, which an export may fetch or replace.
+  Future<ExportResult> run(Project project, ExportSettings s, {Project? snapshot}) async {
+    final from = snapshot ?? project.copy();
     try {
-      if (project.keepOriginal) return await _copyOriginal(project);
-      return await _run(project, s);
+      if (from.keepOriginal) return await _copyOriginal(from);
+      return await _run(project, from, s);
     } finally {
       await _discard(_owned);
     }
@@ -336,11 +342,11 @@ class Exporter {
   /// Whether a sharper copy of the footage is worth fetching for [s]: the
   /// copy on disk came from YouTube, is lower than asked for now, and YouTube
   /// hasn't already been asked for this quality.
-  Future<bool> _wantsSharper(Project project, ExportSettings s) async {
+  Future<bool> _wantsSharper(Project project, Project from, ExportSettings s) async {
     final path = project.videoPath;
-    final url = project.sourceUrl;
+    final url = from.sourceUrl;
     if (path == null || url == null || YouTubeDownloader.parseId(url) == null) return false;
-    if (path == project.audioPath || !await File(path).exists()) return false;
+    if (path == from.audioPath || !await File(path).exists()) return false;
     if ((project.videoRequestedHeight ?? 0) >= s.videoHeight) return false;
     final have = await _footageHeight(project);
     return have != null && have < s.videoHeight;
@@ -348,12 +354,12 @@ class Exporter {
 
   /// The footage for [project]: downloaded again if it was removed, or, with
   /// [sharper], a sharper copy fetched first if YouTube has one.
-  Future<String?> _footage(Project project, ExportSettings s, Directory workDir, void Function(double) progress,
+  Future<String?> _footage(Project project, Project from, ExportSettings s, Directory workDir, void Function(double) progress,
       {required bool sharper}) async {
     final existing = project.videoPath;
     final present = existing != null && await File(existing).exists();
     if (present && !sharper) return existing;
-    final id = project.sourceUrl == null ? null : YouTubeDownloader.parseId(project.sourceUrl!);
+    final id = from.sourceUrl == null ? null : YouTubeDownloader.parseId(from.sourceUrl!);
     if (id == null) {
       throw FfmpegException(existing == null
           ? 'This project has no video to use. Choose "Still image" instead.'
@@ -467,24 +473,24 @@ class Exporter {
     await _discard([...files, list]);
   }
 
-  Future<ExportResult> _run(Project project, ExportSettings settings) async {
+  Future<ExportResult> _run(Project project, Project from, ExportSettings settings) async {
     final clock = Stopwatch()..start();
     final footage = settings.video == VideoMode.original;
     // Footage needs picture and sound cut on the same frame grid, and the
     // parts are checked as they will really be cut.
     final fps = footage ? videoFrameRate : null;
-    final problems = validateSegments(project.segments, project.duration, fps: fps);
+    final problems = validateSegments(from.segments, from.duration, fps: fps);
     if (problems.isNotEmpty) throw FfmpegException(problems.join('\n'));
-    if (!await File(project.audioPath).exists()) {
+    if (!await File(from.audioPath).exists()) {
       throw FfmpegException('The recording for this project is no longer there. Open the file again.');
     }
 
-    final segs = exportSegments(project.segments, project.duration, fps: fps);
+    final segs = exportSegments(from.segments, from.duration, fps: fps);
     final s = footage ? alignSettingsToFrames(settings) : settings;
     final total = stitchedDuration(segs, s, fps: fps);
-    final outDir = await _outputDir(project);
-    final base = '${safeFileName(project.title)}${s.masjidReverb ? ' (masjid reverb)' : ''}';
-    final workDir = await ProjectStore.instance.createDir(project.id);
+    final outDir = await _outputDir(from);
+    final base = '${safeFileName(from.title)}${s.masjidReverb ? ' (masjid reverb)' : ''}';
+    final workDir = await ProjectStore.instance.createDir(from.id);
 
     // With a video, sound that would otherwise be encoded twice (MP3 or Opus,
     // then AAC for the video) is rendered once to a lossless master and both
@@ -492,7 +498,7 @@ class Exporter {
     // lossless already.
     final withVideo = s.video != VideoMode.none;
     final master = withVideo && s.format.lossy && s.format != AudioFormat.m4a;
-    final sharper = footage && await _wantsSharper(project, s);
+    final sharper = footage && await _wantsSharper(project, from, s);
     final needsDownload = footage && (sharper || project.videoPath == null || !File(project.videoPath!).existsSync());
 
     // Weights of each step in the overall bar.
@@ -509,7 +515,7 @@ class Exporter {
     // only a copy at a lower quality than asked for.
     String? videoSource;
     if (footage) {
-      videoSource = await _footage(project, s, workDir, (f) => step(wDownload, f), sharper: sharper);
+      videoSource = await _footage(project, from, s, workDir, (f) => step(wDownload, f), sharper: sharper);
       done += wDownload;
     }
 
@@ -521,7 +527,7 @@ class Exporter {
     }
 
     // 2. The sound, rendered once.
-    onStatus(project.reverbOnly
+    onStatus(from.reverbOnly
         ? 'Adding reverb…'
         : s.masjidReverb
             ? 'Cutting, joining and adding reverb…'
@@ -530,7 +536,7 @@ class Exporter {
         ? _scratch(workDir, 'master', 'flac')
         : _scratch(outDir, 'staging', s.format.extension);
     final renderSettings = master ? (s.copy()..format = AudioFormat.flac) : s;
-    await _renderAudio(project, segs, renderSettings, rendered, workDir,
+    await _renderAudio(from, segs, renderSettings, rendered, workDir,
         total: total, reverb: reverb, fps: fps, onProgress: (sec) => step(wAudio, total > 0 ? sec / total : 0));
     done += wAudio;
 
@@ -560,8 +566,8 @@ class Exporter {
           var image = s.imagePath;
           if (image == null || !File(image).existsSync()) {
             image = (await renderTitleCard(
-              title: project.title,
-              subtitle: project.reverbOnly ? _mins(total) : '${segs.length} part${segs.length == 1 ? '' : 's'} · ${_mins(total)}',
+              title: from.title,
+              subtitle: from.reverbOnly ? _mins(total) : '${segs.length} part${segs.length == 1 ? '' : 's'} · ${_mins(total)}',
               outputPath: _scratch(workDir, 'title', 'png'),
             ))
                 .path;
@@ -574,7 +580,7 @@ class Exporter {
             onProgress: (sec) => step(wVideo, total > 0 ? sec / total : 0),
           );
         } else {
-          onStatus(project.reverbOnly ? 'Adding the sound to the video…' : 'Cutting and joining video…');
+          onStatus(from.reverbOnly ? 'Adding the sound to the video…' : 'Cutting and joining video…');
           await _footageVideo(videoSource!, videoAudio, segs, s, staging, workDir,
               copyAudio: copyAudio, total: total, progress: (f) => step(wVideo, f));
         }

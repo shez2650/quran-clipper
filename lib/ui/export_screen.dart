@@ -95,7 +95,10 @@ class _ExportScreenState extends State<ExportScreen> {
     final settings = s.copy();
     if (thenUpload && settings.video == VideoMode.none) settings.video = VideoMode.stillImage;
     final cancel = _cancel = CancelHandle();
-    final description = uploadDescription(project, settings);
+    // One copy for both, so the description is of what's really rendered even
+    // if the project changes meanwhile.
+    final snapshot = project.copy();
+    final description = uploadDescription(snapshot, settings);
     setState(() {
       _running = true;
       _error = null;
@@ -124,7 +127,7 @@ class _ExportScreenState extends State<ExportScreen> {
                   if (v > 0) _stalled = false;
                 })
               : null,
-        ).run(project, settings),
+        ).run(project, settings, snapshot: snapshot),
       );
       if (!mounted) return;
       setState(() {
@@ -221,7 +224,6 @@ class _ExportScreenState extends State<ExportScreen> {
   /// Copies the finished video's description, for publishing it without this
   /// app. Needs no connection or sign-in, and touches nothing else.
   Future<void> _copyDescription() async {
-    final messenger = ScaffoldMessenger.of(context);
     String said;
     try {
       await Clipboard.setData(ClipboardData(text: _description));
@@ -229,8 +231,9 @@ class _ExportScreenState extends State<ExportScreen> {
     } catch (e) {
       said = 'Could not copy the description, please try again: ${e is PlatformException ? e.message ?? e.code : e}';
     }
+    if (!mounted) return;
     // Straight away, not after what an earlier try had to say.
-    messenger
+    ScaffoldMessenger.of(context)
       ..clearSnackBars()
       ..showSnackBar(SnackBar(content: Text(said)));
   }
