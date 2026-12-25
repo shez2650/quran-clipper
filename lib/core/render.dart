@@ -164,6 +164,26 @@ List<double> stitchedStarts(List<Segment> segs, ExportSettings s, {int? fps}) {
   return out;
 }
 
+/// The finished recitation as an export with [settings] lays it out: the
+/// parts as they are really cut ([exportSegments]), where each one starts,
+/// how long neighbours overlap (crossfades only), and the whole length.
+({List<Segment> parts, List<double> starts, double overlap, double length}) finalTimeline(
+  List<Segment> segments,
+  ExportSettings settings, {
+  double sourceDuration = 0,
+}) {
+  final footage = settings.video == VideoMode.original;
+  final fps = footage ? videoFrameRate : null;
+  final parts = exportSegments(segments, sourceDuration, fps: fps);
+  final s = footage ? alignSettingsToFrames(settings) : settings;
+  return (
+    parts: parts,
+    starts: stitchedStarts(parts, s, fps: fps),
+    overlap: s.join == JoinMode.crossfade ? crossfadeSeconds(parts, s, fps: fps) : 0,
+    length: stitchedDuration(parts, s, fps: fps),
+  );
+}
+
 /// Whether [segs] are in time order without overlapping, so reading the
 /// source once from start to end serves every part as it's needed. Otherwise
 /// a single read would have to hold everything between parts in memory.

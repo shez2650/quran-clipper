@@ -52,8 +52,6 @@ class _ExportScreenState extends State<ExportScreen> {
   Timer? _stallTimer;
   bool _stalled = false;
 
-  bool get _canUseFootage => project.videoPath != null || project.sourceUrl != null;
-
   /// The whole file going straight through the reverb, with no cutting.
   bool get _keepOriginal => project.keepOriginal;
   bool get _reverbOnly => !_keepOriginal && project.reverbOnly;
@@ -62,7 +60,7 @@ class _ExportScreenState extends State<ExportScreen> {
   void initState() {
     super.initState();
     if (_reverbOnly) s = s.forWholeFile();
-    if (s.video == VideoMode.original && !_canUseFootage) s.video = VideoMode.stillImage;
+    if (s.video == VideoMode.original && !project.canUseFootage) s.video = VideoMode.stillImage;
     if (s.imagePath != null && !File(s.imagePath!).existsSync()) s.imagePath = null;
     _fitBitrate();
   }
@@ -383,10 +381,10 @@ class _ExportScreenState extends State<ExportScreen> {
                       for (final v in VideoMode.values)
                         RadioListTile<VideoMode>(
                           value: v,
-                          enabled: v != VideoMode.original || _canUseFootage,
+                          enabled: v != VideoMode.original || project.canUseFootage,
                           contentPadding: EdgeInsets.zero,
                           title: Text(v.label),
-                          subtitle: Text(v == VideoMode.original && !_canUseFootage
+                          subtitle: Text(v == VideoMode.original && !project.canUseFootage
                               ? 'This source has no picture'
                               : v == VideoMode.original && project.videoPath == null
                                   ? '${_videoDescription(v)} (video will be downloaded)'

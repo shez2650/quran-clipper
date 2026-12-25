@@ -35,6 +35,17 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
 
 Projects save automatically. On a computer, exports go to `Downloads/Quran Clipper`. On Android, use **Save** or **Share** after exporting: exports stay inside the app until you do, and deleting the project deletes them too.
 
+## Ayah timings (prototype)
+
+Press the book icon above the parts (or `T`) to note which ayah is recited when. Only references such as 2:255 are kept, never wording or translations, and your parts and audio are not changed.
+
+1. Where the first ayah begins, press **Choose reference** and enter its surah and ayah.
+2. Play, and as each one starts press **Next ayah**, **Repeat** or, where a caption should be empty, **Blank**.
+3. Go back to any cue to correct when it starts. The others stay where they are.
+4. Press **Sheet** to check the times on the final timeline, then copy or save them as text.
+
+Trimming or deleting a part flags the timings it affects, and the sheet says where a crossfade makes two references overlap. On a computer: `Space` play/pause, `N` next, `R` repeat, `B` blank, `S` choose reference, `↑`/`↓` previous/next cue, `[`/`]` nudge, `M` set to playhead. See [how it works](docs/ayah-timings.md).
+
 ## Masjid reverb
 
 Turn on **Masjid reverb** under Extras on the Export screen for a long, dark, wide echo with a faint shimmer, and a light clean-up of the voice before it. It adds 9 seconds at the end for the echo to ring out; a video holds its last frame for those seconds.

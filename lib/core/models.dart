@@ -23,6 +23,127 @@ class Segment {
       );
 }
 
+/// A place in the Quran by its numbers only, such as 2:255. The app never
+/// holds the wording or a translation.
+class AyahRef {
+  const AyahRef(this.surah, this.ayah);
+
+  static const surahs = 114;
+
+  final int surah;
+  final int ayah;
+
+  /// How many ayahs a surah has is not checked: counts differ between
+  /// numbering traditions, and the app has no reviewed source for them.
+  bool get isValid => surah >= 1 && surah <= surahs && ayah >= 1;
+
+  /// The ayah after this one, in the same surah.
+  AyahRef get next => AyahRef(surah, ayah + 1);
+
+  @override
+  bool operator ==(Object other) => other is AyahRef && other.surah == surah && other.ayah == ayah;
+
+  @override
+  int get hashCode => Object.hash(surah, ayah);
+
+  @override
+  String toString() => '$surah:$ayah';
+}
+
+/// One boundary on the reference track: from [sourceTime] the recording is at
+/// [ref], or the caption is blank. It holds until the next cue in the same
+/// part, or the end of the part, so moving one boundary never moves another.
+///
+/// Reciting an ayah again is another cue with an [id] of its own. Cues belong
+/// to a part ([segmentId]) and keep the recording's own times, so they go
+/// wherever their part goes and never change it. See core/ayah_timing.dart
+/// for where they land on the final timeline.
+class AyahCue {
+  const AyahCue({
+    required this.id,
+    required this.segmentId,
+    required this.sourceTime,
+    this.ref,
+    this.label = '',
+    this.checkedStart,
+    this.checkedEnd,
+  });
+
+  /// A new cue in [part], checked against the part as it is cut now.
+  AyahCue.mark(Segment part, double sourceTime, AyahRef? ref, {String label = ''})
+      : this(
+          id: newId(),
+          segmentId: part.id,
+          sourceTime: sourceTime,
+          ref: ref,
+          label: label,
+          checkedStart: part.start,
+          checkedEnd: part.end,
+        );
+
+  final String id;
+  final String segmentId;
+
+  /// Seconds into the source recording, like [Segment.start].
+  final double sourceTime;
+
+  /// Null for a blank: the audio carries on with no caption.
+  final AyahRef? ref;
+
+  /// The editor's own note, such as "second half".
+  final String label;
+
+  /// How the part was cut when the editor last placed or checked this cue. A
+  /// part cut differently since may have changed what the cue covers.
+  final double? checkedStart, checkedEnd;
+
+  bool get isBlank => ref == null;
+
+  /// The same cue at [sourceTime] in [part], checked against its cut now.
+  AyahCue placedIn(Segment part, double sourceTime) => AyahCue(
+        id: id,
+        segmentId: part.id,
+        sourceTime: sourceTime,
+        ref: ref,
+        label: label,
+        checkedStart: part.start,
+        checkedEnd: part.end,
+      );
+
+  AyahCue withRef(AyahRef? ref, {required String label}) => AyahCue(
+        id: id,
+        segmentId: segmentId,
+        sourceTime: sourceTime,
+        ref: ref,
+        label: label,
+        checkedStart: checkedStart,
+        checkedEnd: checkedEnd,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'segmentId': segmentId,
+        'sourceTime': sourceTime,
+        'surah': ref?.surah,
+        'ayah': ref?.ayah,
+        'label': label,
+        'checkedStart': checkedStart,
+        'checkedEnd': checkedEnd,
+      };
+
+  factory AyahCue.fromJson(Map<String, dynamic> j) => AyahCue(
+        id: j['id'] as String,
+        segmentId: j['segmentId'] as String,
+        sourceTime: (j['sourceTime'] as num).toDouble(),
+        ref: j['surah'] == null && j['ayah'] == null
+            ? null
+            : AyahRef((j['surah'] as num).toInt(), (j['ayah'] as num).toInt()),
+        label: (j['label'] as String?) ?? '',
+        checkedStart: (j['checkedStart'] as num?)?.toDouble(),
+        checkedEnd: (j['checkedEnd'] as num?)?.toDouble(),
+      );
+}
+
 class Project {
   Project({
     required this.id,
@@ -36,9 +157,11 @@ class Project {
     this.reverbOnly = false,
     this.keepOriginal = false,
     List<Segment>? segments,
+    List<AyahCue>? cues,
     DateTime? created,
     DateTime? updated,
   })  : segments = segments ?? [],
+        cues = cues ?? [],
         created = created ?? DateTime.now(),
         updated = updated ?? DateTime.now();
 
@@ -71,6 +194,10 @@ class Project {
   /// Copy the source bytes without rendering, effects or trimming.
   bool keepOriginal;
   List<Segment> segments;
+
+  /// The ayah reference track, in no particular order. Cues of a part that
+  /// was deleted are kept, to be reviewed or to return with it on undo.
+  List<AyahCue> cues;
   final DateTime created;
   DateTime updated;
 
@@ -78,6 +205,9 @@ class Project {
 
   /// Whether the source's length is known, which using the whole file needs.
   bool get canUseWholeFile => duration > 0;
+
+  /// Whether an export can use the picture: it's here, or can be fetched.
+  bool get canUseFootage => videoPath != null || sourceUrl != null;
 
   /// Skips marking: the whole source becomes one part.
   void useWholeFile() {
@@ -112,6 +242,8 @@ class Project {
         'reverbOnly': reverbOnly,
         'keepOriginal': keepOriginal,
         'segments': segments.map((s) => s.toJson()).toList(),
+        // Left out when there are none, so projects without them stay as they were.
+        if (cues.isNotEmpty) 'cues': cues.map((c) => c.toJson()).toList(),
         'created': created.toIso8601String(),
         'updated': updated.toIso8601String(),
       };
@@ -129,6 +261,9 @@ class Project {
         keepOriginal: j['keepOriginal'] as bool? ?? false,
         segments: ((j['segments'] as List?) ?? [])
             .map((e) => Segment.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        cues: ((j['cues'] as List?) ?? [])
+            .map((e) => AyahCue.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(),
         created: DateTime.tryParse(j['created'] as String? ?? ''),
         updated: DateTime.tryParse(j['updated'] as String? ?? ''),

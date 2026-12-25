@@ -16,6 +16,8 @@ import 'package:quran_clipper/services/youtube_service.dart';
 import 'package:quran_clipper/ui/home_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'ayah_fixture.dart';
+
 class _Paths extends Fake with MockPlatformInterfaceMixin implements PathProviderPlatform {
   _Paths(this.docs, this.support);
   final String? docs;
@@ -145,6 +147,47 @@ void main() {
       expect(ProjectStore.isValidId('A-b_9'), isTrue);
       expect(() => ProjectStore.instance.save(_project('../escape')), throwsArgumentError);
       expect(() => ProjectStore.instance.deleteById('..'), throwsArgumentError);
+    });
+
+    test('a project from before ayah timings opens and saves unchanged', () async {
+      final store = ProjectStore.instance;
+      final file = File(p.join((await store.createDir('legacy')).path, 'project.json'));
+      final old = {
+        'id': 'legacy',
+        'title': 'Before timings',
+        'audioPath': '/nowhere/a.m4a',
+        'videoPath': null,
+        'videoHeight': null,
+        'videoRequestedHeight': null,
+        'sourceUrl': 'https://example.com/v',
+        'duration': 60.5,
+        'reverbOnly': false,
+        'keepOriginal': false,
+        'segments': [
+          {'id': 's1', 'start': 1.25, 'end': 20.0, 'label': 'One'},
+          {'id': 's2', 'start': 30.0, 'end': 41.5, 'label': ''},
+        ],
+        'created': '2026-01-01T00:00:00.000',
+        'updated': '2026-01-02T00:00:00.000',
+      };
+      await file.writeAsString(jsonEncode(old));
+      await store.load();
+      expect(store.projects.single.cues, isEmpty);
+      await store.save(store.projects.single);
+      final saved = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      expect(saved..remove('updated'), old..remove('updated'));
+    });
+
+    test('ayah timings survive closing the app, repeats and blanks included', () async {
+      final project = ayahFixture();
+      final cues = jsonEncode(project.toJson()['cues']);
+      await ProjectStore.instance.save(project);
+      await ProjectStore.init();
+      final back = ProjectStore.instance.projects.single;
+      expect(jsonEncode(back.toJson()['cues']), cues);
+      expect([for (final c in back.cues) '${c.id} ${c.ref ?? 'blank'}'],
+          ['one 2:255', 'two 2:255', 'pause blank', 'three 2:255', 'next 2:256']);
+      expect([for (final s in back.segments) (s.id, s.start, s.end)], [('a', 10.0, 40.0), ('b', 100.0, 120.0)]);
     });
 
     test('a project is only loaded from the folder named after it', () async {

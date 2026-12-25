@@ -658,6 +658,7 @@ void main() {
       expect(mimeTypeFor('/x/a.m2ts'), 'video/mp2t');
       expect(mimeTypeFor('/x/a.flv'), 'video/x-flv');
       expect(mimeTypeFor('/x/a.m4v'), 'video/mp4');
+      expect(mimeTypeFor('/x/a.txt'), 'text/plain');
       expect(mimeTypeFor('/x/a'), 'application/octet-stream');
     });
 
