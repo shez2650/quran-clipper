@@ -572,7 +572,10 @@ void main() {
         ffmpeg.onRun = (args, cancel) async {
           if (ffmpeg.runs.length != 2) return;
           final hold = Completer<void>();
-          cancel!.onCancel = () => hold.completeError(CancelledException());
+          cancel!.onCancel = () {
+            if (!hold.isCompleted) hold.completeError(CancelledException());
+          };
+          if (cancel.cancelled) throw CancelledException();
           await hold.future;
         };
         await show(t, project(threeParts()));
