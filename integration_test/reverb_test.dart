@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:quran_clipper/core/join_excerpt.dart';
 import 'package:quran_clipper/core/models.dart';
 import 'package:quran_clipper/core/render.dart';
 import 'package:quran_clipper/platform/ffmpeg_runner.dart';
@@ -99,6 +100,41 @@ void main() {
       File(r.videoPath!).deleteSync();
     }
   }, timeout: const Timeout(Duration(minutes: 10)));
+
+  testWidgets('each part in a file of its own, stopped part-way and finished later', (t) async {
+    final pr = project('separate test ${newId()}', parts: [
+      Segment(id: 'a', start: 6, end: 8, label: 'سورة الملك 🕌'),
+      Segment(id: 'b', start: 1, end: 4, label: 'Same'),
+      Segment(id: 'c', start: 100, end: 105, label: 'Same'),
+      Segment(id: 'd', start: 10, end: 11),
+    ]);
+    // Two seconds with the volume evened out is what FLAC needs help with.
+    for (final s in [ExportSettings(format: AudioFormat.flac, normalize: true), ExportSettings(masjidReverb: true, fadeEdges: true)]) {
+      Exporter exporter(CancelHandle cancel, {void Function(String)? onStatus}) =>
+          Exporter(onStatus: onStatus ?? (_) {}, onProgress: (_) {}, cancel: cancel);
+      final cancel = CancelHandle();
+      SeparateIncomplete? stopped;
+      try {
+        await exporter(cancel, onStatus: (v) {
+          if (v.startsWith('Part 2')) cancel.cancel();
+        }).runSeparate(pr, s);
+      } on SeparateIncomplete catch (e) {
+        stopped = e;
+      }
+      expect(stopped?.cancelled, isTrue);
+      expect(stopped!.tracks, hasLength(1));
+      final r = await exporter(CancelHandle()).runSeparate(pr, s, resume: stopped);
+      final ext = s.format.extension;
+      expect(Directory(r.folder).listSync().map((e) => p.basename(e.path)).toSet(),
+          {'01 - سورة الملك 🕌.$ext', '02 - Same.$ext', '03 - Same.$ext', '04 - Part 4.$ext'});
+      for (final (i, length) in [2, 3, 5, 1].indexed) {
+        expect((await ffmpeg.probe(r.tracks[i].path)).duration, closeTo(length + (s.masjidReverb ? reverbTailSeconds : 0), 0.1),
+            reason: '$ext ${i + 1}');
+      }
+      Directory(r.folder).deleteSync(recursive: true);
+    }
+    await ProjectStore.instance.delete(pr);
+  }, timeout: const Timeout(Duration(minutes: 5)));
 
   testWidgets('original footage holds the last frame for the tail', (t) async {
     final s = ExportSettings(masjidReverb: true, video: VideoMode.original, videoHeight: 180);
@@ -196,6 +232,35 @@ void main() {
     final dry = await renderPreview(project: pr, settings: ExportSettings(masjidReverb: true), withReverb: false, dir: dir);
     expect((await ffmpeg.probe(wet)).duration, closeTo(29, 0.2));
     expect((await ffmpeg.probe(dry)).duration, closeTo(20, 0.2));
+  });
+
+  testWidgets('a join previews for every way of joining, dry too', (t) async {
+    final pr = project('join preview test', parts: [
+      Segment(id: 'a', start: 400, end: 500),
+      Segment(id: 'b', start: 10, end: 11.5),
+      Segment(id: 'c', start: 100, end: 200),
+    ]);
+    for (final join in JoinMode.values) {
+      final s = ExportSettings(join: join, joinSeconds: 0.5, masjidReverb: true, normalize: join == JoinMode.gap,
+          video: join == JoinMode.fade ? VideoMode.original : VideoMode.none);
+      for (final dry in [false, true]) {
+        for (var i = 0; i < joinCount(pr); i++) {
+          final excerpt = joinExcerpt(pr, s, i, dry: dry);
+          final clock = Stopwatch()..start();
+          final path = await renderJoinPreview(project: pr, excerpt: excerpt, dir: dir);
+          debugPrint('JOIN PREVIEW ${Platform.operatingSystem}: ${join.name} dry $dry took ${clock.elapsedMilliseconds}ms');
+          expect((await ffmpeg.probe(path)).duration, closeTo(excerpt.length, 0.01), reason: '$join dry $dry');
+          File(path).deleteSync();
+        }
+      }
+    }
+    // A video can't be read from a seek point exactly, so it's read from the start.
+    expect((await ffmpeg.probe(audio)).seeksExactly, isTrue);
+    expect((await ffmpeg.probe(video)).seeksExactly, isFalse);
+    final fromVideo = Project(id: newId(), title: 'join from video', audioPath: video, duration: 20, segments: parts());
+    final excerpt = joinExcerpt(fromVideo, ExportSettings(join: JoinMode.crossfade), 1);
+    final path = await renderJoinPreview(project: fromVideo, excerpt: excerpt, dir: dir);
+    expect((await ffmpeg.probe(path)).duration, closeTo(excerpt.length, 0.01));
   });
 
   testWidgets('cancelling removes the unfinished file', (t) async {

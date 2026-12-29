@@ -84,6 +84,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
 }
 

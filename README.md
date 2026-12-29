@@ -22,18 +22,44 @@ The app isn't signed by Apple or Microsoft, so these first-run warnings are expe
    - **On Windows:** copy the video URL from your browser, click **Paste a YouTube link**, check the prefilled URL and click **Import**. No separate yt-dlp installation, PATH setup or browser extension is needed. **Also download the video** enables footage while marking; otherwise you can fetch it later by choosing **Original footage** on export.
    - YouTube can refuse private, unavailable, restricted or bot-blocked videos. The app shows the reason; try later or open a local file. The macOS app and Android APK include their YouTube download runtimes; no separate yt-dlp installation is needed. See [platform dependencies](docs/macos-android-downloader.md).
 2. **Mark the recitations.** Play until a recitation begins, press **Mark start**, then press **Mark end** when it stops. Repeat for each recitation.
-   - Drag a part's edges on the waveform, nudge them with **− / +** (hold for 1 second steps), or tap a time to type it.
-   - Reorder parts by dragging the handle. Rename them from the ⋮ menu.
+   - Drag a part's edges on the waveform, nudge them by 0.1 or 1 second with the **− / +** buttons, or tap a time to type it.
+   - Reorder parts by dragging the handle, or with **Move up** and **Move down** in the ⋮ menu. Rename them there too.
    - **Preview all** plays the parts back to back.
-   - On a computer: `Space` play/pause, `I`/`O` mark start/end, `←`/`→` seek, `,`/`.` fine seek, `+`/`−` zoom, `P` preview, `Ctrl/⌘ Z` undo.
+   - On a computer: `Space` play/pause, `I`/`O` mark start/end, `←`/`→` seek, `,`/`.` fine seek, `+`/`−` zoom, `P` preview, `Alt ↑`/`Alt ↓` move the selected part, `Ctrl/⌘ Z` undo.
 3. **Export.** Choose:
+   - **Save as:** one joined file (default), or [separate files](#separate-files), one for each part.
    - **Audio format:** MP3 (default), M4A, Opus, WAV or FLAC.
    - **Between parts:** hard cut (default), fade, crossfade or a silent gap, with an adjustable length.
-   - **Extras:** volume levelling, a fade at the start and end, and [masjid reverb](#masjid-reverb).
-   - **Video:** none, a still image or title card, or the original footage.
+     - **Hear a join** plays about 3 seconds either side of a join as the export will have it, with its gap, fade or crossfade and any reverb, without exporting the whole recording. Pick a join or step through them with the arrows, **Repeat** it, and switch between **As exported** and **Dry** (the parts back to back with nothing added). With **Normalise final audio** on, the preview's loudness is only approximate, because the export adjusts the overall loudness of the whole recording.
+   - **Extras:** final audio normalisation, a fade at the start and end, and [masjid reverb](#masjid-reverb).
+     - **Normalise final audio** adjusts the overall loudness of the whole export. It doesn't match parts to each other, so quiet parts may still sound quieter.
+   - **Video:** none, a still image or title card, or the original footage. A still image or title card can be landscape 16:9 (854 × 480, 1280 × 720 or 1920 × 1080) or portrait 9:16 (480 × 854, 720 × 1280 or 1080 × 1920); **Preview at phone size** shows the frame before you export. Your own picture is never cropped or stretched: if its shape is different, the space left over is black. Original footage keeps its own shape.
    - **Make these my defaults** saves your choices.
 
-Projects save automatically. On a computer, exports go to `Downloads/Quran Clipper`. On Android, use **Save** or **Share** after exporting: exports stay inside the app until you do, and deleting the project deletes them too.
+Projects save automatically and are listed on the first screen, most recent first. Search there by a project's title or the name of one of its parts, in English or Arabic (tashkeel is ignored), and use a project's ⋮ menu to rename or delete it. On a computer, exports go to `Downloads/Quran Clipper`. On Android, use **Save** or **Share** after exporting: exports stay inside the app until you do, and deleting the project deletes them too.
+
+**Previous exports**, in a project's ⋮ menu and on its Export screen, lists every finished file so you can save, share or open it later without exporting again. If a file was moved, deleted or replaced since, it says so.
+
+## Ayah timings (prototype)
+
+Press the book icon above the parts (or `T`) to note which ayah is recited when. Only references such as 2:255 are kept, never wording or translations, and your parts and audio are not changed.
+
+1. Where the first ayah begins, press **Choose reference** and enter its surah and ayah.
+2. Play, and as each one starts press **Next ayah**, **Repeat** or, where a caption should be empty, **Blank**.
+3. Go back to any cue to correct when it starts. The others stay where they are.
+4. Press **Sheet** to check the times on the final timeline, then copy or save them as text.
+
+Trimming or deleting a part flags the timings it affects, and the sheet says where a crossfade makes two references overlap. On a computer: `Space` play/pause, `N` next, `R` repeat, `B` blank, `S` choose reference, `↑`/`↓` previous/next cue, `[`/`]` nudge, `M` set to playhead. See [how it works](docs/ayah-timings.md).
+
+## Separate files
+
+Choose **Separate files** at the top of the Export screen to get a numbered audio file for each part instead of one joined recitation, for a revision set or an archive. Every export starts on **One joined file**, whatever your saved defaults are.
+
+- **Check first.** The names, order and lengths are listed before you start: `01 - Al-Fatiha.mp3`, `02 - Al-Fatiha.mp3`, `03 - Part 3.mp3`. The number keeps them in order and apart when labels repeat, a part without a label is called `Part 3`, and very long labels are shortened. Go back to the parts to rename or reorder them.
+- **What applies.** The format, final audio normalisation, edge fades (on files longer than a second) and masjid reverb are done to each file on its own, so every file gets its own 9-second echo. Transitions between parts and video aren't used.
+- **If it stops.** Files are made one at a time. If you cancel, or something goes wrong, the finished ones are kept, and **Make the missing files** carries on from there.
+- **On a computer** they are saved in a new folder named after the project in `Downloads/Quran Clipper`, with **Open folder** when it's done. If that folder exists, the new one is numbered: `Al-Mulk (2)`.
+- **On Android**, **Save all to a folder** asks once where to save and makes a new folder there for the whole set. **Share all** sends them all to another app together.
 
 ## Masjid reverb
 
@@ -47,11 +73,13 @@ Exports with it on are named `Title (masjid reverb).mp3`, so they don't get mixe
 
 ### Just add reverb
 
-To put a whole file through the reverb with no cutting, choose **Just add reverb** after picking the file or link. You get the same Amount, Sparkle and preview, the preview being the last 20 seconds of the file, along with the audio format, volume, video and YouTube options. **Clip instead** at the top switches to marking parts by hand. The project stays in your list and reopens on this screen.
+To put a whole file through the reverb with no cutting, choose **Just add reverb** after picking the file or link. You get the same Amount, Sparkle and preview, the preview being the last 20 seconds of the file, along with the audio format, **Normalise final audio**, fade, video and YouTube options. **Clip instead** at the top switches to marking parts by hand. The project stays in your list and reopens on this screen.
 
 ## YouTube upload (one-time setup)
 
 Uploading uses your own free Google API project, so the app never sees your password.
+
+You can skip this if you publish from YouTube Studio yourself: after exporting a video, press **Copy YouTube description** and paste it there. It has the source link and the chapters of that finished video, and copying works offline without signing in. Chapters are left out when YouTube would ignore them (it needs at least three, each 10 seconds or longer).
 
 1. In [Google Cloud Console](https://console.cloud.google.com/projectcreate), create a project called "Quran Clipper".
 2. Enable the [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com).
@@ -97,6 +125,7 @@ Keep a backup of the key. Without it, future APKs can't install over an existing
 | YouTube download | Bundled yt-dlp + Deno on Windows/macOS; packaged yt-dlp/Python/QuickJS on Android |
 | Google sign-in | Loopback OAuth (`googleapis_auth`), the same flow on every device |
 | Upload | YouTube Data API v3 (`googleapis`), resumable upload |
+| Previous exports | One small JSON receipt per finished file in the project's `receipts` folder ([lib/core/export_receipt.dart](lib/core/export_receipt.dart)), separate from `project.json`. Each holds the file's size, time and SHA-256, and a file is only opened, saved or shared while it still matches. Files in the project's own `exports` folder are listed even without one; files in the shared Downloads folder never are, as they could be another project's |
 
 Windows downloader versions, source, licenses, update steps and clean-runner verification are documented in [Windows downloader packaging](docs/windows-downloader.md). Browser URL drag-and-drop is not supported; use the clipboard-prefilled link form.
 

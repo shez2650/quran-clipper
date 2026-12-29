@@ -164,6 +164,26 @@ List<double> stitchedStarts(List<Segment> segs, ExportSettings s, {int? fps}) {
   return out;
 }
 
+/// The finished recitation as an export with [settings] lays it out: the
+/// parts as they are really cut ([exportSegments]), where each one starts,
+/// how long neighbours overlap (crossfades only), and the whole length.
+({List<Segment> parts, List<double> starts, double overlap, double length}) finalTimeline(
+  List<Segment> segments,
+  ExportSettings settings, {
+  double sourceDuration = 0,
+}) {
+  final footage = settings.video == VideoMode.original;
+  final fps = footage ? videoFrameRate : null;
+  final parts = exportSegments(segments, sourceDuration, fps: fps);
+  final s = footage ? alignSettingsToFrames(settings) : settings;
+  return (
+    parts: parts,
+    starts: stitchedStarts(parts, s, fps: fps),
+    overlap: s.join == JoinMode.crossfade ? crossfadeSeconds(parts, s, fps: fps) : 0,
+    length: stitchedDuration(parts, s, fps: fps),
+  );
+}
+
 /// Whether [segs] are in time order without overlapping, so reading the
 /// source once from start to end serves every part as it's needed. Otherwise
 /// a single read would have to hold everything between parts in memory.
@@ -290,6 +310,34 @@ List<Segment> clampToSource(List<Segment> segs, double sourceDuration) => [
         ),
     ];
 
+/// The stretch of a render that is kept, for hearing one place in a longer
+/// recording: everything is rendered from before it, so echoes and levels
+/// have built up by then as they would have in the whole recording, and only
+/// this much is written.
+class AudioWindow {
+  const AudioWindow({required this.start, required this.length, this.fadeIn, this.fadeOut});
+
+  /// Where it starts in the render, and how long it is, in seconds.
+  final double start;
+  final double length;
+
+  /// The whole recording's own edge fades, where they reach into the window:
+  /// how long the one from the start of the render is, and where the closing
+  /// one starts in the render and its length.
+  final double? fadeIn;
+  final (double at, double length)? fadeOut;
+
+  /// Its ends are de-clicked, as it starts and stops mid-sound.
+  String get _filters => [
+        if (fadeIn case final d?) 'afade=t=in:d=${_n(d)}',
+        if (fadeOut case (final at, final d)) 'afade=t=out:st=${_n(at)}:d=${_n(d)}',
+        'atrim=start=${start.toStringAsFixed(6)}:end=${(start + length).toStringAsFixed(6)}',
+        'asetpts=PTS-STARTPTS',
+        'afade=t=in:d=${_n(declickSeconds)}',
+        'afade=t=out:st=${_n(max(0, length - declickSeconds))}:d=${_n(declickSeconds)}',
+      ].join(',');
+}
+
 /// Per-part audio chains plus the join, ending in the label [aout]. With the
 /// reverb on, [engine] is required and the impulse responses start at input
 /// [irInput].
@@ -300,6 +348,9 @@ List<Segment> clampToSource(List<Segment> segs, double sourceDuration) => [
 /// is cut from the source's own timeline: sound that starts late, or has a
 /// hole, stays silent where it really is silent instead of being pulled
 /// forward, so it stays in step with the picture cut from the same times.
+///
+/// With a [window] only that stretch comes out, and the fades at the very
+/// start and end are the window's own ([segs] is then not the whole recording).
 String audioGraph(
   List<Segment> segs,
   ExportSettings s, {
@@ -308,6 +359,7 @@ String audioGraph(
   int irInput = 1,
   List<double>? seekOffsets,
   int? fps,
+  AudioWindow? window,
 }) {
   final parts = <String>[];
   final n = segs.length;
@@ -377,9 +429,17 @@ String audioGraph(
   }
 
   final post = <String>[];
-  if (s.normalize) post.add('loudnorm=I=-16:TP=-1.5:LRA=11,aresample=$renderSampleRate');
   final total = stitchedDuration(segs, s, fps: fps);
-  if (s.fadeEdges && total > 1) {
+  if (s.normalize) {
+    post.add('loudnorm=I=-16:TP=-1.5:LRA=11,aresample=$renderSampleRate');
+    // Up to three seconds loudnorm measures it all and lets go of it in one
+    // piece, which past 65,535 samples is more than a FLAC file can start
+    // with. The same samples in smaller pieces are fine.
+    if (s.format == AudioFormat.flac && total < 3.5) post.add('asetnsamples=n=4096:p=0');
+  }
+  if (window != null) {
+    post.add(window._filters);
+  } else if (s.fadeEdges && total > 1) {
     final d = min(edgeFadeSeconds, total / 4);
     post.add('afade=t=in:d=${_n(d)},afade=t=out:st=${_n(total - d)}:d=${_n(d)}');
   } else if (s.masjidReverb && total > reverbTailFadeSeconds) {
@@ -704,8 +764,9 @@ bool readsExactlyFromSeek({
 /// where it starts, instead of decoding the whole source once and holding
 /// everything between parts in memory. [seekEachPart] overrides the choice:
 /// the reverb preview sets it to skip straight to the stretch it plays, and
-/// false always reads from the start. Pass [fps] for the sound of an export
-/// with footage (see [audioGraph]).
+/// false always reads from the start. [readFrom] gives the second to start
+/// reading each part from, whatever the rest would choose. Pass [fps] for the sound of an export with
+/// footage, and [window] to keep only one stretch (see [audioGraph]).
 List<String> buildAudioArgs({
   required String input,
   required List<Segment> segments,
@@ -713,18 +774,21 @@ List<String> buildAudioArgs({
   required String output,
   ReverbRig? reverb,
   bool? seekEachPart,
+  List<double>? readFrom,
   int? fps,
+  AudioWindow? window,
 }) {
   final late = seekEachPart == null && seeksToLateCut(input, segments, fps: fps);
   final separate = seekEachPart ?? (late || !playsInSourceOrder(segments));
   // A late cut seeks to a whole second. That is a whole number of samples at
   // any sample rate, so the cut falls on the same sample as when reading from
   // the start; a seek point between two samples can move it by one.
-  final offsets = !separate
-      ? null
-      : late
-          ? [(segments.single.start - seekPreRollSeconds).floorToDouble()]
-          : [for (final s in segments) max(0.0, s.start - seekPreRollSeconds)];
+  final offsets = readFrom ??
+      (!separate
+          ? null
+          : late
+              ? [(segments.single.start - seekPreRollSeconds).floorToDouble()]
+              : [for (final s in segments) max(0.0, s.start - seekPreRollSeconds)]);
   return [
     '-y', '-hide_banner',
     if (offsets == null)
@@ -735,7 +799,7 @@ List<String> buildAudioArgs({
     if (settings.masjidReverb) ...reverb!.inputArgs(settings),
     '-filter_complex',
     audioGraph(segments, settings,
-        engine: reverb?.engine, irInput: offsets?.length ?? 1, seekOffsets: offsets, fps: fps),
+        engine: reverb?.engine, irInput: offsets?.length ?? 1, seekOffsets: offsets, fps: fps, window: window),
     '-map', '[aout]',
     '-vn', '-map_metadata', '-1',
     ...audioEncoderArgs(settings.format, settings.bitrateKbps),
@@ -840,8 +904,25 @@ List<String> buildFootageJoinArgs({
       output,
     ];
 
+/// The exact pixels of a still-image video at [resolution] (480, 720 or
+/// 1080): its short side, with the long side 16:9 to it, rounded to the
+/// nearest even number because H.264 with yuv420p needs even sides.
+///
+/// Landscape: 854x480, 1280x720, 1920x1080. Portrait: 480x854, 720x1280,
+/// 1080x1920.
+({int width, int height}) stillFrameSize(int resolution, VideoOrientation orientation) {
+  final long = (resolution * 16 / 9 / 2).round() * 2;
+  return switch (orientation) {
+    VideoOrientation.landscape => (width: long, height: resolution),
+    VideoOrientation.portrait => (width: resolution, height: long),
+  };
+}
+
 /// Put an already-rendered [audio] file under a still [image]. [copyAudio]
 /// (by default for M4A exports) keeps AAC sound as it is.
+///
+/// The exporter gives an [image] already drawn at [stillFrameSize]. Any other
+/// is fitted whole inside the frame, in its own proportions, on black.
 List<String> buildStillImageArgs({
   required String image,
   required String audio,
@@ -850,15 +931,16 @@ List<String> buildStillImageArgs({
   required String output,
   bool? copyAudio,
 }) {
-  final h = settings.videoHeight;
-  final w = (h * 16 / 9).round() ~/ 2 * 2;
+  final (width: w, height: h) = stillFrameSize(settings.videoHeight, settings.orientation);
   final copy = copyAudio ?? settings.format == AudioFormat.m4a;
   return [
     '-y', '-hide_banner',
     '-loop', '1', '-framerate', '2', '-i', image,
     '-i', audio,
     '-filter_complex',
-    '[0:v]scale=$w:$h:force_original_aspect_ratio=decrease,'
+    // Fitted by hand, to even sides of at least 2: a very long, thin picture
+    // would otherwise be rounded down to no height or width at all.
+    "[0:v]scale=w='max(2,2*round(min($w,$h*iw/ih)/2))':h='max(2,2*round(min($h,$w*ih/iw)/2))',"
         'pad=$w:$h:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[v]',
     '-map', '[v]', '-map', '1:a',
     '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'stillimage', '-r', '2',

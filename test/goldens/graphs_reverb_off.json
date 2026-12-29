@@ -300,7 +300,7 @@
   "-i",
   "a.mp3",
   "-filter_complex",
-  "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[v]",
+  "[0:v]scale=w='max(2,2*round(min(1280,720*iw/ih)/2))':h='max(2,2*round(min(720,1280*ih/iw)/2))',pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[v]",
   "-map",
   "[v]",
   "-map",

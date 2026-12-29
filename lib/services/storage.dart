@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/export_receipt.dart';
 import '../core/models.dart';
 
 /// Where the Google client secret and sign-in tokens are kept.
@@ -208,8 +209,18 @@ class SettingsStore extends ChangeNotifier {
   set youtubeCategory(String v) => _prefs.setString('youtubeCategory', v);
 }
 
+/// There is no saved project [id]: it was deleted, in the app or outside it.
+class ProjectMissing implements Exception {
+  const ProjectMissing(this.id);
+  final String id;
+
+  @override
+  String toString() => 'ProjectMissing: $id';
+}
+
 /// Projects live in `<app documents>/Quran Clipper/projects/<id>/project.json`
-/// alongside any downloaded media and exports.
+/// alongside any downloaded media, exports (on a phone) and a receipt for
+/// each finished export.
 class ProjectStore extends ChangeNotifier {
   ProjectStore._(this.root, {this.temporary = false});
   static late ProjectStore instance;
@@ -261,6 +272,13 @@ class ProjectStore extends ChangeNotifier {
   /// Deleted for good: later saves are dropped instead of bringing it back.
   final _deleted = <String>{};
 
+  /// The latest title each project was given by [rename], and how many times
+  /// that has happened, so an older save can tell that it missed one.
+  final _renames = <String, ({int count, String title})>{};
+
+  /// Goes up whenever a finished export has been recorded.
+  final exportsRecorded = ValueNotifier(0);
+
   static void _checkId(String id) {
     if (!isValidId(id)) throw ArgumentError.value(id, 'id', 'Not a valid project id');
   }
@@ -299,12 +317,25 @@ class ProjectStore extends ChangeNotifier {
     return dir;
   }
 
+  /// What is saved for project [id]. Only an ordinary file in the project's
+  /// own folder (see [_checkContained]) that names it as its own is trusted.
+  Future<Map<String, dynamic>> _read(String id) async {
+    final dir = dirFor(id);
+    await _checkContained(dir, id);
+    final f = File(p.join(dir.path, 'project.json'));
+    final type = await FileSystemEntity.type(f.path, followLinks: false);
+    if (type == FileSystemEntityType.notFound) throw ProjectMissing(id);
+    if (type != FileSystemEntityType.file) throw FileSystemException('The saved project is not an ordinary file', f.path);
+    final json = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+    if (json['id'] != id) throw FormatException('It says it is project "${json['id']}"');
+    return json;
+  }
+
   /// Reads every project. A folder is only trusted when it really is a
   /// folder in [root] (not a link to one elsewhere) and the project inside
   /// names it as its own: anything else is skipped and left untouched.
   Future<void> load() async {
     final found = <Project>[];
-    final rootReal = await root.resolveSymbolicLinks();
     await for (final e in root.list(followLinks: false)) {
       final name = p.basename(e.path);
       if (e is Link) {
@@ -312,16 +343,10 @@ class ProjectStore extends ChangeNotifier {
         continue;
       }
       if (e is! Directory || !isValidId(name)) continue;
-      final f = File(p.join(e.path, 'project.json'));
       try {
-        if (!p.equals(await e.resolveSymbolicLinks(), p.join(rootReal, name))) continue;
-        if (await FileSystemEntity.type(f.path, followLinks: false) != FileSystemEntityType.file) continue;
-        final project = Project.fromJson(jsonDecode(await f.readAsString()) as Map<String, dynamic>);
-        if (project.id != name) {
-          debugPrint('Skipping ${e.path}: it says it is project "${project.id}"');
-          continue;
-        }
-        found.add(project);
+        found.add(Project.fromJson(await _read(name)));
+      } on ProjectMissing {
+        // A folder with no project saved in it.
       } catch (err) {
         debugPrint('Skipping broken project ${e.path}: $err');
       }
@@ -338,6 +363,40 @@ class ProjectStore extends ChangeNotifier {
     _checkId(id);
     if (_deleted.contains(id) || _deleting.contains(id)) throw StateError('Project $id was deleted');
     return _ownDir(id);
+  }
+
+  /// Where a phone's exports go: a folder in the project that holds nothing
+  /// else.
+  Directory exportsDirFor(String id) => Directory(p.join(dirFor(id).path, 'exports'));
+
+  Future<Directory> createExportsDir(String id) async {
+    await createDir(id);
+    return _createFolder(id, 'exports');
+  }
+
+  /// The exports folder of project [id], as long as it really is one (see
+  /// [_ownFolder]).
+  Future<Directory?> ownExportsDir(String id) => _ownFolder(id, 'exports');
+
+  /// The folder [name] directly inside project [id]'s own. Null when there is
+  /// none, or when it or the project's folder links somewhere else.
+  Future<Directory?> _ownFolder(String id, String name) async {
+    try {
+      final dir = Directory(p.join(dirFor(id).path, name));
+      if (await FileSystemEntity.type(dir.path, followLinks: false) != FileSystemEntityType.directory) return null;
+      final real = await dir.resolveSymbolicLinks();
+      return p.equals(real, p.join(await root.resolveSymbolicLinks(), id, name)) ? dir : null;
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  /// Like [_ownFolder], but creates it if needed.
+  Future<Directory> _createFolder(String id, String name) async {
+    final dir = Directory(p.join((await _ownDir(id)).path, name));
+    if (await FileSystemEntity.isLink(dir.path)) throw _linked(dir.path);
+    await dir.create();
+    return await _ownFolder(id, name) ?? (throw _linked(dir.path));
   }
 
   /// Runs [fn] after everything already queued for project [id].
@@ -361,19 +420,58 @@ class ProjectStore extends ChangeNotifier {
     if (_deleted.contains(id)) return Future.value();
     project.updated = DateTime.now();
     // What the project is now, not when this save gets its turn.
-    final json = const JsonEncoder.withIndent('  ').convert(project.toJson());
-    return _enqueue(id, () => _write(project, json));
+    final json = project.toJson();
+    final renames = _renames[id]?.count;
+    return _enqueue(id, () async {
+      if (_deleted.contains(id)) return;
+      final renamed = _renames[id];
+      if (renamed != null && renamed.count != renames) {
+        // Renamed since: that must not be undone, by this save or by the next
+        // one of a copy of the project that still has the old title.
+        if (project.title == json['title']) project.title = renamed.title;
+        json['title'] = renamed.title;
+      }
+      await _write(id, json);
+      projects.removeWhere((e) => e.id == id);
+      projects.insert(0, project);
+      notifyListeners();
+    });
   }
 
-  Future<void> _write(Project project, String json) async {
-    if (_deleted.contains(project.id)) return;
-    final dir = await _ownDir(project.id);
-    final f = File(p.join(dir.path, 'project.json'));
-    final tmp = File(p.join(dir.path, 'project.${newId()}.tmp'));
+  /// Gives project [id] a new title and changes nothing else that is saved
+  /// for it, not even its place in the list. Edits that aren't saved stay
+  /// that way. The project itself only changes once the new title is saved:
+  /// if that fails it keeps the old one, and the error is passed on to be
+  /// shown.
+  Future<void> rename(String id, String title) {
+    _checkId(id);
+    final name = title.trim();
+    if (name.isEmpty) throw ArgumentError.value(title, 'title', 'A project needs a title');
+    return _enqueue(id, () async {
+      await _write(id, await _read(id)..['title'] = name);
+      _renames[id] = (count: (_renames[id]?.count ?? 0) + 1, title: name);
+      projects.where((e) => e.id == id).firstOrNull?.title = name;
+      notifyListeners();
+    });
+  }
+
+  /// Replaces the project.json of [id] in one step, or not at all.
+  Future<void> _write(String id, Map<String, dynamic> json) async {
+    final dir = await _ownDir(id);
+    await _writeWhole(
+      File(p.join(dir.path, 'project.json')),
+      const JsonEncoder.withIndent('  ').convert(json),
+    );
+  }
+
+  /// Writes [f] through a temporary file next to it, so it's never there
+  /// half-written.
+  Future<void> _writeWhole(File f, String json) async {
+    final tmp = File('${p.withoutExtension(f.path)}.${newId()}.tmp');
     try {
       await tmp.writeAsString(json, flush: true);
-      // Replaces project.json itself, even if it was a link: never what a
-      // link points to.
+      // Replaces [f] itself, even if it was a link: never what a link
+      // points to.
       await tmp.rename(f.path);
     } catch (_) {
       try {
@@ -381,10 +479,79 @@ class ProjectStore extends ChangeNotifier {
       } catch (_) {}
       rethrow;
     }
-    if (_deleted.contains(project.id)) return;
-    projects.removeWhere((e) => e.id == project.id);
-    projects.insert(0, project);
-    notifyListeners();
+  }
+
+  /// Remembers a finished export, in order with the project's saves and
+  /// deletion. Each receipt is a new file and project.json isn't touched, so
+  /// exports finishing together, another copy of the app, and edits being
+  /// saved can't overwrite one another. Dropped if the project was deleted.
+  Future<void> addReceipt(ExportReceipt receipt) {
+    final id = receipt.projectId;
+    _checkId(id);
+    final json = const JsonEncoder.withIndent('  ').convert(receipt.toJson());
+    return _enqueue(id, () async {
+      if (_deleted.contains(id)) return;
+      final dir = await _createFolder(id, 'receipts');
+      await _writeWhole(File(p.join(dir.path, '${receipt.id}.json')), json);
+      exportsRecorded.value++;
+    });
+  }
+
+  /// Notes that [files], by name and size, in project [id]'s exports folder
+  /// only count together: [job] is about to put them there one after the
+  /// other. Until all of them are there none is a finished export, also if
+  /// the app is killed in between.
+  Future<void> addPending(String id, String job, Map<String, int> files) {
+    _checkId(id);
+    final json = jsonEncode(files);
+    return _enqueue(id, () async {
+      if (_deleted.contains(id)) return;
+      final dir = await _createFolder(id, 'receipts');
+      await _writeWhole(File(p.join(dir.path, '$job$_pending')), json);
+    });
+  }
+
+  /// Takes back [addPending], once all the files are there or none is.
+  Future<void> removePending(String id, String job) {
+    _checkId(id);
+    return _enqueue(id, () async {
+      final dir = await _ownFolder(id, 'receipts');
+      if (dir == null) return;
+      final f = File(p.join(dir.path, '$job$_pending'));
+      if (await f.exists()) await f.delete();
+    });
+  }
+
+  static const _pending = '.pending';
+
+  /// Every set of files noted by [addPending] and not taken back.
+  Future<List<Map<String, int>>> pending(String id) => _readEach(
+      id, _pending, (name, json) => (json as Map).map((k, v) => MapEntry(k as String, (v as num).toInt())));
+
+  /// Every file in project [id]'s receipts folder whose name ends in [ext],
+  /// read by [parse]. Any that can't be are skipped and left alone.
+  Future<List<T>> _readEach<T>(String id, String ext, T Function(String name, Object? json) parse) async {
+    final dir = await _ownFolder(id, 'receipts');
+    if (dir == null) return [];
+    final found = <T>[];
+    await for (final e in dir.list(followLinks: false)) {
+      if (e is! File || p.extension(e.path) != ext) continue;
+      try {
+        found.add(parse(p.basenameWithoutExtension(e.path), jsonDecode(await e.readAsString())));
+      } catch (err) {
+        debugPrint('Skipping broken ${e.path}: $err');
+      }
+    }
+    return found;
+  }
+
+  /// The receipts of project [id], in no particular order. Any that can't be
+  /// read, or that belong to another project, are skipped and left alone.
+  Future<List<ExportReceipt>> receipts(String id) async {
+    final exportsDir = exportsDirFor(id).path;
+    final all = await _readEach(id, '.json',
+        (name, json) => ExportReceipt.fromJson(json as Map<String, dynamic>, id: name, exportsDir: exportsDir));
+    return [...all.where((r) => r.projectId == id)];
   }
 
   /// Deletes the project and every file inside its folder. Source files
@@ -414,12 +581,13 @@ class ProjectStore extends ChangeNotifier {
   bool ownsFile(Project project, String path) => p.isWithin(dirFor(project.id).path, path);
 }
 
-/// Where finished exports go on desktop: ~/Downloads/Quran Clipper.
-Future<Directory> desktopExportDir() async {
+/// Where finished exports go on desktop: ~/Downloads/Quran Clipper. Created
+/// if needed, unless [create] is false.
+Future<Directory> desktopExportDir({bool create = true}) async {
   final downloads = await getDownloadsDirectory();
   final base = downloads ?? await getApplicationDocumentsDirectory();
   final dir = Directory(p.join(base.path, 'Quran Clipper'));
-  await dir.create(recursive: true);
+  if (create) await dir.create(recursive: true);
   return dir;
 }
 
@@ -439,6 +607,15 @@ final _reservedWindowsName = RegExp(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$', ca
 /// bytes) without cutting a character or emoji in half, no trailing dots or
 /// spaces, and never a Windows device name such as CON or LPT1.
 String safeFileName(String name, {int maxLength = 80}) {
+  final result = cleanFileName(name, maxLength: maxLength);
+  if (result.isEmpty) return 'Recitation';
+  if (_reservedWindowsName.hasMatch(result.split('.').first.trim())) return '_$result';
+  return result;
+}
+
+/// What [safeFileName] keeps of [name], for use as part of a longer file
+/// name: it can be empty, or a Windows device name.
+String cleanFileName(String name, {int maxLength = 80}) {
   final cleaned = name
       .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F\x7F]'), ' ')
       .replaceAll(RegExp(r'\s+'), ' ')
@@ -452,8 +629,5 @@ String safeFileName(String name, {int maxLength = 80}) {
     units += g.length;
     bytes += b;
   }
-  var result = out.toString().replaceAll(RegExp(r'[. ]+$'), '').trim();
-  if (result.isEmpty) return 'Recitation';
-  if (_reservedWindowsName.hasMatch(result.split('.').first.trim())) result = '_$result';
-  return result;
+  return out.toString().replaceAll(RegExp(r'[. ]+$'), '').trim();
 }

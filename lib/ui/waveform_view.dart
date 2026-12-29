@@ -165,7 +165,7 @@ class WaveformViewState extends State<WaveformView> {
     // Parts are edited in place, so their values (not the list) say whether
     // they changed.
     final signature = Object.hashAll([for (final s in widget.segments) Object.hash(s.id, s.start, s.end)]);
-    return LayoutBuilder(builder: (context, c) {
+    final view = LayoutBuilder(builder: (context, c) {
       final width = c.maxWidth;
       return Column(
         children: [
@@ -177,13 +177,16 @@ class WaveformViewState extends State<WaveformView> {
                     onPointerDown: (e) => _downX = e.localPosition.dx,
                     onPointerSignal: (e) {
                       if (e is! PointerScrollEvent) return;
-                      final ctrl = HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isMetaPressed;
-                      if (ctrl) {
-                        zoom(e.scrollDelta.dy > 0 ? 1.25 : 0.8, around: _timeAt(e.localPosition.dx, width));
-                      } else {
-                        final d = e.scrollDelta.dx.abs() > e.scrollDelta.dy.abs() ? e.scrollDelta.dx : e.scrollDelta.dy;
-                        _scrollTo(viewStart + d / width * viewSeconds);
-                      }
+                      // Claimed, so that nothing around the waveform scrolls too.
+                      GestureBinding.instance.pointerSignalResolver.register(e, (_) {
+                        final keys = HardwareKeyboard.instance;
+                        if (keys.isControlPressed || keys.isMetaPressed) {
+                          zoom(e.scrollDelta.dy > 0 ? 1.25 : 0.8, around: _timeAt(e.localPosition.dx, width));
+                        } else {
+                          final d = e.scrollDelta.dx.abs() > e.scrollDelta.dy.abs() ? e.scrollDelta.dx : e.scrollDelta.dy;
+                          _scrollTo(viewStart + d / width * viewSeconds);
+                        }
+                      });
                     },
                     child: MouseRegion(
                       cursor: SystemMouseCursors.precise,
@@ -332,6 +335,8 @@ class WaveformViewState extends State<WaveformView> {
         ],
       );
     });
+    // Time runs left to right whatever the direction of the text around it.
+    return Directionality(textDirection: TextDirection.ltr, child: view);
   }
 }
 
@@ -419,7 +424,8 @@ class _WavePainter extends CustomPainter {
     }
 
     // Time ticks.
-    final tick = _tickSpacing(viewSeconds);
+    // Far enough apart for "1:05:10" to fit between them.
+    final tick = _tickSpacing(viewSeconds, (w / 56).clamp(1, 10).toDouble());
     final tickPaint = Paint()..color = scheme.outline.withValues(alpha: 0.5);
     for (var t = (viewStart / tick).ceil() * tick; t < viewStart + viewSeconds; t += tick) {
       final tx = x(t);
@@ -434,10 +440,10 @@ class _WavePainter extends CustomPainter {
     canvas.restore();
   }
 
-  static double _tickSpacing(double span) {
+  static double _tickSpacing(double span, double most) {
     const options = [1.0, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800];
     for (final o in options) {
-      if (span / o <= 10) return o.toDouble();
+      if (span / o <= most) return o.toDouble();
     }
     return 3600;
   }

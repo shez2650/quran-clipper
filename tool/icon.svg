@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Quran Clipper</title>
+  <desc>Two pointed arches carry the echo of a recitation. Their feet turn into trim brackets around the waveform.</desc>
+  <defs>
+    <radialGradient id="ic-sky" gradientUnits="userSpaceOnUse" cx="427" cy="328" r="795">
+      <stop offset="0" stop-color="#225BEE"/>
+      <stop offset=".5" stop-color="#1638B5"/>
+      <stop offset="1" stop-color="#100854"/>
+    </radialGradient>
+    <linearGradient id="ic-portal" gradientUnits="userSpaceOnUse" x1="250" y1="462" x2="771" y2="606">
+      <stop offset="0" stop-color="#A496FF"/>
+      <stop offset=".24" stop-color="#EDE4FF"/>
+      <stop offset=".44" stop-color="#F6FCFF"/>
+      <stop offset=".74" stop-color="#75F0FF"/>
+      <stop offset="1" stop-color="#27AEFF"/>
+    </linearGradient>
+    <linearGradient id="ic-return" gradientUnits="userSpaceOnUse" x1="512" y1="235" x2="507" y2="573">
+      <stop offset="0" stop-color="#88FFFE"/>
+      <stop offset=".29" stop-color="#34DBFF"/>
+      <stop offset=".66" stop-color="#4965FF"/>
+      <stop offset="1" stop-color="#242B9E"/>
+    </linearGradient>
+    <linearGradient id="ic-west" gradientUnits="userSpaceOnUse" x1="255" y1="330" x2="391" y2="532">
+      <stop offset="0" stop-color="#F8ECFF"/>
+      <stop offset=".45" stop-color="#EADFFF" stop-opacity=".77"/>
+      <stop offset="1" stop-color="#FFF7FF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ic-east" gradientUnits="userSpaceOnUse" x1="776" y1="576" x2="561" y2="222">
+      <stop offset="0" stop-color="#80EEFF" stop-opacity="0"/>
+      <stop offset=".6" stop-color="#AFFAFF" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#FBFDFF"/>
+    </linearGradient>
+    <linearGradient id="ic-inner" gradientUnits="userSpaceOnUse" x1="350" y1="361" x2="671" y2="520">
+      <stop offset="0" stop-color="#A496FF"/>
+      <stop offset=".24" stop-color="#EDE4FF"/>
+      <stop offset=".44" stop-color="#F6FCFF"/>
+      <stop offset=".74" stop-color="#75F0FF"/>
+      <stop offset="1" stop-color="#27AEFF"/>
+    </linearGradient>
+    <linearGradient id="ic-lip" gradientUnits="userSpaceOnUse" x1="476" y1="340" x2="500" y2="536">
+      <stop offset="0" stop-color="#88FFFE"/>
+      <stop offset=".42" stop-color="#34DBFF"/>
+      <stop offset=".78" stop-color="#4965FF"/>
+      <stop offset="1" stop-color="#3233AC"/>
+    </linearGradient>
+    <linearGradient id="ic-bracket" gradientUnits="userSpaceOnUse" x1="283" y1="553" x2="709" y2="713">
+      <stop offset="0" stop-color="#A496FF"/>
+      <stop offset=".24" stop-color="#EDE4FF"/>
+      <stop offset=".44" stop-color="#F6FCFF"/>
+      <stop offset=".74" stop-color="#75F0FF"/>
+      <stop offset="1" stop-color="#27AEFF"/>
+    </linearGradient>
+    <linearGradient id="ic-left" gradientUnits="userSpaceOnUse" x1="333" y1="525" x2="314" y2="736">
+      <stop offset="0" stop-color="#E4E4FF"/>
+      <stop offset=".41" stop-color="#9B9EFF"/>
+      <stop offset=".85" stop-color="#4C48D8"/>
+      <stop offset="1" stop-color="#242B9E"/>
+    </linearGradient>
+    <linearGradient id="ic-right" gradientUnits="userSpaceOnUse" x1="717" y1="532" x2="701" y2="744">
+      <stop offset="0" stop-color="#88FFFE"/>
+      <stop offset=".42" stop-color="#34DBFF"/>
+      <stop offset=".78" stop-color="#4965FF"/>
+      <stop offset="1" stop-color="#3233AC"/>
+    </linearGradient>
+    <linearGradient id="ic-ray" gradientUnits="userSpaceOnUse" x1="293" y1="720" x2="723" y2="527">
+      <stop offset="0" stop-color="#80EEFF" stop-opacity="0"/>
+      <stop offset=".6" stop-color="#AFFAFF" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#FBFDFF"/>
+    </linearGradient>
+    <linearGradient id="ic-voice" gradientUnits="userSpaceOnUse" x1="355" y1="551" x2="637" y2="702">
+      <stop offset="0" stop-color="#A496FF"/>
+      <stop offset=".24" stop-color="#EDE4FF"/>
+      <stop offset=".44" stop-color="#F6FCFF"/>
+      <stop offset=".74" stop-color="#75F0FF"/>
+      <stop offset="1" stop-color="#27AEFF"/>
+    </linearGradient>
+    <linearGradient id="ic-ice" gradientUnits="userSpaceOnUse" x1="452" y1="688" x2="534" y2="461">
+      <stop offset="0" stop-color="#80EEFF" stop-opacity="0"/>
+      <stop offset=".6" stop-color="#AFFAFF" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#FBFDFF"/>
+    </linearGradient>
+    <linearGradient id="ic-bass" gradientUnits="userSpaceOnUse" x1="491" y1="759" x2="534" y2="535">
+      <stop offset="0" stop-color="#88FFFE"/>
+      <stop offset=".42" stop-color="#34DBFF"/>
+      <stop offset=".78" stop-color="#4965FF"/>
+      <stop offset="1" stop-color="#3233AC"/>
+    </linearGradient>
+    <linearGradient id="ic-curl" gradientUnits="userSpaceOnUse" x1="415" y1="492" x2="416" y2="695">
+      <stop offset="0" stop-color="#F8ECFF"/>
+      <stop offset=".45" stop-color="#EADFFF" stop-opacity=".77"/>
+      <stop offset="1" stop-color="#FFF7FF" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="ic-wclip">
+      <path d="M358.0 627.0 C358.0 618.4 362.8 615.0 371.8 615.0 L403.3 615.0 C416.3 615.0 415.0 532.0 432.0 532.0 C449.0 532.0 447.7 612.0 460.7 612.0 L475.6 612.0 C492.0 612.0 490.4 455.0 512.0 455.0 C533.6 455.0 532.0 612.0 548.4 612.0 L563.3 612.0 C576.3 612.0 575.0 532.0 592.0 532.0 C609.0 532.0 607.7 615.0 620.7 615.0 L652.2 615.0 C661.2 615.0 666.0 618.4 666.0 627.0 C666.0 635.6 661.2 639.0 652.2 639.0 L620.7 639.0 C607.7 639.0 609.0 722.0 592.0 722.0 C575.0 722.0 576.3 642.0 563.3 642.0 L548.4 642.0 C532.0 642.0 533.6 799.0 512.0 799.0 C490.4 799.0 492.0 642.0 475.6 642.0 L460.7 642.0 C447.7 642.0 449.0 722.0 432.0 722.0 C415.0 722.0 416.3 639.0 403.3 639.0 L371.8 639.0 C362.8 639.0 358.0 635.6 358.0 627.0 Z"/>
+    </clipPath>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#ic-sky)"/>
+  <g id="ic-mark">
+    <path fill="url(#ic-return)" d="M512 183 C442 275 246 311 242 528 L311 544 C287 388 432 345 512 263 C592 345 737 388 713 544 L782 528 C778 311 582 275 512 183 Z"/>
+    <path fill="url(#ic-portal)" d="M512 183 C442 275 246 311 242 528 L282 549 C275 369 441 331 512 237 C583 331 749 369 742 549 L782 528 C778 311 582 275 512 183 Z"/>
+    <path fill="url(#ic-west)" d="M512 183 C442 275 246 311 242 528 C260 337 455 308 512 183 Z"/>
+    <path fill="url(#ic-east)" d="M512 183 C582 275 778 311 782 528 C758 339 564 302 512 183 Z"/>
+    <path fill="url(#ic-lip)" d="M512 316 C455 366 336 395 345 516 L346 526 377 539 C372 450 458 428 512 378 C566 428 652 450 647 539 L678 526 679 516 C688 395 569 366 512 316 Z"/>
+    <path fill="url(#ic-inner)" d="M512 316 C455 366 336 395 345 516 L368 538 C366 434 461 401 512 360 C563 401 658 434 656 538 L679 516 C688 395 569 366 512 316 Z"/>
+    <path fill="url(#ic-east)" d="M512 316 C569 366 688 395 679 516 C667 424 545 384 512 316 Z"/>
+    <path fill="url(#ic-left)" d="M242 528 L345 516 378 538 355 566 316 566 327 690 377 735 269 735 Z"/>
+    <path fill="url(#ic-right)" d="M782 528 L679 516 646 538 669 566 708 566 697 690 647 735 755 735 Z"/>
+    <path fill="url(#ic-bracket)" d="M242 528 L345 516 378 538 298 554 313 686 377 735 269 735 Z M782 528 L679 516 646 538 726 554 711 686 647 735 755 735 Z"/>
+    <path fill="url(#ic-ray)" d="M242 528 L345 516 378 538 298 554 Z M782 528 L679 516 646 538 726 554 Z"/>
+    <path fill="url(#ic-ray)" d="M269 735 L313 686 377 735 Z M755 735 L711 686 647 735 Z"/>
+    <path fill="url(#ic-voice)" d="M358.0 627.0 C358.0 618.4 362.8 615.0 371.8 615.0 L403.3 615.0 C416.3 615.0 415.0 532.0 432.0 532.0 C449.0 532.0 447.7 612.0 460.7 612.0 L475.6 612.0 C492.0 612.0 490.4 455.0 512.0 455.0 C533.6 455.0 532.0 612.0 548.4 612.0 L563.3 612.0 C576.3 612.0 575.0 532.0 592.0 532.0 C609.0 532.0 607.7 615.0 620.7 615.0 L652.2 615.0 C661.2 615.0 666.0 618.4 666.0 627.0 C666.0 635.6 661.2 639.0 652.2 639.0 L620.7 639.0 C607.7 639.0 609.0 722.0 592.0 722.0 C575.0 722.0 576.3 642.0 563.3 642.0 L548.4 642.0 C532.0 642.0 533.6 799.0 512.0 799.0 C490.4 799.0 492.0 642.0 475.6 642.0 L460.7 642.0 C447.7 642.0 449.0 722.0 432.0 722.0 C415.0 722.0 416.3 639.0 403.3 639.0 L371.8 639.0 C362.8 639.0 358.0 635.6 358.0 627.0 Z"/>
+    <g clip-path="url(#ic-wclip)">
+      <path fill="url(#ic-bass)" opacity="0.68" d="M512.0 455.0 C544.9 506.6 544.9 747.4 512.0 799.0 C522.6 704.4 515.5 549.6 512.0 455.0 Z"/>
+      <path fill="url(#ic-curl)" opacity="0.72" d="M406.1 627.0 C419.1 532.0 444.9 532.0 441.2 722.0 C428.3 655.5 417.2 637.0 406.1 627.0 Z"/>
+      <path fill="url(#ic-ice)" opacity="0.86" d="M407.0 620.0 C415.4 532.0 448.6 532.0 457.0 620.0 C444.0 555.1 420.0 555.1 407.0 620.0 Z"/>
+      <path fill="url(#ic-ice)" opacity="0.86" d="M480.3 620.0 C490.9 455.0 533.1 455.0 543.7 620.0 C527.3 484.4 496.7 484.4 480.3 620.0 Z"/>
+      <path fill="url(#ic-ice)" opacity="0.86" d="M567.0 620.0 C575.4 532.0 608.6 532.0 617.0 620.0 C604.0 555.1 580.0 555.1 567.0 620.0 Z"/>
+    </g>
+  </g>
+</svg>

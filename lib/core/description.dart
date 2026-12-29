@@ -11,7 +11,7 @@ const minChapterSeconds = 10;
 /// Chapter lines ("0:00 Part 1") for the finished recitation: where each part
 /// starts in the exported file, after gaps and crossfades, not where it was
 /// in the source. Worked out on the timeline the export really cuts
-/// ([exportSegments] for [sourceDuration] and the same frame grid).
+/// ([finalTimeline]).
 ///
 /// YouTube ignores a description's chapters altogether unless the first is
 /// at 0:00, there are at least [minChapters] in ascending order and each
@@ -21,12 +21,8 @@ const minChapterSeconds = 10;
 /// there are no chapter lines at all.
 List<String> chapterLines(List<Segment> segments, ExportSettings settings, {double sourceDuration = 0}) {
   if (segments.isEmpty) return const [];
-  final footage = settings.video == VideoMode.original;
-  final fps = footage ? videoFrameRate : null;
-  final segs = exportSegments(segments, sourceDuration, fps: fps);
-  final s = footage ? alignSettingsToFrames(settings) : settings;
-  final starts = stitchedStarts(segs, s, fps: fps);
-  final end = stitchedDuration(segs, s, fps: fps).floor();
+  final (parts: segs, :starts, overlap: _, :length) = finalTimeline(segments, settings, sourceDuration: sourceDuration);
+  final end = length.floor();
 
   final chapters = <(int, String)>[];
   for (var i = 0; i < segs.length; i++) {
